@@ -675,13 +675,18 @@ struct TerminalProtectionCard: View {
             }
             .padding(.leading, 14).padding(.trailing, 8)
             .frame(height: 36)
-            .background(Color.white.opacity(guardRowHover ? 0.028 : 0))
+            .background(Color.white.opacity(guardRowHover ? 0.032 : 0))
             .background(alignment: .leading) {
                 if statusColor == .warn || statusColor == .bad {
                     LinearGradient(colors: [tone.opacity(0.11), .clear], startPoint: .leading, endPoint: .trailing)
                 }
             }
-            .overlay(alignment: .top) { Rectangle().fill(Color.hairline).frame(height: 1) }
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.05))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 14)
+            }
             .animation(.easeOut(duration: 0.12), value: guardRowHover)
             .help([issueText, networkSummary(now: context.date), desktopScopeHelp].compactMap { $0 }.joined(separator: "\n"))
             .accessibilityElement(children: .combine)
