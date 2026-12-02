@@ -368,6 +368,10 @@ final class Store: ObservableObject {
             try? fm.createDirectory(at: parkDir.appendingPathComponent(p), withIntermediateDirectories: true)
         }
         reloadList()
+        if let savedPending = UserDefaults.standard.string(forKey: Self.cliFollowPendingKey) {
+            if savedPending == current { cliFollowPending = savedPending }
+            else { UserDefaults.standard.removeObject(forKey: Self.cliFollowPendingKey) }
+        }
         desktopObservation = DesktopLifecycleObservation(center: NSWorkspace.shared.notificationCenter) { [weak self] note in
             MainActor.assumeIsolated {
                 if note.name == NSWorkspace.didWakeNotification {
@@ -404,7 +408,11 @@ final class Store: ObservableObject {
     func reloadList() {
         guard !isDemo else { return }
         let observedProfile = currentProfile()
-        if current != observedProfile { current = observedProfile; resetCurrentCLIRecoveryObservation(); invalidateCLIStatus() }
+        if current != observedProfile {
+            current = observedProfile
+            if cliFollowPending != nil && cliFollowPending != observedProfile { setCLIFollowPending(nil) }
+            resetCurrentCLIRecoveryObservation(); invalidateCLIStatus()
+        }
         claudeRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
         profiles = allProfileNames().map { n in
             if let existing = profiles.first(where: { $0.name == n }) { return existing }

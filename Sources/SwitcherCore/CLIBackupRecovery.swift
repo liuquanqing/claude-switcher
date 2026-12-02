@@ -96,4 +96,69 @@ public struct CLIRecoveryPersistenceFailure: Error, LocalizedError, Sendable {
         do { try recovered.finish(); return .recovered }
         catch { return .recoveredCleanupPending }
     }
+
+    /// Renew an expired outgoing (or same-account) default CLI login into its own profile backup
+    /// before `CLIDefaultMirror.follow` runs, so overnight-expired rotated tokens never block switching.
+    /// Does not modify the live default CLI store, its marker, or any Desktop directory.
+    public static func prepareOutgoing(profiles: [CLIProfileIdentity], target: CLIProfileIdentity,
+                                       io: CLICredentialIO, now: () -> Date = Date.init,
+                                       renew: (CLIOwnedLogin, CLIIdentity) async throws -> CLIRecoveredLogin,
+                                       remote: (String) async throws -> CLIIdentity) async throws -> Outcome {
+        let original = try CLIOwnedLogin(credentials: io.readCredentials(), identityDocument: io.readIdentityDocument())
+        guard original.hasSecrets else { return .notNeeded }
+        guard original.usableAccessToken(now: now()) == nil else { return .notNeeded }
+        guard let metadata = try original.identity, metadata.isComplete else { return .notNeeded }
+        let candidates = profiles.filter { $0.identity?.samePrincipal(as: metadata) == true }
+        guard candidates.count == 1, let owner = candidates.first,
+              let expected = owner.identity, expected.isComplete else { return .notNeeded }
+        let priorRaw = try io.readBackup(owner.name)
+        var priorBackup: CLIBackup?
+        if let priorRaw {
+            let backup = try CLIBackup(data: priorRaw)
+            guard try backup.login.identity?.samePrincipal(as: expected) == true else {
+                throw SafetyError("该档案已有其他账号或组织的 CLI 备份，未覆盖。")
+            }
+            priorBackup = backup
+            // Match CLITransaction.prepare / CLIBackupRecovery.prepare: if a trusted backup already
+            // exists that is at least as fresh as `original`, keep it without rotating `original`.
+            // (For a different outgoing profile CLITransaction preserves it; for same-account target
+            // switches CLIBackupRecovery.prepare renews the newer backup itself if expired.)
+            if try backup.trustedIdentity()?.samePrincipal(as: expected) == true,
+               !CLIBackupFreshness.mayReplace(original, verifiedBackup: backup) {
+                return .notNeeded
+            }
+        }
+        guard original.hasRefreshToken else { return .notNeeded }
+        let recovered = try await renew(original, expected)
+        guard let actualLocal = try recovered.login.identity, actualLocal.samePrincipal(as: expected),
+              let access = recovered.login.usableAccessToken(now: now()) else {
+            throw SafetyError("官方 CLI 未提供可核验的切出账号登录，恢复资料已保留；尚未切换。")
+        }
+        let actual: CLIIdentity
+        do { actual = try await remote(access) }
+        catch { throw SafetyError("切出账号 CLI 在线核验未完成，恢复资料已保留；请稍后重试。") }
+        guard actual.isComplete, actual.samePrincipal(as: expected) else {
+            throw SafetyError("恢复的切出 CLI 登录与原账号不一致，未覆盖原备份。")
+        }
+        // Reject if either the live default CLI or the owner's backup changed during async renewal.
+        guard try CLIOwnedLogin(credentials: io.readCredentials(), identityDocument: io.readIdentityDocument()) == original,
+              try io.readBackup(owner.name).map({ try CLIJSON.encode(CLIJSON.object($0)) })
+                == priorRaw.map({ try CLIJSON.encode(CLIJSON.object($0)) }) else {
+            throw SafetyError("登录或备份在恢复期间变化，恢复资料已保留；请重新检查。")
+        }
+        let verified = try CLIBackup.verifiedData(login: recovered.login, identity: actual, now: now())
+        if let priorBackup, !CLIBackupFreshness.mayReplace(recovered.login, verifiedBackup: priorBackup) {
+            throw SafetyError("恢复的登录不比现有已核验备份更新，保留原备份与恢复资料。")
+        }
+        do {
+            try io.writeBackup(owner.name, data: verified, ifUnchangedSince: priorRaw)
+            guard try io.readBackup(owner.name).map({ try CLIJSON.encode(CLIJSON.object($0)) }) == verified else {
+                throw SafetyError("readback")
+            }
+        } catch {
+            throw CLIRecoveryPersistenceFailure()
+        }
+        do { try recovered.finish(); return .recovered }
+        catch { return .recoveredCleanupPending }
+    }
 }

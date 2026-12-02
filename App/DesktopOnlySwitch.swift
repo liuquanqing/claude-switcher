@@ -78,26 +78,149 @@ struct DesktopOnlySwitchOffer: Equatable {
         return CLIDefaultMirror.terminalProcesses(psOutput: output.1, own: BoundedCLICommand.ownProcessIDs(), nativeVersions: versions)
     }
 
+    static let cliFollowPendingKey = "CLIFollowPendingProfile"
+
+    func setCLIFollowPending(_ profile: String?) {
+        cliFollowPending = profile
+        guard !isDemo else { return }
+        if let profile, !profile.isEmpty {
+            UserDefaults.standard.set(profile, forKey: Self.cliFollowPendingKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.cliFollowPendingKey)
+        }
+    }
+
+    /// Reads only the non-secret `lastKnownAccountUuid` field from a Desktop profile directory (lowercased).
+    static func desktopAccountUUID(in directory: URL) -> String? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("config.json")),
+              let object = try? CLIJSON.object(data),
+              let raw = object["lastKnownAccountUuid"] as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Pure local pre-check for Desktop account continuity.
+    /// Fails closed whenever the token disappears, `lastKnownAccountUuid` changes to another account,
+    /// or the token differs from `initialDigest` without a matching on-disk `lastKnownAccountUuid`.
+    /// When a live token rotates during async CLI renewal, `makeDesktopAccountGuard` additionally
+    /// re-verifies the new unexpired token online (account + organization) before accepting it.
+    static func isSameDesktopAccount(targetAccountID: String, initialDigest: String?,
+                                     currentLocalAccount: String?, currentTokenDigest: String?) -> Bool {
+        guard let currentTokenDigest else { return false }
+        let normalizedTarget = targetAccountID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedLocal = currentLocalAccount?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let normalizedLocal, !normalizedLocal.isEmpty, normalizedLocal != normalizedTarget { return false }
+        if let initialDigest, currentTokenDigest == initialDigest { return true }
+        return normalizedLocal == normalizedTarget
+    }
+
+    /// Only pin `accessDigest` without an online `/profile` re-check when it already matches the
+    /// verified `cachedDigest` OR when the on-disk token is genuinely expired (parked-profile
+    /// fallback). If a new unexpired token appeared since `profileDescriptor`, return `cachedDigest`
+    /// so `stillSameDesktop()` immediately verifies the rotated token online (account + org).
+    func initialPinnedDesktopDigest(for target: String, accessDigest: String, cachedDigest: String?) async throws -> String? {
+        if let cachedDigest, accessDigest == cachedDigest { return accessDigest }
+        if try await token(for: profileDir(target), allowExpired: false, allowInteraction: false) == nil {
+            return accessDigest
+        }
+        return cachedDigest
+    }
+
+    /// Builds a Desktop continuity guard that fast-paths on the verified token digest, and if a
+    /// freshly launched Claude Desktop rotates its short-lived OAuth access token concurrently,
+    /// re-verifies the new unexpired token online (both accountID and organizationID) before allowing
+    /// default CLI mutation to proceed.
+    func makeDesktopAccountGuard(target: String, identity: CLIIdentity,
+                                 pinnedDigest initialDigest: String?) -> () async throws -> Bool {
+        var pinnedDigest = initialDigest
+        return { [weak self] () async throws -> Bool in
+            guard let self, let targetAccountID = identity.accountID else { return false }
+            guard try confirmedCurrentProfile() == target, self.current == target,
+                  self.active?.snapshot?.identity.samePrincipal(as: identity) == true,
+                  DesktopModeInspector.read(support: support) == .subscription,
+                  self.cliConfiguration().allowsSubscriptionMutation else { return false }
+            let directory = profileDir(target)
+            let nowLocalAccount = Self.desktopAccountUUID(in: directory)
+            if let nowLocalAccount, nowLocalAccount != targetAccountID.lowercased() { return false }
+            guard let nowToken = try await token(for: directory, allowExpired: true, allowInteraction: false) else {
+                return false
+            }
+            let nowDigest = desktopTokenDigest(nowToken)
+            if let pinned = pinnedDigest, nowDigest == pinned {
+                // Fast path: exact same verified token digest and no conflicting account UUID.
+            } else {
+                // Token rotated during async renewal: require matching lastKnownAccountUuid AND
+                // online /profile verification of the new unexpired token (account + org).
+                guard nowLocalAccount == targetAccountID.lowercased() else { return false }
+                guard let freshToken = try await token(for: directory, allowExpired: false, allowInteraction: false),
+                      desktopTokenDigest(freshToken) == nowDigest else { return false }
+                let verified = try await self.checkedCLIIdentity(freshToken)
+                guard verified.isComplete, verified.samePrincipal(as: identity) else { return false }
+                pinnedDigest = nowDigest
+            }
+            // Re-check after the asynchronous read/verification: configuration may have changed while waiting.
+            return try confirmedCurrentProfile() == target && self.current == target
+                && DesktopModeInspector.read(support: support) == .subscription
+                && self.cliConfiguration().allowsSubscriptionMutation
+        }
+    }
+
+    /// Writes a secret-free diagnostic line for default CLI follow attempts (capped to recent 200 lines, 0600).
+    private func recordCLIFollowDiagnostic(target: String, phase: String, status: String, detail: String? = nil) {
+        guard !isDemo else { return }
+        let dir = protection.files.directory.appendingPathComponent("Diagnostics", isDirectory: true)
+        let file = dir.appendingPathComponent("cli-follow.log")
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let cleanDetail = detail.map {
+            $0.replacingOccurrences(of: "\r", with: " ")
+              .replacingOccurrences(of: "\n", with: " ")
+              .prefix(200)
+        }
+        let line = cleanDetail.map { "\(stamp) target=\(target) phase=\(phase) status=\(status) detail=\($0)" }
+            ?? "\(stamp) target=\(target) phase=\(phase) status=\(status)"
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            var lines = (try? String(contentsOf: file, encoding: .utf8))?
+                .split(separator: "\n", omittingEmptySubsequences: true).map(String.init) ?? []
+            lines.append(line)
+            if lines.count > 200 { lines = Array(lines.suffix(200)) }
+            let payload = Data((lines.joined(separator: "\n") + "\n").utf8)
+            try CLIPrivateFile.write(payload, to: file)
+        } catch {}
+    }
+
     private func followDefaultCLI(to target: String, terminalsBefore: [Int32]) async -> DefaultCLIFollow? {
         guard !defaultCLISyncNeedsReview else {
+            recordCLIFollowDiagnostic(target: target, phase: "gate", status: "blocked", detail: "needsReview")
             return DefaultCLIFollow(restoration: .needsLogin, notice: "默认终端上次写入的还原结果待确认。")
         }
         guard cliConfiguration().allowsSubscriptionMutation else {
+            setCLIFollowPending(nil)
+            recordCLIFollowDiagnostic(target: target, phase: "gate", status: "skipped", detail: "otherAuthConfig")
             return DefaultCLIFollow(restoration: .needsLogin, notice: "桌面已切换；默认 CLI 使用其他认证配置，登录保持原样。")
         }
         busy = "正在同步默认终端登录…"
         let home = FileManager.default.homeDirectoryForCurrentUser
         let io = NativeCLIStorage(allowInteraction: true)
         let repository = CLIBindingRepository(file: protection.files.directory.appendingPathComponent("cli-bindings.json"), home: home)
+        var phase = "desktopIdentity"
         do {
-            // Confirm the desktop's own on-disk login, not a cached identity: the target may have
-            // been re-signed-in elsewhere. The token digest pins every later re-check.
+            // Confirm the desktop's own on-disk login, not just a cached label.
+            // `profileDescriptor` verifies the token online (or accepts an expired parked token ONLY
+            // when fresh on-disk lastKnownAccountUuid strictly matches the verified cached identity).
             let confirmed = try await profileDescriptor(target, allowInteraction: true)
-            // The digest is the one profileDescriptor bound to the confirmed identity, not a second read.
-            guard let identity = confirmed.identity, identity.isComplete,
-                  let digest = active?.snapshot?.identityTokenDigest,
-                  let access = try await token(for: profileDir(target), allowExpired: true, allowInteraction: false),
-                  desktopTokenDigest(access) == digest else {
+            guard let identity = confirmed.identity, identity.isComplete, let targetAccountID = identity.accountID,
+                  let access = try await token(for: profileDir(target), allowExpired: true, allowInteraction: false) else {
+                throw SafetyError("目标桌面的登录尚未确认或已变化，终端登录保持原样。")
+            }
+            let accessDigest = desktopTokenDigest(access)
+            let cachedDigest = active?.snapshot?.identityTokenDigest
+            let initialLocalAccount = Self.desktopAccountUUID(in: profileDir(target))
+            guard Self.isSameDesktopAccount(targetAccountID: targetAccountID, initialDigest: cachedDigest,
+                                            currentLocalAccount: initialLocalAccount,
+                                            currentTokenDigest: accessDigest) else {
                 throw SafetyError("目标桌面的登录尚未确认或已变化，终端登录保持原样。")
             }
             guard try confirmedCurrentProfile() == target, current == target,
@@ -105,34 +228,32 @@ struct DesktopOnlySwitchOffer: Equatable {
                   DesktopModeInspector.read(support: support) == .subscription else {
                 throw SafetyError("目标桌面的实际账号与档案记录不一致，终端登录保持原样。")
             }
-            let stillSameDesktop = { [weak self] () async throws -> Bool in
-                guard let self else { return false }
-                guard try confirmedCurrentProfile() == target, self.current == target,
-                      self.active?.snapshot?.identity.samePrincipal(as: identity) == true,
-                      DesktopModeInspector.read(support: support) == .subscription,
-                      self.cliConfiguration().allowsSubscriptionMutation else { return false }
-                let now = try await token(for: profileDir(target), allowExpired: true, allowInteraction: false)
-                guard now.map(desktopTokenDigest) == digest else { return false }
-                // Re-check after the asynchronous read: configuration may have changed while waiting.
-                return try confirmedCurrentProfile() == target && self.current == target
-                    && DesktopModeInspector.read(support: support) == .subscription
-                    && self.cliConfiguration().allowsSubscriptionMutation
-            }
+            let initialPinned = try await initialPinnedDesktopDigest(for: target, accessDigest: accessDigest, cachedDigest: cachedDigest)
+            let stillSameDesktop = makeDesktopAccountGuard(target: target, identity: identity, pinnedDigest: initialPinned)
             let targetProfile = CLIProfileIdentity(name: target, identity: identity)
-            // Snapshot profiles and verify desktop/configuration gate right before AND after async CLI renewal
-            // so renewal never runs outside subscription-mutation mode or against a stale profile snapshot.
+            // Snapshot profiles and verify desktop/configuration gate right before AND after async CLI renewals
+            // so renewals never run outside subscription-mutation mode or against a stale profile snapshot.
             guard try await stillSameDesktop() else {
                 throw SafetyError("目标桌面的登录或配置已变化，终端登录保持原样。")
             }
             let profiles = self.profiles.map { CLIProfileIdentity(name: $0.name, identity: $0.snapshot?.identity) }
-            // Renew an expired saved CLI backup via the official CLI before swapping the default login,
-            // so switching back to a profile after >8h seamlessly follows without manual /login.
-            // `requireUsableLogin: true` is required because `CLIDefaultMirror.follow` requires a fresh
-            // usable access token rather than accepting a merely trusted expired backup.
+            // 1) Renew an overnight-expired outgoing (or same-account) default CLI login into its backup
+            //    first so CLITransaction can safely preserve the rotated token instead of blocking.
+            phase = "outgoingRecovery"
+            try await prepareOutgoingCLIRecovery(profiles: profiles, target: targetProfile, io: io)
+            guard try await stillSameDesktop() else {
+                throw SafetyError("目标桌面的登录或配置已变化，终端登录保持原样。")
+            }
+            // 2) Renew an expired saved target CLI backup via the official CLI before swapping default login,
+            //    so switching back to a profile after >8h seamlessly follows without manual /login.
+            //    `requireUsableLogin: true` is required because `CLIDefaultMirror.follow` requires a fresh
+            //    usable access token rather than accepting a merely trusted expired backup.
+            phase = "targetRecovery"
             try await prepareTargetCLIRecovery(target: targetProfile, io: io, requireUsableLogin: true)
             guard try await stillSameDesktop() else {
                 throw SafetyError("目标桌面的登录或配置已变化，终端登录保持原样。")
             }
+            phase = "mirrorFollow"
             busy = "正在同步默认终端登录…"
             let outcome = try await CLIDefaultMirror.follow(transaction: CLITransaction(io: io),
                 target: targetProfile, profiles: profiles, home: home, repository: repository,
@@ -144,19 +265,21 @@ struct DesktopOnlySwitchOffer: Equatable {
             cliConnection.defaultLoginDidChange()
             resetCurrentCLIRecoveryObservation()
             usageRefreshPolicy.credentialsChanged(profile: target); usageCatchUpPending = true
-            cliFollowPending = nil
+            setCLIFollowPending(outcome.restoration == .needsLogin ? target : nil)
+            recordCLIFollowDiagnostic(target: target, phase: "done", status: String(describing: outcome.restoration))
             let notice = followNotice(target: target, restoration: outcome.restoration, previousTerminals: outcome.previousTerminals)
             return DefaultCLIFollow(restoration: outcome.restoration, notice: notice)
         } catch {
             cliConnection.defaultLoginDidChange()
             let message = error.localizedDescription
+            recordCLIFollowDiagnostic(target: target, phase: phase, status: "error", detail: message)
             // A transaction whose rollback could not be confirmed must not offer an automatic retry.
             if message.contains("还原未确认") || message.contains("回滚未确认") || message.contains("停止切换") {
-                cliFollowPending = nil
+                setCLIFollowPending(nil)
                 defaultCLISyncNeedsReview = true
                 return DefaultCLIFollow(restoration: .needsLogin, notice: "默认终端登录同步未完成。\(message)")
             }
-            cliFollowPending = target
+            setCLIFollowPending(target)
             let remaining = Set(terminalsBefore).intersection(runningCLITerminals()).count
             let oldTerminals = followNotice(target: target, restoration: .storedLogin, previousTerminals: remaining)
             return DefaultCLIFollow(restoration: .needsLogin,

@@ -178,9 +178,13 @@ struct Header: View {
             && protection.lastDecision.reason != .disabled && protection.lastCheckReport?.origin == .operation
     }
 
+    private var effectiveTerminalChoice: CLIBindingChoice? {
+        connection.preferredChoice ?? connection.currentBinding?.choice
+    }
+
     private var terminalDirectoryLabel: String? {
         guard subscriptionDesktop else { return nil }
-        if let choice = connection.currentBinding?.choice ?? connection.preferredChoice {
+        if let choice = effectiveTerminalChoice {
             return appText(choice == .isolated ? "cli.isolatedDirectory" : "cli.defaultDirectory", language: language)
         }
         switch connection.localRecord {
@@ -192,6 +196,10 @@ struct Header: View {
 
     private var terminalNeedsAttention: Bool {
         guard subscriptionDesktop else { return false }
+        if effectiveTerminalChoice != .isolated,
+           store.cliStatus == .different || store.cliStatus == .needsLogin || store.cliFollowPending == store.current {
+            return true
+        }
         switch connection.phase {
         case .waitingForLogin, .mismatched, .failed: return true
         default: return connection.localRecord == .differentAccount
@@ -214,19 +222,27 @@ struct Header: View {
     /// (badge + hover), not beside the account's email.
     private var terminalPath: String? {
         guard subscriptionDesktop else { return nil }
-        if let binding = connection.currentBinding { return binding.directory.path }
-        guard let identity = store.active?.snapshot?.identity, let choice = connection.preferredChoice else { return nil }
-        return (try? CLIBinding.directory(for: choice, identity: identity, home: FileManager.default.homeDirectoryForCurrentUser))?.path
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        if let choice = effectiveTerminalChoice {
+            if let binding = connection.currentBinding, binding.choice == choice { return binding.directory.path }
+            if choice == .isolated, ProfileTransaction.validName(store.current) {
+                let legacy = home.appendingPathComponent(".claude-switcher-cli").appendingPathComponent(store.current)
+                if FileManager.default.fileExists(atPath: legacy.path) { return legacy.path }
+            }
+            guard let identity = store.active?.snapshot?.identity else { return nil }
+            return (try? CLIBinding.directory(for: choice, identity: identity, home: home))?.path
+        }
+        return nil
     }
 
 
     /// A tiny caption under the terminal icon names which login the terminal uses.
     private var terminalCaption: (text: String, color: Color)? {
         guard subscriptionDesktop else { return nil }
-        if let choice = connection.currentBinding?.choice ?? connection.preferredChoice {
+        if connection.phase == .waitingForLogin { return (appText("cli.badgeWaiting", language: language), .warn) }
+        if let choice = effectiveTerminalChoice {
             return (appText(choice == .isolated ? "cli.badgeIsolated" : "cli.badgeDefault", language: language), .txt.opacity(0.72))
         }
-        if connection.phase == .waitingForLogin { return (appText("cli.badgeWaiting", language: language), .warn) }
         if connection.localRecord == .notPrepared || connection.localRecord == .differentAccount {
             return (appText("cli.metaUnset", language: language), .warn)
         }

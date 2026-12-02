@@ -28,10 +28,12 @@ import SwitcherCore
         guard kind.isDirectory == true, kind.isSymbolicLink != true else { throw err("桌面档案路径不是普通目录，未读取登录。") }
         guard let access = try await token(for: directory, allowExpired: true, allowInteraction: allowInteraction) else { return CLIProfileIdentity(name: name, identity: nil) }
         let config = try CLIJSON.object(Data(contentsOf: directory.appendingPathComponent("config.json")))
-        let localAccount = config["lastKnownAccountUuid"] as? String
+        let localAccount = (config["lastKnownAccountUuid"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedLocalAccount = (localAccount?.isEmpty == false) ? localAccount : nil
         if let snapshot = profiles.first(where: { $0.name == name })?.snapshot, snapshot.identity.isComplete,
            snapshot.identityTokenDigest == desktopTokenDigest(access),
-           localAccount == nil || localAccount == snapshot.identity.accountID {
+           normalizedLocalAccount == nil || normalizedLocalAccount == snapshot.identity.accountID?.lowercased() {
             guard try confirmedCurrentProfile() == originalMarker else { throw err("读取期间桌面账号发生变化，未采纳旧身份。") }
             return CLIProfileIdentity(name: name, identity: snapshot.identity)
         }
@@ -45,8 +47,30 @@ import SwitcherCore
             }
         }
         catch let failure as SafetyError { throw failure }
-        catch { throw err("桌面档案“\(name)”的保存身份未能确认；未移动目录，请先在原客户端确认登录。") }
-        guard identity.isComplete, localAccount == nil || localAccount == identity.accountID else {
+        catch {
+            // A parked desktop profile's access token expires after ~8h; before the freshly launched
+            // Claude Desktop finishes refreshing it, /profile returns 401. Reuse the verified cached
+            // identity ONLY if re-reading disk (without swallowing read errors) confirms:
+            // 1) the profile marker did not change,
+            // 2) the exact same token is still on disk and is genuinely expired, AND
+            // 3) fresh on-disk lastKnownAccountUuid explicitly matches snapshot.identity.accountID.
+            if let snapshot = profiles.first(where: { $0.name == name })?.snapshot,
+               snapshot.identity.isComplete,
+               let expectedAccount = snapshot.identity.accountID?.lowercased(),
+               let freshAccount = Self.desktopAccountUUID(in: directory),
+               freshAccount == expectedAccount {
+                let stillSameToken = try await token(for: directory, allowExpired: true, allowInteraction: false)
+                let unexpiredToken = try await token(for: directory, allowExpired: false, allowInteraction: false)
+                if stillSameToken == access, unexpiredToken == nil {
+                    guard try confirmedCurrentProfile() == originalMarker else {
+                        throw err("读取期间桌面账号发生变化，未采纳旧身份。")
+                    }
+                    return CLIProfileIdentity(name: name, identity: snapshot.identity)
+                }
+            }
+            throw err("桌面档案“\(name)”的保存身份未能确认；未移动目录，请先在原客户端确认登录。")
+        }
+        guard identity.isComplete, normalizedLocalAccount == nil || normalizedLocalAccount == identity.accountID?.lowercased() else {
             throw err("桌面保存身份与档案标识不一致，未修改登录；请先在原客户端确认该档案。")
         }
         guard try confirmedCurrentProfile() == originalMarker,
@@ -142,6 +166,19 @@ import SwitcherCore
         }
     }
 
+    func prepareOutgoingCLIRecovery(profiles: [CLIProfileIdentity], target: CLIProfileIdentity,
+                                    io: NativeCLIStorage) async throws {
+        do {
+            _ = try await CLIBackupRecovery.prepareOutgoing(profiles: profiles, target: target, io: io, renew: { login, identity in
+                let proxy = try await self.checkedCLIProxy()
+                let native = OfficialCLIRecovery.native(home: FileManager.default.homeDirectoryForCurrentUser, proxy: proxy)
+                self.busy = "正在保存切出账号的 CLI 登录…"
+                return try await native.recover(login, expected: identity)
+            }, remote: { token in try await self.checkedCLIIdentity(token) })
+        } catch let failure as CLIRecoveryPersistenceFailure { throw failure }
+        catch { throw CLIPreparationFailure(error.localizedDescription) }
+    }
+
     func prepareTargetCLIRecovery(target: CLIProfileIdentity, io: NativeCLIStorage,
                                   requireUsableLogin: Bool = false) async throws {
         do {
@@ -185,7 +222,9 @@ import SwitcherCore
         }
         cliProfile = result.profile; cliEmail = result.email; cliStatusDetail = result.detail
         cliStatus = result.status; cliStandaloneVerified = result.standaloneVerified; cliStatusCheckedAt = result.metadataOnly ? nil : Date()
-        if result.status == .matched { cliFollowPending = nil }
+        if result.status == .matched || (result.status == .reported && result.profile == current) {
+            setCLIFollowPending(nil)
+        }
         cliConnection.refreshLocalRecord()
     }
 
@@ -197,6 +236,7 @@ import SwitcherCore
         cliObservedIdentity = identity
         cliProfile = name; cliEmail = identity.email; cliStatusDetail = nil
         cliStatus = .reported; cliStandaloneVerified = false; cliStatusCheckedAt = Date()
+        setCLIFollowPending(nil)
         cliConnection.refreshLocalRecord()
     }
 
@@ -365,7 +405,7 @@ import SwitcherCore
             banner = nil; cliProfile = target; cliEmail = profiles.first { $0.name == target }?.snapshot?.email
             cliStatus = cliEmail == nil ? .needsLogin : .matched; return cliStatus == .matched
         }
-        guard busy == nil, !refreshing, !statusRefreshInProgress else { return false }
+        guard busy == nil, !refreshing, !statusRefreshInProgress, !currentCLIRecoveryRunning, !defaultCLISyncNeedsReview else { return false }
         guard let confirmedIdentity, active?.snapshot?.identity.samePrincipal(as: confirmedIdentity) == true else {
             banner = "当前账号已变化，请重新检查旧 CLI 备份。"; return false
         }
@@ -386,23 +426,25 @@ import SwitcherCore
             guard context.0.identity?.samePrincipal(as: confirmedIdentity) == true else {
                 throw SafetyError("当前账号已变化，请重新检查旧 CLI 备份。")
             }
-            // Pin the desktop's on-disk login that the confirmed identity was bound to.
-            guard let digest = active?.snapshot?.identityTokenDigest,
-                  let access = try await token(for: profileDir(target), allowExpired: true, allowInteraction: false),
-                  desktopTokenDigest(access) == digest else {
+            // Pin the confirmed on-disk token digest; if Claude Desktop rotates its access token
+            // concurrently, `makeDesktopAccountGuard` re-verifies the new token online (account + org).
+            guard let targetAccountID = confirmedIdentity.accountID,
+                  let access = try await token(for: profileDir(target), allowExpired: true, allowInteraction: false) else {
                 throw SafetyError("桌面登录在核对期间变化，未覆盖 CLI 登录。")
             }
-            let stillSameDesktop = { [weak self] () async throws -> Bool in
-                guard let self, try confirmedCurrentProfile() == target, self.current == target,
-                      DesktopModeInspector.read(support: support) == .subscription,
-                      self.cliConfiguration().allowsSubscriptionMutation,
-                      self.active?.snapshot?.identity.samePrincipal(as: confirmedIdentity) == true,
-                      let now = try await token(for: profileDir(target), allowExpired: true, allowInteraction: false) else { return false }
-                guard desktopTokenDigest(now) == digest else { return false }
-                return try confirmedCurrentProfile() == target && self.current == target
-                    && DesktopModeInspector.read(support: support) == .subscription
-                    && self.cliConfiguration().allowsSubscriptionMutation
+            let accessDigest = desktopTokenDigest(access)
+            let initialLocalAccount = Self.desktopAccountUUID(in: profileDir(target))
+            let cachedDigest = active?.snapshot?.identityTokenDigest
+            guard Self.isSameDesktopAccount(targetAccountID: targetAccountID, initialDigest: cachedDigest,
+                                            currentLocalAccount: initialLocalAccount,
+                                            currentTokenDigest: accessDigest) else {
+                throw SafetyError("桌面登录在核对期间变化，未覆盖 CLI 登录。")
             }
+            let initialPinned = try await initialPinnedDesktopDigest(for: target, accessDigest: accessDigest, cachedDigest: cachedDigest)
+            let stillSameDesktop = makeDesktopAccountGuard(target: target, identity: confirmedIdentity, pinnedDigest: initialPinned)
+            guard try await stillSameDesktop() else { throw SafetyError("桌面账号或模式在同步期间变化，已保留备份，未覆盖 CLI 登录。") }
+            try await prepareOutgoingCLIRecovery(profiles: context.1, target: context.0, io: io)
+            guard try await stillSameDesktop() else { throw SafetyError("桌面账号或模式在同步期间变化，已保留备份，未覆盖 CLI 登录。") }
             try await prepareTargetCLIRecovery(target: context.0, io: io, requireUsableLogin: true)
             guard try await stillSameDesktop() else { throw SafetyError("桌面账号或模式在同步期间变化，已保留备份，未覆盖 CLI 登录。") }
             let home = FileManager.default.homeDirectoryForCurrentUser
@@ -410,10 +452,10 @@ import SwitcherCore
             let outcome = try await CLIDefaultMirror.follow(transaction: transaction, target: context.0, profiles: context.1,
                 home: home, repository: repository, storeFor: { Self.isolatedStore($0, allowInteraction: true) },
                 journalURL: protection.files.directory.appendingPathComponent("cli-transcript-links.json"),
-                remote: { try await self.checkedCLIIdentity($0) }, contextIsCurrent: stillSameDesktop)
+                remote: { try await self.checkedCLIIdentity($0) }, contextIsCurrent: { try await stillSameDesktop() })
             guard outcome.restoration == .verifiedLogin else { throw SafetyError("当前账号的默认终端登录尚未同步。") }
             cliConnection.defaultLoginDidChange()
-            cliFollowPending = nil
+            setCLIFollowPending(nil)
             await refreshCLI(verify: false)
             presentCLIRestoration(outcome.restoration, target: target, identity: context.0.identity)
             usageRefreshPolicy.credentialsChanged(profile: target)
@@ -421,7 +463,10 @@ import SwitcherCore
             return true
         } catch {
             let message = error.localizedDescription
-            if message.contains("还原未确认") || message.contains("回滚未确认") || message.contains("停止切换") { cliFollowPending = nil }
+            if message.contains("还原未确认") || message.contains("回滚未确认") || message.contains("停止切换") {
+                setCLIFollowPending(nil)
+                defaultCLISyncNeedsReview = true
+            }
             banner = message
             await refreshCLI(verify: false)
             return false

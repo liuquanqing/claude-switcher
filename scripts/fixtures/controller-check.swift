@@ -1312,6 +1312,22 @@ actor FixtureGuardWorker: GuardWorking {
           "menu bar omits percentage when no usage windows exist")
   require(AppDelegate.menuBarTitle(scope: .api, current: "Personal", snapshot: weeklyOnlySnap) == " API",
           "menu bar shows API in API mode regardless of subscription snapshot")
+  require(Store.isSameDesktopAccount(targetAccountID: "acct-a", initialDigest: "d1", currentLocalAccount: "acct-a", currentTokenDigest: "d1"),
+          "same token digest and matching account UUID passes desktop check")
+  require(Store.isSameDesktopAccount(targetAccountID: "acct-a", initialDigest: "d1", currentLocalAccount: "acct-a", currentTokenDigest: "d2"),
+          "same-account OAuth token refresh by newly launched Claude Desktop does not abort CLI sync")
+  require(!Store.isSameDesktopAccount(targetAccountID: "acct-a", initialDigest: "d1", currentLocalAccount: "acct-b", currentTokenDigest: "d2"),
+          "different lastKnownAccountUuid rejects CLI sync even when token exists")
+  require(!Store.isSameDesktopAccount(targetAccountID: "acct-a", initialDigest: "d1", currentLocalAccount: nil, currentTokenDigest: "d2"),
+          "rotated token without on-disk lastKnownAccountUuid fails closed")
+  require(!Store.isSameDesktopAccount(targetAccountID: "acct-a", initialDigest: "d1", currentLocalAccount: "acct-a", currentTokenDigest: nil),
+          "signed-out desktop token fails closed even when lastKnownAccountUuid remains")
+  require(!Store.isSameDesktopAccount(targetAccountID: "acct-a", initialDigest: "d1", currentLocalAccount: "acct-b", currentTokenDigest: "d1"),
+          "mismatched lastKnownAccountUuid fails closed even if token digest matches")
+  require(Store.isSameDesktopAccount(targetAccountID: "acct-a", initialDigest: nil, currentLocalAccount: "ACCT-A", currentTokenDigest: "d2"),
+          "case-normalized lastKnownAccountUuid passes when snapshot digest was absent")
+  require(!Store.isSameDesktopAccount(targetAccountID: "acct-a", initialDigest: nil, currentLocalAccount: nil, currentTokenDigest: "d2"),
+          "missing both cached digest and lastKnownAccountUuid fails closed")
   checks += try await nativeUsageOutputChecks()
   checks += try await accountUsageQueryChecks()
   checks += try await unifiedControlsChecks()

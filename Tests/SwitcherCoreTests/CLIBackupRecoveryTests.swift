@@ -209,4 +209,119 @@ import XCTest
         } catch {}
         XCTAssertFalse(quit); XCTAssertEqual(io.liveWrites,0); XCTAssertTrue(io.backups.isEmpty)
     }
+    func testPrepareOutgoingRenewsOvernightExpiredRotatedDefaultAndSwitchFollows() async throws {
+        let io = RecoveryMemoryIO()
+        let rotatedExpiredA = try login(a, token: "rotated-expired-a", expired: true)
+        let olderA = CLIOwnedLogin(
+            oauth: try CLIJSON.encode(["accessToken": "older-a", "refreshToken": "fake-refresh-older-a",
+                                       "expiresAt": date.addingTimeInterval(-7200).timeIntervalSince1970 * 1000]),
+            metadata: rotatedExpiredA.metadata
+        )
+        let freshA = try login(a, token: "fresh-a", expired: false)
+        let freshB = try login(b, token: "fresh-b", expired: false)
+        io.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: rotatedExpiredA.oauth)
+        io.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: rotatedExpiredA.metadata)
+        io.backups["A"] = try CLIBackup.verifiedData(login: olderA, identity: a, now: date.addingTimeInterval(-7200))
+        io.backups["B"] = try CLIBackup.verifiedData(login: freshB, identity: b, now: date.addingTimeInterval(-60))
+        let profiles: [CLIProfileIdentity] = [.init(name: "A", identity: a), .init(name: "B", identity: b)]
+        var cleaned = false
+        let out = try await CLIBackupRecovery.prepareOutgoing(profiles: profiles, target: profiles[1], io: io, now: { self.date },
+            renew: { seed, identity in
+                XCTAssertEqual(seed, rotatedExpiredA)
+                XCTAssertEqual(identity, self.a)
+                return CLIRecoveredLogin(login: freshA, finish: { cleaned = true })
+            },
+            remote: { token in
+                XCTAssertEqual(token, "fresh-a")
+                return self.a
+            })
+        XCTAssertEqual(out, .recovered)
+        XCTAssertTrue(cleaned)
+        XCTAssertEqual(io.liveWrites, 0)
+        // Now CLITransaction must switch cleanly from A -> B while retaining freshA in backups["A"].
+        let tx = CLITransaction(io: io, now: { self.date })
+        let plan = try await tx.prepare(target: profiles[1], profiles: profiles, requiresTargetLogin: true, remote: { token in
+            XCTAssertEqual(token, "fresh-b")
+            return self.b
+        })
+        try tx.persistOutgoing(plan)
+        let restoration = try tx.apply(plan, requireUsableLogin: true)
+        XCTAssertEqual(restoration, .verifiedLogin)
+        XCTAssertEqual(try tx.readOwned().identity, b)
+        XCTAssertEqual(try CLIBackup(data: io.backups["A"]!).login, freshA)
+    }
+    func testPrepareOutgoingRenewsSameAccountExpiredDefaultSoTargetPrepareSucceeds() async throws {
+        let io = RecoveryMemoryIO()
+        let expiredB = try login(b, token: "expired-b", expired: true)
+        let freshB = try login(b, token: "fresh-b", expired: false)
+        io.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: expiredB.oauth)
+        io.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: expiredB.metadata)
+        let profiles: [CLIProfileIdentity] = [.init(name: "A", identity: a), .init(name: "B", identity: b)]
+        let out = try await CLIBackupRecovery.prepareOutgoing(profiles: profiles, target: profiles[1], io: io, now: { self.date },
+            renew: { _, _ in CLIRecoveredLogin(login: freshB) },
+            remote: { _ in self.b })
+        XCTAssertEqual(out, .recovered)
+        // Target prepare with requireUsableLogin=true now sees the fresh backup and does NOT throw or rotate again.
+        let targetOut = try await CLIBackupRecovery.prepare(target: profiles[1], io: io, now: { self.date }, requireUsableLogin: true,
+            renew: { _, _ in XCTFail("already renewed into backup"); throw SafetyError("unexpected") },
+            remote: { _ in self.b })
+        XCTAssertEqual(targetOut, .notNeeded)
+        let tx = CLITransaction(io: io, now: { self.date })
+        let plan = try await tx.prepare(target: profiles[1], profiles: profiles, requiresTargetLogin: true, remote: { _ in self.b })
+        try tx.persistOutgoing(plan)
+        let restoration = try tx.apply(plan, requireUsableLogin: true)
+        XCTAssertEqual(restoration, .verifiedLogin)
+        XCTAssertEqual(try tx.readOwned().usableAccessToken(now: date), "fresh-b")
+    }
+    func testPrepareOutgoingSkipsUnchangedTrustedBackupAndRejectsConcurrentMutation() async throws {
+        let io = RecoveryMemoryIO()
+        let expiredA = try login(a, token: "expired-a", expired: true)
+        io.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: expiredA.oauth)
+        io.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: expiredA.metadata)
+        io.backups["A"] = try CLIBackup.verifiedData(login: expiredA, identity: a, now: date.addingTimeInterval(-3600))
+        let profiles: [CLIProfileIdentity] = [.init(name: "A", identity: a), .init(name: "B", identity: b)]
+        let skipped = try await CLIBackupRecovery.prepareOutgoing(profiles: profiles, target: profiles[1], io: io, now: { self.date },
+            renew: { _, _ in XCTFail("unchanged trusted outgoing backup must not force rotation"); throw SafetyError("unexpected") },
+            remote: { _ in self.a })
+        XCTAssertEqual(skipped, .notNeeded)
+
+        // Mutate live credentials during async renewal -> must reject and preserve existing backup.
+        let io2 = RecoveryMemoryIO()
+        let rotatedA = try login(a, token: "rotated-a", expired: true)
+        io2.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: rotatedA.oauth)
+        io2.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: rotatedA.metadata)
+        var cleaned = false
+        do {
+            _ = try await CLIBackupRecovery.prepareOutgoing(profiles: profiles, target: profiles[1], io: io2, now: { self.date },
+                renew: { _, _ in
+                    io2.credentials = Data("{}".utf8)
+                    return CLIRecoveredLogin(login: try self.login(self.a, token: "new-a"), finish: { cleaned = true })
+                },
+                remote: { _ in self.a })
+            XCTFail("must fail when live credentials changed mid-renewal")
+        } catch {}
+        XCTAssertFalse(cleaned)
+        XCTAssertNil(io2.backups["A"])
+
+        // Newer overnight-expired trusted backup must NOT be rotated/overwritten using an older expired default.
+        let io3 = RecoveryMemoryIO()
+        let olderExpiredA = CLIOwnedLogin(
+            oauth: try CLIJSON.encode(["accessToken": "older-a", "refreshToken": "fake-refresh-older",
+                                       "expiresAt": date.addingTimeInterval(-7200).timeIntervalSince1970 * 1000]),
+            metadata: try CLIJSON.encode(["accountUuid": a.accountID!, "organizationUuid": a.organizationID!, "emailAddress": a.email!])
+        )
+        let newerExpiredA = CLIOwnedLogin(
+            oauth: try CLIJSON.encode(["accessToken": "newer-a", "refreshToken": "fake-refresh-newer",
+                                       "expiresAt": date.addingTimeInterval(-60).timeIntervalSince1970 * 1000]),
+            metadata: try CLIJSON.encode(["accountUuid": a.accountID!, "organizationUuid": a.organizationID!, "emailAddress": a.email!])
+        )
+        io3.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: olderExpiredA.oauth)
+        io3.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: olderExpiredA.metadata)
+        io3.backups["A"] = try CLIBackup.verifiedData(login: newerExpiredA, identity: a, now: date.addingTimeInterval(-3600))
+        let keptNewer = try await CLIBackupRecovery.prepareOutgoing(profiles: profiles, target: profiles[1], io: io3, now: { self.date },
+            renew: { _, _ in XCTFail("newer trusted backup must be kept without renewing older default"); throw SafetyError("unexpected") },
+            remote: { _ in self.a })
+        XCTAssertEqual(keptNewer, .notNeeded)
+        XCTAssertEqual(try CLIBackup(data: io3.backups["A"]!).login, newerExpiredA)
+    }
 }
