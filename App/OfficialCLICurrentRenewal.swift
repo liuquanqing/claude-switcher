@@ -10,7 +10,8 @@ enum OfficialCLICurrentRenewal {
     // Do not advertise a silent native path until the official runtime offers
     // an enforceable contract which can be validated without real accounts.
     static let guaranteesNoSystemPrompt = false
-    static let arguments = ["-p", "/usage", "--output-format", "json", "--tools", "", "--strict-mcp-config",
+    static let arguments = ["-p", "ok", "--model", "haiku", "--max-turns", "1",
+                            "--output-format", "json", "--tools", "", "--strict-mcp-config",
                             "--mcp-config", "{\"mcpServers\":{}}", "--setting-sources", "",
                             "--no-session-persistence", "--permission-prompts", "none"]
 

@@ -206,6 +206,23 @@ struct Header: View {
         }
     }
 
+    private var terminalConfirmedMatched: Bool {
+        guard subscriptionDesktop else { return false }
+        if connection.phase == .matched && connection.checkedAt != nil { return true }
+        if effectiveTerminalChoice != .isolated {
+            return store.cliStatus == .matched || (store.cliStatus == .reported && store.cliProfile == store.current)
+        }
+        return false
+    }
+
+    private var terminalStatusDotColor: Color? {
+        guard subscriptionDesktop else { return nil }
+        if connection.phase == .failed { return .bad }
+        if terminalNeedsAttention { return .warn }
+        if terminalConfirmedMatched { return .good }
+        return nil
+    }
+
     private var terminalHelp: String {
         let account = store.current
         var lines: [String] = []
@@ -213,6 +230,16 @@ struct Header: View {
             lines.append(appText("cli.openBindingHelp", language: language, arguments: ["account": account, "directory": directory]))
         } else {
             lines.append(appText("cli.openTerminalHelp", language: language, arguments: ["account": account]))
+        }
+        if effectiveTerminalChoice != .isolated {
+            if store.cliStatus == .needsLogin {
+                lines.append(appText("cli.helpNeedsLogin", language: language))
+            } else if store.cliStatus == .different {
+                let currentDefault = store.cliProfile ?? store.cliEmail ?? appText("cli.unconfirmedIdentity", language: language)
+                lines.append(appText("cli.helpDifferent", language: language, arguments: ["account": currentDefault]))
+            } else if store.cliStatus == .matched || (store.cliStatus == .reported && store.cliProfile == store.current) {
+                lines.append(appText("cli.helpLoggedIn", language: language, arguments: ["account": account]))
+            }
         }
         if let path = terminalPath { lines.append(path) }
         return lines.joined(separator: "\n")
@@ -240,6 +267,10 @@ struct Header: View {
     private var terminalCaption: (text: String, color: Color)? {
         guard subscriptionDesktop else { return nil }
         if connection.phase == .waitingForLogin { return (appText("cli.badgeWaiting", language: language), .warn) }
+        if effectiveTerminalChoice != .isolated {
+            if store.cliStatus == .needsLogin { return (appText("cli.badgeNeedsLogin", language: language), .warn) }
+            if store.cliStatus == .different { return (appText("cli.badgeDifferent", language: language), .warn) }
+        }
         if let choice = effectiveTerminalChoice {
             return (appText(choice == .isolated ? "cli.badgeIsolated" : "cli.badgeDefault", language: language), .txt.opacity(0.72))
         }
@@ -255,8 +286,8 @@ struct Header: View {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "terminal").font(.system(size: 12, weight: .medium))
                         .foregroundColor(terminalHover ? .txt : .txt.opacity(0.76))
-                    if terminalNeedsAttention {
-                        Circle().fill(connection.phase == .failed ? Color.bad : Color.warn).frame(width: 6, height: 6)
+                    if let dotColor = terminalStatusDotColor {
+                        Circle().fill(dotColor).frame(width: 6, height: 6)
                             .overlay(Circle().stroke(Color.card, lineWidth: 1.5))
                             .offset(x: 3, y: -3)
                     }
@@ -801,7 +832,7 @@ struct TerminalStrip: View {
             Task { await connection.confirmLogin() }
             return
         }
-        let showOptions = showLoginChoices || opensTerminalOptions
+        let showOptions = showLoginChoices || opensTerminalOptions || connection.currentBinding == nil
         officialReportActive = false
         let target = store.current
         Task {
@@ -1302,25 +1333,47 @@ struct TerminalStrip: View {
                 Text(generated(detail)).font(.system(size: 10.5)).foregroundColor(.sub)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if restoreAvailable {
+                Button {
+                    restoreTarget = target
+                    confirmRestore = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.claude)
+                            .frame(width: 15, height: 15)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(t("cli.restoreBackupAction")).font(.system(size: 12, weight: .semibold)).foregroundColor(.txt)
+                                Text(t("cli.recommended")).font(.system(size: 9.5, weight: .semibold)).foregroundColor(.claude)
+                            }
+                            Text(t("cli.restoreBackupCardSubtitle")).font(.system(size: 10)).foregroundColor(.sub)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.claude.opacity(0.08)))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.claude.opacity(0.75), lineWidth: 1))
+                    .contentShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+                .disabled(choiceActionsDisabled(for: target))
+                .opacity(choiceActionsDisabled(for: target) ? 0.45 : 1)
+            }
             if defaultAvailable {
                 terminalOption(connection.defaultMatches ? openTerminalTitle(.defaultLogin)
-                               : t("cli.defaultLoginAction"), choice: .defaultLogin, target: target, prominent: preferDefault,
+                               : t("cli.defaultLoginAction"), choice: .defaultLogin, target: target, prominent: !restoreAvailable && preferDefault,
                                path: defaultPath)
             } else if connection.detail == nil {
                 Text(t("cli.defaultUnavailable")).font(.system(size: 11)).foregroundColor(.sub)
                     .fixedSize(horizontal: false, vertical: true)
             }
             terminalOption(openTerminalTitle(.isolated),
-                           choice: .isolated, target: target, prominent: !preferDefault, path: isolatedPath)
+                           choice: .isolated, target: target, prominent: !restoreAvailable && !preferDefault, path: isolatedPath)
             HStack(spacing: 10) {
-                if restoreAvailable {
-                    Button(t("cli.restoreBackupAction")) {
-                        restoreTarget = target
-                        confirmRestore = true
-                    }
-                    .buttonStyle(.link)
-                    .disabled(choiceActionsDisabled(for: target))
-                }
                 Spacer()
                 Button(t("common.cancel")) { choiceTarget = nil }
                     .buttonStyle(.bordered)
@@ -2004,15 +2057,18 @@ struct Panel: View {
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.warn.opacity(0.1)))
             }
             if store.canSyncDefaultCLI {
+                let followKey = store.cliStatus == .different ? "switch.followMismatch"
+                    : (store.cliStatus == .needsLogin && store.cliRecoverableForCurrent ? "switch.followNeedsLoginRecoverable" : "switch.followPending")
+                let followActionKey = (store.cliStatus == .needsLogin && store.cliRecoverableForCurrent) ? "switch.recoverToDefault" : "switch.retryFollow"
                 HStack(spacing: 8) {
                     Image(systemName: "terminal").font(.system(size: 11)).foregroundColor(.warn)
-                    Text(t(store.cliStatus == .different ? "switch.followMismatch" : "switch.followPending"))
+                    Text(t(followKey))
                         .font(.system(size: 11)).foregroundColor(.warn)
                         .lineLimit(1).truncationMode(.tail).minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .help(t(store.cliStatus == .different ? "switch.followMismatch" : "switch.followPending"))
+                        .help(t(followKey))
                     Button { Task { await store.syncDefaultCLI() } } label: {
-                        Text(t("switch.retryFollow")).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.claude)
+                        Text(t(followActionKey)).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.claude)
                             .lineLimit(1).fixedSize()
                             .padding(.horizontal, 9).frame(height: 24)
                             .background(RoundedRectangle(cornerRadius: 6).fill(Color.claude.opacity(0.12)))

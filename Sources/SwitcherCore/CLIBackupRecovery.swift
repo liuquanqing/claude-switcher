@@ -32,7 +32,9 @@ public struct CLIRecoveryPersistenceFailure: Error, LocalizedError, Sendable {
 
     /// Called by explicit switch/sync, after the network gate and before Desktop quits.
     /// Does not write the default CLI, its marker, or any Desktop directory.
-    public static func prepare(target: CLIProfileIdentity, io: CLICredentialIO, now: () -> Date = Date.init,
+    public static func prepare(target: CLIProfileIdentity, io: CLICredentialIO,
+                               source: CLIDefaultMirror.DirectoryStore? = nil,
+                               now: () -> Date = Date.init,
                                requireUsableLogin: Bool = false,
                                renew: (CLIOwnedLogin, CLIIdentity) async throws -> CLIRecoveredLogin,
                                remote: (String) async throws -> CLIIdentity) async throws -> Outcome {
@@ -53,19 +55,49 @@ public struct CLIRecoveryPersistenceFailure: Error, LocalizedError, Sendable {
                 return .notNeeded
             }
         }
-        guard let raw = try io.readBackup(target.name) else { return .notNeeded }
-        let backup = try CLIBackup(data: raw)
-        guard let identity = try backup.login.identity, identity.samePrincipal(as: expected) else {
-            throw SafetyError("目标 CLI 备份与桌面账号或组织不一致，未修改账号。")
+        let raw = try io.readBackup(target.name)
+        var usableBackup: CLIBackup?
+        if let raw {
+            let backup = try CLIBackup(data: raw)
+            if backup.login.hasSecrets {
+                guard let identity = try backup.login.identity, identity.samePrincipal(as: expected) else {
+                    throw SafetyError("目标 CLI 备份与桌面账号或组织不一致，未修改账号。")
+                }
+                usableBackup = backup
+            }
         }
-        guard backup.login.usableAccessToken(now: now()) == nil else { return .notNeeded }
-        guard backup.login.hasRefreshToken else {
-            throw SafetyError("目标 CLI 登录已无法自动恢复，请在官方 CLI 重新登录该账号。")
+        let sourceOwned = try source.flatMap { try CLIDefaultMirror.ownedLogin(in: $0, expected: expected) }
+        let seed: CLIOwnedLogin
+        let seedFromSource: Bool
+        if let usableBackup {
+            if usableBackup.login.usableAccessToken(now: now()) != nil { return .notNeeded }
+            if let sourceOwned, sourceOwned.usableAccessToken(now: now()) != nil,
+               CLIBackupFreshness.mayReplace(sourceOwned, verifiedBackup: usableBackup) {
+                return .notNeeded
+            }
+            if let sourceOwned, sourceOwned.hasRefreshToken,
+               (!usableBackup.login.hasRefreshToken || CLIBackupFreshness.mayReplace(sourceOwned, verifiedBackup: usableBackup)) {
+                seed = sourceOwned
+                seedFromSource = true
+            } else if usableBackup.login.hasRefreshToken {
+                // Preserve the established stored-login path. Native CLI can renew a
+                // previously verified login when it is next used; do not force rotation.
+                if !requireUsableLogin, try usableBackup.trustedIdentity()?.samePrincipal(as: expected) == true { return .notNeeded }
+                seed = usableBackup.login
+                seedFromSource = false
+            } else {
+                throw SafetyError("目标 CLI 登录已无法自动恢复，请在官方 CLI 重新登录该账号。")
+            }
+        } else {
+            guard let sourceOwned else { return .notNeeded }
+            if sourceOwned.usableAccessToken(now: now()) != nil { return .notNeeded }
+            guard sourceOwned.hasRefreshToken else {
+                throw SafetyError("目标 CLI 登录已无法自动恢复，请在官方 CLI 重新登录该账号。")
+            }
+            seed = sourceOwned
+            seedFromSource = true
         }
-        // Preserve the established stored-login path. Native CLI can renew a
-        // previously verified login when it is next used; do not force rotation.
-        if !requireUsableLogin, try backup.trustedIdentity()?.samePrincipal(as: expected) == true { return .notNeeded }
-        let recovered = try await renew(backup.login, expected)
+        let recovered = try await renew(seed, expected)
         guard let actualLocal = try recovered.login.identity, actualLocal.samePrincipal(as: expected),
               let access = recovered.login.usableAccessToken(now: now()) else {
             throw SafetyError("官方 CLI 未提供可核验的目标登录，恢复资料已保留；尚未切换。")
@@ -78,11 +110,15 @@ public struct CLIRecoveryPersistenceFailure: Error, LocalizedError, Sendable {
         }
         // A real CLI or another switcher may have written while renewal was running.
         guard try CLIOwnedLogin(credentials: io.readCredentials(), identityDocument: io.readIdentityDocument()) == original,
-              try io.readBackup(target.name).map({ try CLIJSON.encode(CLIJSON.object($0)) }) == CLIJSON.encode(CLIJSON.object(raw)) else {
+              try io.readBackup(target.name).map({ try CLIJSON.encode(CLIJSON.object($0)) })
+                == raw.map({ try CLIJSON.encode(CLIJSON.object($0)) }) else {
             throw SafetyError("登录或备份在恢复期间变化，恢复资料已保留；请重新检查。")
         }
+        if seedFromSource, let source, try CLIDefaultMirror.ownedLogin(in: source, expected: expected) != sourceOwned {
+            throw SafetyError("独立目录登录在恢复期间变化，恢复资料已保留；请重新检查。")
+        }
         let verified = try CLIBackup.verifiedData(login: recovered.login, identity: actual, now: now())
-        guard CLIBackupFreshness.mayReplace(recovered.login, verifiedBackup: backup) else {
+        if let usableBackup, !CLIBackupFreshness.mayReplace(recovered.login, verifiedBackup: usableBackup) {
             throw SafetyError("恢复的登录不比现有已核验备份更新，保留原备份与恢复资料。")
         }
         do {
@@ -115,17 +151,19 @@ public struct CLIRecoveryPersistenceFailure: Error, LocalizedError, Sendable {
         var priorBackup: CLIBackup?
         if let priorRaw {
             let backup = try CLIBackup(data: priorRaw)
-            guard try backup.login.identity?.samePrincipal(as: expected) == true else {
-                throw SafetyError("该档案已有其他账号或组织的 CLI 备份，未覆盖。")
-            }
-            priorBackup = backup
-            // Match CLITransaction.prepare / CLIBackupRecovery.prepare: if a trusted backup already
-            // exists that is at least as fresh as `original`, keep it without rotating `original`.
-            // (For a different outgoing profile CLITransaction preserves it; for same-account target
-            // switches CLIBackupRecovery.prepare renews the newer backup itself if expired.)
-            if try backup.trustedIdentity()?.samePrincipal(as: expected) == true,
-               !CLIBackupFreshness.mayReplace(original, verifiedBackup: backup) {
-                return .notNeeded
+            if backup.login.hasSecrets {
+                guard try backup.login.identity?.samePrincipal(as: expected) == true else {
+                    throw SafetyError("该档案已有其他账号或组织的 CLI 备份，未覆盖。")
+                }
+                priorBackup = backup
+                // Match CLITransaction.prepare / CLIBackupRecovery.prepare: if a trusted backup already
+                // exists that is at least as fresh as `original`, keep it without rotating `original`.
+                // (For a different outgoing profile CLITransaction preserves it; for same-account target
+                // switches CLIBackupRecovery.prepare renews the newer backup itself if expired.)
+                if try backup.trustedIdentity()?.samePrincipal(as: expected) == true,
+                   !CLIBackupFreshness.mayReplace(original, verifiedBackup: backup) {
+                    return .notNeeded
+                }
             }
         }
         guard original.hasRefreshToken else { return .notNeeded }

@@ -324,4 +324,112 @@ import XCTest
         XCTAssertEqual(keptNewer, .notNeeded)
         XCTAssertEqual(try CLIBackup(data: io3.backups["A"]!).login, newerExpiredA)
     }
+
+    func testEmptyForeignStubBackupDoesNotBlockIsolatedRecovery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("isolated-recovery-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let io = RecoveryMemoryIO()
+        // Default CLI is signed out (empty oauth) with leftover metadata and mcpOAuth.
+        io.credentials = try CLIJSON.encode(["claudeAiOauth": ["accessToken": "", "refreshToken": "", "expiresAt": 0],
+                                             "mcpOAuth": ["linear": ["token": "keep-me"]]])
+        let expiredIsolatedB = try login(b, token: "isolated-old-b", expired: true)
+        io.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: expiredIsolatedB.metadata)
+        // Legacy empty stub with foreign account metadata and zero secrets.
+        io.backups["B"] = try CLIJSON.encode([
+            "claudeAiOauth": ["accessToken": "", "refreshToken": "", "expiresAt": 0],
+            "oauthAccount": ["accountUuid": a.accountID!, "organizationUuid": a.organizationID!, "emailAddress": a.email!]
+        ])
+        var scopedSecret: Data? = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: expiredIsolatedB.oauth)
+        var isolatedDoc: Data? = try CLIJSON.replacing(nil, key: "oauthAccount", with: expiredIsolatedB.metadata)
+        let source = CLIDefaultMirror.DirectoryStore(directory: root,
+            readScoped: { scopedSecret }, writeScoped: { scopedSecret = $0 },
+            readDocument: { isolatedDoc }, writeDocument: { isolatedDoc = $0 })
+        let renewedB = try login(b, token: "renewed-b", expired: false)
+        var finished = false
+        let outcome = try await CLIBackupRecovery.prepare(target: .init(name: "B", identity: b), io: io, source: source,
+            now: { self.date }, requireUsableLogin: true,
+            renew: { seed, identity in
+                XCTAssertEqual(seed, expiredIsolatedB)
+                XCTAssertEqual(identity, self.b)
+                return CLIRecoveredLogin(login: renewedB, finish: { finished = true })
+            },
+            remote: { token in
+                XCTAssertEqual(token, "renewed-b")
+                return self.b
+            })
+        XCTAssertEqual(outcome, .recovered)
+        XCTAssertTrue(finished)
+        XCTAssertEqual(io.liveWrites, 0)
+        XCTAssertEqual(try CLIBackup(data: io.backups["B"]!).trustedIdentity(), b)
+        XCTAssertEqual(try CLIBackup(data: io.backups["B"]!).login, renewedB)
+
+        // Contrast: a REAL foreign backup with secrets must still block and never be overwritten.
+        let ioForeign = RecoveryMemoryIO()
+        ioForeign.credentials = io.credentials
+        ioForeign.document = io.document
+        let realForeign = try raw(login(a, token: "real-foreign-a"))
+        ioForeign.backups["B"] = realForeign
+        do {
+            _ = try await CLIBackupRecovery.prepare(target: .init(name: "B", identity: b), io: ioForeign, source: source,
+                now: { self.date }, requireUsableLogin: true,
+                renew: { _, _ in XCTFail("real foreign backup must block renewal"); throw SafetyError("unexpected") },
+                remote: { _ in self.b })
+            XCTFail("real foreign backup with secrets must fail")
+        } catch {
+            XCTAssertEqual(ioForeign.backups["B"], realForeign)
+        }
+    }
+
+    func testPrepareOutgoingOverwritesEmptyForeignStub() async throws {
+        let io = RecoveryMemoryIO()
+        let expiredA = try login(a, token: "expired-a", expired: true)
+        let freshA = try login(a, token: "fresh-a", expired: false)
+        io.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: expiredA.oauth)
+        io.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: expiredA.metadata)
+        io.backups["A"] = try CLIJSON.encode([
+            "claudeAiOauth": ["accessToken": "", "refreshToken": "", "expiresAt": 0],
+            "oauthAccount": ["accountUuid": b.accountID!, "organizationUuid": b.organizationID!, "emailAddress": b.email!]
+        ])
+        let profiles: [CLIProfileIdentity] = [.init(name: "A", identity: a), .init(name: "B", identity: b)]
+        let out = try await CLIBackupRecovery.prepareOutgoing(profiles: profiles, target: profiles[1], io: io, now: { self.date },
+            renew: { seed, identity in
+                XCTAssertEqual(seed, expiredA)
+                XCTAssertEqual(identity, self.a)
+                return CLIRecoveredLogin(login: freshA)
+            },
+            remote: { _ in self.a })
+        XCTAssertEqual(out, .recovered)
+        XCTAssertEqual(try CLIBackup(data: io.backups["A"]!).login, freshA)
+    }
+
+    func testCurrentBackupAndCurrentRecoveryOverwriteEmptyForeignStub() async throws {
+        let io = RecoveryMemoryIO()
+        let freshA = try login(a, token: "fresh-a", expired: false)
+        io.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: freshA.oauth)
+        io.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: freshA.metadata)
+        let emptyForeignStub = try CLIJSON.encode([
+            "claudeAiOauth": ["accessToken": "", "refreshToken": "", "expiresAt": 0],
+            "oauthAccount": ["accountUuid": b.accountID!, "organizationUuid": b.organizationID!, "emailAddress": b.email!]
+        ])
+        io.backups["A"] = emptyForeignStub
+        let saved = try await CLICurrentBackup.save(target: .init(name: "A", identity: a), io: io, now: { self.date },
+            contextIsCurrent: { true }, gate: { true }, verify: { _ in self.a })
+        XCTAssertEqual(saved, .saved)
+        XCTAssertEqual(try CLIBackup(data: io.backups["A"]!).login, freshA)
+
+        // CLICurrentRecovery also overwrites an empty stub on renewal.
+        let io2 = RecoveryMemoryIO()
+        let expiredA = try login(a, token: "expired-a", expired: true)
+        io2.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: expiredA.oauth)
+        io2.document = try CLIJSON.replacing(nil, key: "oauthAccount", with: expiredA.metadata)
+        io2.backups["A"] = emptyForeignStub
+        let outcome = try await CLICurrentRecovery.run(target: .init(name: "A", identity: a), io: io2, now: { self.date },
+            contextIsCurrent: { true }, gate: { true }, native: {
+                io2.credentials = try CLIJSON.replacing(nil, key: "claudeAiOauth", with: freshA.oauth)
+                return .completed
+            }, verify: { _ in self.a })
+        XCTAssertEqual(outcome, .renewed)
+        XCTAssertEqual(try CLIBackup(data: io2.backups["A"]!).login, freshA)
+    }
 }

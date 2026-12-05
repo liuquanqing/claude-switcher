@@ -22,17 +22,21 @@ import Foundation
             throw Deferred.identityUnconfirmed
         }
         let previous = try io.readBackup(target.name)
+        var hasUsablePrevious = false
         if let previous {
             let backup = try CLIBackup(data: previous)
-            guard try backup.login.identity?.samePrincipal(as: expected) == true else {
-                throw Deferred.identityUnconfirmed
-            }
-            if backup.login == original, backup.verification != nil || verify == nil {
-                guard try contextIsCurrent(), try live() == original,
-                      try io.readBackup(target.name) == previous else {
-                    throw SafetyError("登录或备份已变化，请重新检查。")
+            if backup.login.hasSecrets {
+                hasUsablePrevious = true
+                guard try backup.login.identity?.samePrincipal(as: expected) == true else {
+                    throw Deferred.identityUnconfirmed
                 }
-                return .upToDate
+                if backup.login == original, backup.verification != nil || verify == nil {
+                    guard try contextIsCurrent(), try live() == original,
+                          try io.readBackup(target.name) == previous else {
+                        throw SafetyError("登录或备份已变化，请重新检查。")
+                    }
+                    return .upToDate
+                }
             }
         }
         guard await gate() else { throw Deferred.verificationUnavailable }
@@ -50,7 +54,7 @@ import Foundation
             guard actual.isComplete, actual.samePrincipal(as: expected) else {
                 throw Deferred.identityUnconfirmed
             }
-            if let previous, let backup = try? CLIBackup(data: previous), backup.login != original,
+            if hasUsablePrevious, let previous, let backup = try? CLIBackup(data: previous), backup.login != original,
                !CLIBackupFreshness.mayReplace(original, verifiedBackup: backup) {
                 return .upToDate
             }
@@ -61,7 +65,7 @@ import Foundation
             }
             // Without an online check a verified backup is never replaced: the local identity block
             // can lag a new OAuth during an external sign-in. The next gated verification decides.
-            if let previous, let backup = try? CLIBackup(data: previous), backup.verification != nil {
+            if hasUsablePrevious, let previous, let backup = try? CLIBackup(data: previous), backup.verification != nil {
                 return .upToDate
             }
             data = try CLIJSON.encode(["claudeAiOauth": CLIJSON.object(oauth), "oauthAccount": CLIJSON.object(metadata)])

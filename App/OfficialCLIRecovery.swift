@@ -153,46 +153,41 @@ struct CLIRecoveryTimedOut: Error, LocalizedError, Sendable {
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = inherited["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]
         return env
     }
+    /// Non-zero exit from a post-auth inference rejection (e.g., 429 quota/rate limit or 529 overload)
+    /// may happen *after* Claude Code already rotated the OAuth token. Allow `recover()` to inspect
+    /// the workspace and require a genuinely renewed, online-verifiable access token.
+    nonisolated static func isPostAuthInferenceResponse(_ text: String) -> Bool {
+        let value = text.lowercased()
+        guard !value.contains("invalid_grant"),
+              !value.contains("not logged in"),
+              !value.contains("login expired"),
+              !value.contains("oauth session expired"),
+              !value.contains("token revoked"),
+              !value.contains("user interaction is not allowed"),
+              !value.contains("keychain access denied"),
+              !value.contains("unknown option") else { return false }
+        return value.contains("429") || value.contains("529")
+            || value.contains("rate_limit") || value.contains("rate limit")
+            || value.contains("usage limit") || value.contains("hit your limit")
+            || value.contains("limit reached") || value.contains("overloaded")
+            || (value.contains("\"type\":\"result\"") && value.contains("\"num_turns\":1"))
+    }
+
     static func runOfficial(home: URL, directory: URL,
                             inherited: [String:String] = ProcessInfo.processInfo.environment,
                             timeoutSeconds: TimeInterval = 45, terminationGrace: TimeInterval = 5) async throws {
-        try await Task.detached(priority: .userInitiated) {
-            let choices = [home.appendingPathComponent(".local/bin/claude"), URL(fileURLWithPath: "/opt/homebrew/bin/claude"), URL(fileURLWithPath: "/usr/local/bin/claude")]
-            guard let executable = choices.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
-                throw SafetyError("未找到本机官方 Claude CLI，未修改登录。")
-            }
-            let process = Process()
-            process.executableURL = executable
-            process.arguments = ["-p", "/usage", "--output-format", "json", "--tools", "", "--strict-mcp-config",
-                "--mcp-config", "{\"mcpServers\":{}}", "--setting-sources", "", "--no-session-persistence", "--permission-prompts", "none"]
-            process.currentDirectoryURL = directory
-            process.environment = childEnvironment(home: home, directory: directory, inherited: inherited)
-            process.standardInput = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
-            // Foundation waitUntilExit can hang after a Swift task resumes on
-            // another worker thread. Complete through Process's exit callback.
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let deadline = Date().addingTimeInterval(timeoutSeconds)
-                let terminate = DispatchWorkItem { if process.isRunning { process.terminate() } }
-                let forceStop = DispatchWorkItem {
-                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                }
-                process.terminationHandler = { child in
-                    terminate.cancel(); forceStop.cancel()
-                    child.terminationHandler = nil
-                    if Date() >= deadline { continuation.resume(throwing: CLIRecoveryTimedOut()) }
-                    else if child.terminationReason == .exit && child.terminationStatus == 0 { continuation.resume() }
-                    else { continuation.resume(throwing: SafetyError("官方 CLI 自动恢复未完成。")) }
-                }
-                do {
-                    try process.run()
-                    DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: terminate)
-                    DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds + terminationGrace, execute: forceStop)
-                } catch {
-                    process.terminationHandler = nil
-                    terminate.cancel(); forceStop.cancel()
-                    continuation.resume(throwing: error)
-                }
-            }
-        }.value
+        let choices = [home.appendingPathComponent(".local/bin/claude"), URL(fileURLWithPath: "/opt/homebrew/bin/claude"), URL(fileURLWithPath: "/usr/local/bin/claude")]
+        guard let executable = choices.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+            throw SafetyError("未找到本机官方 Claude CLI，未修改登录。")
+        }
+        let result = try await BoundedCLICommand.run(home: home, executable: executable,
+            arguments: OfficialCLICurrentRenewal.arguments,
+            inherited: childEnvironment(home: home, directory: directory, inherited: inherited),
+            timeoutSeconds: timeoutSeconds, graceSeconds: terminationGrace, combineStderr: true,
+            workingDirectory: directory)
+        if result.timedOut { throw CLIRecoveryTimedOut() }
+        if result.status == 0 { return }
+        if isPostAuthInferenceResponse(result.text) { return }
+        throw SafetyError("官方 CLI 自动恢复未完成。")
     }
 }

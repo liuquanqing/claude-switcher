@@ -97,19 +97,23 @@ import Darwin
         let login = try ownedLogin(in: store, expected: expected)
         guard let login else { return SyncResult(observed: nil, verifiedRecord: nil) }
         let previous = try io.readBackup(target.name)
+        var hasUsablePrevious = false
         if let previous {
             let backup = try CLIBackup(data: previous)
-            guard try backup.login.identity?.samePrincipal(as: expected) == true else {
-                throw SafetyError("该档案已有其他账号或组织的 CLI 备份，未覆盖。")
-            }
-            if backup.login == login { return SyncResult(observed: login, verifiedRecord: nil) }
-            if backup.verification != nil {
-                if login.usableAccessToken(now: now()) == nil { return SyncResult(observed: login, verifiedRecord: nil) }
-                guard CLIBackupFreshness.mayReplace(login, verifiedBackup: backup) else { return SyncResult(observed: login, verifiedRecord: nil) }
+            if backup.login.hasSecrets {
+                hasUsablePrevious = true
+                guard try backup.login.identity?.samePrincipal(as: expected) == true else {
+                    throw SafetyError("该档案已有其他账号或组织的 CLI 备份，未覆盖。")
+                }
+                if backup.login == login { return SyncResult(observed: login, verifiedRecord: nil) }
+                if backup.verification != nil {
+                    if login.usableAccessToken(now: now()) == nil { return SyncResult(observed: login, verifiedRecord: nil) }
+                    guard CLIBackupFreshness.mayReplace(login, verifiedBackup: backup) else { return SyncResult(observed: login, verifiedRecord: nil) }
+                }
             }
         }
         guard let access = login.usableAccessToken(now: now()) else {
-            if previous == nil { throw SafetyError("独立目录登录需要续期，请先在该目录的官方 CLI 中确认登录。") }
+            if !hasUsablePrevious { throw SafetyError("独立目录登录需要续期，请先在该目录的官方 CLI 中确认登录。") }
             return SyncResult(observed: login, verifiedRecord: nil)
         }
         let actual = try await verify(access)

@@ -7,7 +7,10 @@ import SwitcherCore
     func openTerminalFromHeader() async {
         guard protection.desktopScope == .subscription, !updating, busy == nil else { return }
         guard await prepareTerminalIdentity() else { return }
-        await cliConnection.open(showLoginChoices: cliConnection.currentBinding == nil && cliConnection.preferredChoice != .defaultLogin)
+        let usesDefault = (active?.snapshot?.identity).map { cliObservedIdentity?.samePrincipal(as: $0) == true } ?? false
+        let showChoices = (cliConnection.currentBinding == nil && !usesDefault)
+            || (cliStatus == .needsLogin && cliRecoverableForCurrent)
+        await cliConnection.open(showLoginChoices: showChoices)
     }
 
     @discardableResult

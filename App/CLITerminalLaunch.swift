@@ -229,6 +229,29 @@ enum CLITerminalLaunch {
             if binding.choice == .defaultLogin {
                 self?.publishLinkedDefaultCLIReport(binding.identity, profile: expected.profile)
             }
+        }, didObserveDefaultStatus: { [weak self] expected, status in
+            guard let self, !self.isDemo, self.current == expected.profile,
+                  self.active?.snapshot?.identity.samePrincipal(as: expected.identity) == true else { return }
+            if status == .notLoggedIn {
+                self.cliStatusGeneration += 1
+                self.cliObservedIdentity = nil
+                self.cliProfile = nil
+                self.cliEmail = nil
+                self.cliStatus = .needsLogin
+                self.cliStatusDetail = "CLI 报告默认配置未登录。"
+                self.cliStandaloneVerified = false
+                self.cliStatusCheckedAt = Date()
+                self.cliRecoverableForCurrent = self.hasPassiveRecoverableCLILoginForCurrent()
+                self.cliConnection.refreshLocalRecord()
+            } else if status == .different {
+                self.cliStatusGeneration += 1
+                self.cliObservedIdentity = nil
+                self.cliProfile = nil
+                self.cliStatus = .different
+                self.cliStatusCheckedAt = Date()
+                self.cliRecoverableForCurrent = false
+                self.cliConnection.refreshLocalRecord()
+            }
         }, localRecord: { [weak self] identity, binding in
             guard let self else { return .unconfirmed }
             if self.isDemo {
@@ -244,8 +267,10 @@ enum CLITerminalLaunch {
             func document(for directory: URL, choice: CLIBindingChoice) -> URL {
                 choice == .defaultLogin ? home.appendingPathComponent(".claude.json") : directory.appendingPathComponent(".claude.json")
             }
+            let defaultSignedOut = self.cliStatus == .needsLogin && self.cliStatusCheckedAt != nil
             do {
                 if let binding {
+                    if binding.choice == .defaultLogin && defaultSignedOut { return .notPrepared }
                     let record = try metadata(document(for: binding.directory, choice: binding.choice))
                     if binding.choice == .defaultLogin, record == nil { return .notPrepared }
                     return CLILocalRecordPolicy.assess(binding: binding,
@@ -258,21 +283,67 @@ enum CLITerminalLaunch {
                 if isolated == nil, ProfileTransaction.validName(self.current) {
                     isolated = try metadata(home.appendingPathComponent(".claude-switcher-cli/\(self.current)/.claude.json"))
                 }
+                let defaultMeta = defaultSignedOut ? nil : try metadata(home.appendingPathComponent(".claude.json"))
                 return CLILocalRecordPolicy.assess(binding: nil, bindingMetadata: nil,
-                    defaultMetadata: try metadata(home.appendingPathComponent(".claude.json")),
+                    defaultMetadata: defaultMeta,
                     isolatedMetadata: isolated, expected: identity)
             } catch { return .unconfirmed }
         }, hasRecoverableBackup: { [weak self] expected in
             guard let self, !self.isDemo, self.current == expected.profile,
                   ProfileTransaction.validName(expected.profile) else { return false }
-            let data = try KeychainReadAccess.read(service: switcherService, account: "cli-" + expected.profile,
-                                                   allowInteraction: true)
-            return try CLIBackupRecovery.canAttemptRestore(data, expected: expected.identity)
+            return try self.hasRecoverableCLILogin(for: expected, allowInteraction: true)
         }, restoreLegacyBackup: { [weak self] expected in
             guard let self else { throw SafetyError("旧 CLI 备份无法恢复。") }
             guard await self.moveTerminal(to: expected.profile, confirmedIdentity: expected.identity) else {
                 throw SafetyError(self.banner ?? "旧 CLI 备份无法恢复。")
             }
         }))
+    }
+
+    func targetIsolatedStore(for target: String, identity: CLIIdentity?, allowInteraction: Bool) throws -> CLIDefaultMirror.DirectoryStore? {
+        guard let identity, identity.isComplete else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let repository = CLIBindingRepository(file: protection.files.directory.appendingPathComponent("cli-bindings.json"), home: home)
+        return try CLIDefaultMirror.isolatedDirectory(identity: identity, profile: target, home: home, repository: repository)
+            .map { Self.isolatedStore($0, allowInteraction: allowInteraction) }
+    }
+
+    func hasRecoverableCLILogin(for expected: CLIConnectionContext, allowInteraction: Bool) throws -> Bool {
+        guard !isDemo, ProfileTransaction.validName(expected.profile), expected.identity.isComplete else { return false }
+        if let data = try KeychainReadAccess.read(service: switcherService, account: "cli-" + expected.profile,
+                                                  allowInteraction: allowInteraction) {
+            let backup = try CLIBackup(data: data)
+            if backup.login.hasSecrets {
+                guard try backup.login.identity?.samePrincipal(as: expected.identity) == true else {
+                    throw SafetyError("保存的终端备份属于其他账号或组织，请直接登录当前账号。")
+                }
+                if backup.login.usableAccessToken(now: Date()) != nil || backup.login.hasRefreshToken {
+                    return true
+                }
+            }
+        }
+        if let store = try targetIsolatedStore(for: expected.profile, identity: expected.identity, allowInteraction: allowInteraction),
+           let owned = try CLIDefaultMirror.ownedLogin(in: store, expected: expected.identity),
+           owned.usableAccessToken(now: Date()) != nil || owned.hasRefreshToken {
+            return true
+        }
+        return false
+    }
+
+    /// Passive background check: never decrypts Keychain data (avoiding macOS ACL prompts).
+    /// Only inspects non-secret local files and zero-ACL Keychain attributes (`kSecReturnAttributes`).
+    func hasPassiveRecoverableCLILoginForCurrent() -> Bool {
+        guard !isDemo, protection.desktopScope == .subscription,
+              ProfileTransaction.validName(current),
+              let identity = active?.snapshot?.identity, identity.isComplete else { return false }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let repository = CLIBindingRepository(file: protection.files.directory.appendingPathComponent("cli-bindings.json"), home: home)
+        if let directory = try? CLIDefaultMirror.isolatedDirectory(identity: identity, profile: current, home: home, repository: repository),
+           let docData = try? Data(contentsOf: directory.appendingPathComponent(".claude.json")),
+           let metadata = try? CLIIdentity.metadata(CLIJSON.field(docData, key: "oauthAccount")),
+           metadata.samePrincipal(as: identity) {
+            return true
+        }
+        return (try? KeychainReadAccess.contains(service: switcherService, account: "cli-" + current)) == true
     }
 }

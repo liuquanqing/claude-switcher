@@ -798,4 +798,68 @@ import XCTest
         XCTAssertEqual(try CLIBackup(data: f.io.backups["Personal"]!).login, renewed)
         XCTAssertEqual(try CLITransaction(io: f.io).readOwned(), renewed)
     }
+
+    func testSyncBackupOverwritesEmptyForeignStubButProtectsRealForeignBackup() async throws {
+        let f = try fixture()
+        let freshB = try login(b, token: "access-b2")
+        try writeIsolated(f.isolatedB, freshB)
+        f.io.backups["Design"] = try CLIJSON.encode([
+            "claudeAiOauth": ["accessToken": "", "refreshToken": "", "expiresAt": 0],
+            "oauthAccount": ["accountUuid": a.accountID!, "organizationUuid": a.organizationID!, "emailAddress": a.email!]
+        ])
+        let synced = try await CLIDefaultMirror.syncBackup(target: profiles[1], store: store(f.isolatedB), io: f.io,
+            now: { self.date }, verify: remote)
+        XCTAssertEqual(synced.observed, freshB)
+        XCTAssertNotNil(synced.verifiedRecord)
+        XCTAssertEqual(try CLIBackup(data: f.io.backups["Design"]!).trustedIdentity(), b)
+
+        // Contrast: real foreign backup with secrets still throws.
+        let realForeign = try CLIBackup.verifiedData(login: login(a, token: "access-a"), identity: a, now: date)
+        f.io.backups["Design"] = realForeign
+        do {
+            _ = try await CLIDefaultMirror.syncBackup(target: profiles[1], store: store(f.isolatedB), io: f.io,
+                now: { self.date }, verify: remote)
+            XCTFail("real foreign backup must not be overwritten")
+        } catch {
+            XCTAssertEqual(f.io.backups["Design"], realForeign)
+        }
+    }
+
+    func testEmptyStubAndExpiredIsolatedRecoverAndFollowPreservingMCP() async throws {
+        let f = try fixture()
+        // Default CLI is signed out (empty oauth) with leftover Design metadata and mcpOAuth.
+        let expiredB = try login(b, token: "access-b", expired: true)
+        let freshB = try login(b, token: "access-b2", expired: false)
+        f.io.credentials = try CLIJSON.encode(["claudeAiOauth": ["accessToken": "", "refreshToken": "", "expiresAt": 0],
+                                               "mcpOAuth": ["shared": "keep"]])
+        f.io.document = try CLIJSON.replacing(CLIJSON.encode(["projects": ["keep": true]]), key: "oauthAccount", with: expiredB.metadata)
+        f.io.marker = "Design"
+        // Legacy empty stub with wrong email in Design backup slot; Personal backup intact.
+        f.io.backups["Design"] = try CLIJSON.encode([
+            "claudeAiOauth": ["accessToken": "", "refreshToken": "", "expiresAt": 0],
+            "oauthAccount": ["accountUuid": a.accountID!, "organizationUuid": a.organizationID!, "emailAddress": a.email!]
+        ])
+        let personalBackup = try CLIBackup.verifiedData(login: login(a, token: "access-a"), identity: a, now: date)
+        f.io.backups["Personal"] = personalBackup
+        // Design's isolated directory holds an expired-but-refreshable login.
+        try writeIsolated(f.isolatedB, expiredB)
+
+        // 1) Recovery renews the isolated login and replaces the empty stub.
+        let prepared = try await CLIBackupRecovery.prepare(target: profiles[1], io: f.io, source: store(f.isolatedB),
+            now: { self.date }, requireUsableLogin: true,
+            renew: { seed, identity in
+                XCTAssertEqual(seed, expiredB)
+                XCTAssertEqual(identity, self.b)
+                return CLIRecoveredLogin(login: freshB)
+            }, remote: remote)
+        XCTAssertEqual(prepared, .recovered)
+
+        // 2) CLIDefaultMirror.follow promotes the renewed login to default CLI with zero re-login.
+        let outcome = try await follow(f)
+        XCTAssertEqual(outcome.restoration, .verifiedLogin)
+        XCTAssertEqual(try CLITransaction(io: f.io).readOwned(), freshB)
+        XCTAssertEqual(try CLIJSON.field(f.io.credentials, key: "mcpOAuth"), try CLIJSON.encode(["shared": "keep"]))
+        XCTAssertEqual(f.io.backups["Personal"], personalBackup)
+        XCTAssertNil(try CLIDefaultMirror.ownedLogin(in: store(f.isolatedB), expected: b))
+    }
 }

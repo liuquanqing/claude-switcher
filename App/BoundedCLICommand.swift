@@ -13,11 +13,20 @@ enum BoundedCLICommand {
     private static func untrack(_ pid: Int32) { ownLock.lock(); own.remove(pid); ownLock.unlock() }
     static func run(home: URL, executable: URL, arguments: [String], inherited: [String: String],
                                 timeoutSeconds: TimeInterval, graceSeconds: TimeInterval, combineStderr: Bool = true,
-                                input: Data? = nil) async throws -> Output {
+                                input: Data? = nil, workingDirectory: URL? = nil) async throws -> Output {
         try await Task.detached(priority: .utility) {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("switcher-current-cli-" + UUID().uuidString)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            defer { try? FileManager.default.removeItem(at: directory) }
+            let temporaryDirectory: URL?
+            let directory: URL
+            if let workingDirectory {
+                temporaryDirectory = nil
+                directory = workingDirectory
+            } else {
+                let created = FileManager.default.temporaryDirectory.appendingPathComponent("switcher-current-cli-" + UUID().uuidString)
+                try FileManager.default.createDirectory(at: created, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                temporaryDirectory = created
+                directory = created
+            }
+            defer { if let temporaryDirectory { try? FileManager.default.removeItem(at: temporaryDirectory) } }
             let process = Process(), output = Pipe()
             process.executableURL = executable; process.arguments = arguments
             process.environment = inherited

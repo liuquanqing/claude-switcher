@@ -244,12 +244,14 @@ struct DesktopOnlySwitchOffer: Equatable {
             guard try await stillSameDesktop() else {
                 throw SafetyError("目标桌面的登录或配置已变化，终端登录保持原样。")
             }
-            // 2) Renew an expired saved target CLI backup via the official CLI before swapping default login,
-            //    so switching back to a profile after >8h seamlessly follows without manual /login.
+            // 2) Renew an expired saved target CLI backup (or matching isolated directory login) via
+            //    the official CLI before swapping default login, so switching back to a profile after
+            //    >8h seamlessly follows without manual /login.
             //    `requireUsableLogin: true` is required because `CLIDefaultMirror.follow` requires a fresh
             //    usable access token rather than accepting a merely trusted expired backup.
             phase = "targetRecovery"
-            try await prepareTargetCLIRecovery(target: targetProfile, io: io, requireUsableLogin: true)
+            let targetSource = try targetIsolatedStore(for: target, identity: identity, allowInteraction: true)
+            try await prepareTargetCLIRecovery(target: targetProfile, io: io, source: targetSource, requireUsableLogin: true)
             guard try await stillSameDesktop() else {
                 throw SafetyError("目标桌面的登录或配置已变化，终端登录保持原样。")
             }
@@ -289,7 +291,7 @@ struct DesktopOnlySwitchOffer: Equatable {
 
     var canSyncDefaultCLI: Bool {
         protection.desktopScope == .subscription && !defaultCLISyncNeedsReview &&
-            (cliStatus == .different || cliFollowPending == current)
+            (cliStatus == .different || cliFollowPending == current || (cliStatus == .needsLogin && cliRecoverableForCurrent))
     }
 
     /// Correct a known mismatch or retry the sync for the current desktop.

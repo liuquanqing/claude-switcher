@@ -180,9 +180,10 @@ import SwitcherCore
     }
 
     func prepareTargetCLIRecovery(target: CLIProfileIdentity, io: NativeCLIStorage,
+                                  source: CLIDefaultMirror.DirectoryStore? = nil,
                                   requireUsableLogin: Bool = false) async throws {
         do {
-            _ = try await CLIBackupRecovery.prepare(target: target, io: io, requireUsableLogin: requireUsableLogin, renew: { login, identity in
+            _ = try await CLIBackupRecovery.prepare(target: target, io: io, source: source, requireUsableLogin: requireUsableLogin, renew: { login, identity in
                 let proxy = try await self.checkedCLIProxy()
                 let native = OfficialCLIRecovery.native(home: FileManager.default.homeDirectoryForCurrentUser, proxy: proxy)
                 self.busy = "正在恢复 CLI 登录…"
@@ -222,6 +223,7 @@ import SwitcherCore
         }
         cliProfile = result.profile; cliEmail = result.email; cliStatusDetail = result.detail
         cliStatus = result.status; cliStandaloneVerified = result.standaloneVerified; cliStatusCheckedAt = result.metadataOnly ? nil : Date()
+        cliRecoverableForCurrent = result.status == .needsLogin && hasPassiveRecoverableCLILoginForCurrent()
         if result.status == .matched || (result.status == .reported && result.profile == current) {
             setCLIFollowPending(nil)
         }
@@ -236,6 +238,7 @@ import SwitcherCore
         cliObservedIdentity = identity
         cliProfile = name; cliEmail = identity.email; cliStatusDetail = nil
         cliStatus = .reported; cliStandaloneVerified = false; cliStatusCheckedAt = Date()
+        cliRecoverableForCurrent = false
         setCLIFollowPending(nil)
         cliConnection.refreshLocalRecord()
     }
@@ -245,6 +248,7 @@ import SwitcherCore
         cliObservedIdentity = nil
         cliProfile = nil; cliEmail = nil; cliStatusDetail = nil
         cliStatus = .unverified; cliStandaloneVerified = false; cliStatusCheckedAt = nil
+        cliRecoverableForCurrent = false
         cliConnection.refreshLocalRecord()
     }
 
@@ -277,6 +281,12 @@ import SwitcherCore
             let reported = await reportedCLIStatus(configuration: configuration)
             result = reported.presentation
             guard verify, reported.defaultSubscription else { return result }
+        } else if !verify {
+            // Passively consult `claude auth status` (local, zero-network, zero Keychain prompt)
+            // so stale `~/.claude.json` metadata never masks a logged-out or mismatched default CLI.
+            if let reported = try? await readReportedCLIStatus(configuration: configuration, timeoutSeconds: 5, graceSeconds: 1) {
+                return reported.presentation
+            }
         }
         let io = NativeCLIStorage(allowInteraction: allowInteraction)
         do {
@@ -340,20 +350,32 @@ import SwitcherCore
         return result
     }
 
+    private func readReportedCLIStatus(configuration: AuthenticationConfiguration,
+                                       timeoutSeconds: TimeInterval = 8,
+                                       graceSeconds: TimeInterval = 2) async throws -> (presentation: CLIStatusPresentation, defaultSubscription: Bool) {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let report = try await CLIStatusReader.read(home: home, timeoutSeconds: timeoutSeconds, graceSeconds: graceSeconds)
+        var result = CLIStatusPresentation.localReport(report, expectedDirectory: home.appendingPathComponent(".claude"), configuration: configuration)
+        if result.defaultSubscription {
+            let document = try? Data(contentsOf: claudeJSON)
+            let metadata = try? CLIIdentity.metadata(CLIJSON.field(document, key: "oauthAccount"))
+            let identity = report.savedRecord(matching: metadata) ?? report.identity
+            result.presentation.identity = identity
+            result.presentation.email = identity.email
+            let matches = profiles.filter { $0.snapshot?.identity.samePrincipal(as: identity) == true }
+            result.presentation.profile = matches.count == 1 ? matches.first?.name : nil
+            if protection.desktopScope == .subscription, identity.isComplete,
+               let desktop = profiles.first(where: { $0.name == current })?.snapshot?.identity,
+               desktop.isComplete, !identity.samePrincipal(as: desktop) {
+                result.presentation.status = .different
+            }
+        }
+        return result
+    }
+
     private func reportedCLIStatus(configuration: AuthenticationConfiguration) async -> (presentation: CLIStatusPresentation, defaultSubscription: Bool) {
         do {
-            let home = FileManager.default.homeDirectoryForCurrentUser
-            let report = try await CLIStatusReader.read(home: home)
-            var result = CLIStatusPresentation.localReport(report, expectedDirectory: home.appendingPathComponent(".claude"), configuration: configuration)
-            if result.defaultSubscription {
-                let document = try? Data(contentsOf: claudeJSON)
-                let metadata = try? CLIIdentity.metadata(CLIJSON.field(document, key: "oauthAccount"))
-                let identity = report.savedRecord(matching: metadata) ?? report.identity
-                result.presentation.identity = identity
-                let matches = profiles.filter { $0.snapshot?.identity.samePrincipal(as: identity) == true }
-                result.presentation.profile = matches.count == 1 ? matches.first?.name : nil
-            }
-            return result
+            return try await readReportedCLIStatus(configuration: configuration)
         } catch {
             var result = CLIStatusPresentation()
             result.detail = (error as? SafetyError)?.localizedDescription ?? "CLI 状态读取失败，请重试。"
@@ -419,8 +441,8 @@ import SwitcherCore
                 throw SafetyError("只支持同步到当前订阅桌面账号；API 或未知模式不执行同步。")
             }
             let io = NativeCLIStorage(), transaction = CLITransaction(io: io)
-            guard try io.containsBackup(target) else {
-                throw SafetyError("未找到此账号的旧 CLI 备份，默认登录保持原样。")
+            guard try hasRecoverableCLILogin(for: .init(profile: target, identity: confirmedIdentity), allowInteraction: true) else {
+                throw SafetyError("未找到此账号可恢复的终端登录，默认登录保持原样。")
             }
             let context = try await cliContext(target: target, io: io)
             guard context.0.identity?.samePrincipal(as: confirmedIdentity) == true else {
@@ -445,7 +467,8 @@ import SwitcherCore
             guard try await stillSameDesktop() else { throw SafetyError("桌面账号或模式在同步期间变化，已保留备份，未覆盖 CLI 登录。") }
             try await prepareOutgoingCLIRecovery(profiles: context.1, target: context.0, io: io)
             guard try await stillSameDesktop() else { throw SafetyError("桌面账号或模式在同步期间变化，已保留备份，未覆盖 CLI 登录。") }
-            try await prepareTargetCLIRecovery(target: context.0, io: io, requireUsableLogin: true)
+            let targetSource = try targetIsolatedStore(for: target, identity: context.0.identity, allowInteraction: true)
+            try await prepareTargetCLIRecovery(target: context.0, io: io, source: targetSource, requireUsableLogin: true)
             guard try await stillSameDesktop() else { throw SafetyError("桌面账号或模式在同步期间变化，已保留备份，未覆盖 CLI 登录。") }
             let home = FileManager.default.homeDirectoryForCurrentUser
             let repository = CLIBindingRepository(file: protection.files.directory.appendingPathComponent("cli-bindings.json"), home: home)

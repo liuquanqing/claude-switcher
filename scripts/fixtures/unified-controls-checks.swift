@@ -81,6 +81,28 @@ private extension CLIConnectionOperations {
     await nativeFollow.choose(.isolated)
     require(launched.count == nativeLaunchCount && nativeFollow.currentBinding?.choice == .isolated,
             "an isolated binding is retained for write-back without launching another login")
+    // When default CLI was thought to match (stale metadata) but official status reports notLoggedIn or unconfirmed,
+    // clicking the terminal button must present actionable choices (including restore), never stay silently unconfirmed.
+    var observedDefaultStatuses: [CLIBindingStatus] = []
+    var staleDefaultOps = nativeFollowOperations
+    staleDefaultOps.hasRecoverableBackup = { _ in true }
+    staleDefaultOps.didObserveDefaultStatus = { _, status in observedDefaultStatuses.append(status) }
+    let staleDefault = CLIConnectionController(operations: staleDefaultOps)
+    defaultStatus = .notLoggedIn
+    await staleDefault.open()
+    require(staleDefault.phase == .choosing && staleDefault.legacyBackupAvailable && staleDefault.defaultLoginAvailable
+                && staleDefault.detail != nil && observedDefaultStatuses == [.notLoggedIn],
+            "clicking terminal when stale default is actually signed out opens choices with restore option instead of doing nothing")
+    defaultStatus = .unconfirmed
+    await staleDefault.open()
+    require(staleDefault.phase == .choosing && !staleDefault.defaultLoginAvailable
+                && staleDefault.detail != nil && observedDefaultStatuses == [.notLoggedIn, .unconfirmed],
+            "unconfirmed default status opens choices with explanation instead of silently doing nothing")
+    defaultStatus = .different
+    await staleDefault.open()
+    require(staleDefault.phase == .mismatched && staleDefault.localRecord == .differentAccount
+                && observedDefaultStatuses == [.notLoggedIn, .unconfirmed, .different],
+            "different default status reports mismatch and updates observed default status")
     var backedUp: [CLIConnectionContext] = []
     var backupDenied = false
     var backupOperations = operations
@@ -146,6 +168,22 @@ private extension CLIConnectionOperations {
     await expiredDefault.open()
     require(expiredDefault.phase == .waitingForLogin && reopenedDefault?.choice == .defaultLogin,
             "an explicit sign-in action reopens the matching default directory without creating a new profile")
+
+    var recoverableDefaultLaunched = false
+    var recoverableObserved: [CLIBindingStatus] = []
+    var recoverableOps = CLIConnectionOperations(context: { context }, load: { try operations.make(.defaultLogin, $0) },
+        save: { _ in }, make: operations.make,
+        access: { .init(status: { _ in .notLoggedIn }, launch: { _, _ in recoverableDefaultLaunched = true }) },
+        localRecord: { _, _ in .sameAccount(.defaultLogin) }, hasRecoverableBackup: { _ in true })
+    recoverableOps.didObserveDefaultStatus = { _, status in recoverableObserved.append(status) }
+    let recoverableDefault = CLIConnectionController(operations: recoverableOps)
+    await recoverableDefault.open()
+    require(recoverableDefault.phase == .choosing && recoverableDefault.legacyBackupAvailable
+                && !recoverableDefaultLaunched && recoverableObserved == [.notLoggedIn],
+            "bound default login that is signed out routes to choices with restore when a backup or isolated login exists")
+    await recoverableDefault.choose(.defaultLogin)
+    require(recoverableDefault.phase == .waitingForLogin && recoverableDefaultLaunched,
+            "explicitly choosing default sign-in from the picker launches sign-in even when a local backup exists")
 
     var backupChecks: [String] = [], restored: [CLIConnectionContext] = [], openedForRecovery: [CLIBinding] = []
     var backupExists = true, backupReadable = true, backupMatches = true

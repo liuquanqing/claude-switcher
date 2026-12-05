@@ -24,6 +24,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     var backupDefaultLogin: (CLIConnectionContext) async throws -> Void = { _ in }
     var focusAuthorizationTerminal: () -> Bool = { false }
     var didVerifyLogin: (CLIConnectionContext, CLIBinding) -> Void = { _, _ in }
+    var didObserveDefaultStatus: (CLIConnectionContext, CLIBindingStatus) -> Void = { _, _ in }
     var localRecord: (CLIIdentity, CLIBinding?) -> CLILocalRecord = { _, _ in .unconfirmed }
     var hasRecoverableBackup: (CLIConnectionContext) throws -> Bool = { _ in false }
     var restoreLegacyBackup: (CLIConnectionContext) async throws -> Void = { _ in
@@ -146,19 +147,49 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 guard stillCurrent(context, generation: generation) else { return }
                 if status == .matched {
                     try await complete(status, binding: candidate, access: access, context: context, generation: generation)
-                } else {
-                    phase = status == .different ? .mismatched : .unconfirmed
+                    return
                 }
+                operations.didObserveDefaultStatus(context, status)
+                guard stillCurrent(context, generation: generation) else { return }
+                if status == .different {
+                    defaultMatches = false
+                    defaultLoginAvailable = false
+                    localRecord = .differentAccount
+                    phase = .mismatched
+                    return
+                }
+                let defaultRecord = operations.localRecord(context.identity, candidate)
+                defaultMatches = false
+                defaultLoginAvailable = status == .notLoggedIn && defaultRecord != .differentAccount
+                if !restoreBlockedFor.contains(context.profile) {
+                    do { legacyBackupAvailable = try operations.hasRecoverableBackup(context) }
+                    catch is CLIInteractionRequired { detail = "旧 CLI 备份暂无法检查。" }
+                    catch { detail = error.localizedDescription }
+                }
+                if detail == nil {
+                    if status == .notLoggedIn {
+                        detail = legacyBackupAvailable
+                            ? "默认终端尚未登录；可直接恢复已保存的终端登录，或选择终端目录。"
+                            : "默认终端尚未登录，请选择要使用的终端目录。"
+                    } else {
+                        detail = "未能确认默认终端登录状态，请选择终端目录或重试。"
+                    }
+                }
+                phase = .choosing
                 return
             }
             if !needsPicker, let binding {
-                try await inspectAndOpen(binding, access: access, context: context, generation: generation)
+                try await inspectAndOpen(binding, access: access, context: context, generation: generation, offerRestoreIfSignedOut: true)
                 return
             }
 
             let defaultBinding = try operations.make(.defaultLogin, context.identity)
             let defaultStatus = try await access.status(defaultBinding)
             guard stillCurrent(context, generation: generation) else { return }
+            if defaultStatus == .notLoggedIn || defaultStatus == .different {
+                operations.didObserveDefaultStatus(context, defaultStatus)
+                guard stillCurrent(context, generation: generation) else { return }
+            }
             let defaultRecord = operations.localRecord(context.identity, defaultBinding)
             defaultMatches = defaultStatus == .matched
             if defaultMatches { restoreBlockedFor.remove(context.profile) }
@@ -177,15 +208,27 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     }
 
     private func inspectAndOpen(_ candidate: CLIBinding, access: CLIConnectionAccess,
-                                context: CLIConnectionContext, generation: Int) async throws {
+                                context: CLIConnectionContext, generation: Int,
+                                offerRestoreIfSignedOut: Bool) async throws {
         let status = try await access.status(candidate)
         guard stillCurrent(context, generation: generation) else { return }
+        if candidate.choice == .defaultLogin, status == .notLoggedIn || status == .different {
+            operations.didObserveDefaultStatus(context, status)
+            guard stillCurrent(context, generation: generation) else { return }
+        }
         let differs = status == .different || (status == .notLoggedIn
             && operations.localRecord(context.identity, candidate) == .differentAccount)
         if candidate.choice == .defaultLogin {
             defaultMatches = status == .matched
             if defaultMatches { restoreBlockedFor.remove(context.profile) }
             defaultLoginAvailable = !differs && (defaultMatches || status == .notLoggedIn)
+            if offerRestoreIfSignedOut, !differs, status == .notLoggedIn, !restoreBlockedFor.contains(context.profile),
+               (try? operations.hasRecoverableBackup(context)) == true {
+                legacyBackupAvailable = true
+                detail = "默认终端尚未登录；可直接恢复已保存的终端登录，或选择终端目录。"
+                phase = .choosing
+                return
+            }
         }
         guard !differs, status == .matched || status == .notLoggedIn else {
             checkedAt = Date()
@@ -247,7 +290,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 ?? operations.make(selected, context.identity)
             let access = try await operations.access()
             guard stillCurrent(context, generation: generation) else { return }
-            try await inspectAndOpen(chosen, access: access, context: context, generation: generation)
+            try await inspectAndOpen(chosen, access: access, context: context, generation: generation, offerRestoreIfSignedOut: false)
         } catch {
             guard stillCurrent(context, generation: generation) else { return }
             recordFailure(error)
@@ -322,6 +365,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     func defaultLoginDidChange() {
         refreshLocalRecord()
         defaultLoginAvailable = false
+        legacyBackupAvailable = false
         guard choice == .defaultLogin else { return }
         if phase == .waitingForLogin { checkedAt = nil; return }
         generation += 1; phase = .unconfirmed; checkedAt = nil; clearFeedback()

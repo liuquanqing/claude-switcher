@@ -138,7 +138,7 @@ actor FixtureGuardWorker: GuardWorking {
   let fakeNativeHome = root.appendingPathComponent("recovery-native-home")
   let fakeNative = fakeNativeHome.appendingPathComponent(".local/bin/claude")
   try FileManager.default.createDirectory(at:fakeNative.deletingLastPathComponent(),withIntermediateDirectories:true)
-  try "#!/bin/sh\n[ \"$1\" = -p ] && [ \"$2\" = /usage ] || exit 5\n[ -n \"$CLAUDE_CONFIG_DIR\" ] && [ \"$PWD\" -ef \"$CLAUDE_CONFIG_DIR\" ] || exit 6\n[ -z \"$ANTHROPIC_API_KEY$CLAUDE_ENV_FILE\" ] || exit 7\nprintf fixture > \"$CLAUDE_CONFIG_DIR/native-invoked\"\n".write(to:fakeNative,atomically:true,encoding:.utf8)
+  try "#!/bin/sh\n[ \"$1\" = -p ] && [ \"$2\" = ok ] && [ \"$3\" = --model ] && [ \"$4\" = haiku ] && [ \"$5\" = --max-turns ] && [ \"$6\" = 1 ] || exit 5\n[ -n \"$CLAUDE_CONFIG_DIR\" ] && [ \"$PWD\" -ef \"$CLAUDE_CONFIG_DIR\" ] || exit 6\n[ -z \"$ANTHROPIC_API_KEY$CLAUDE_ENV_FILE\" ] || exit 7\nprintf fixture > \"$CLAUDE_CONFIG_DIR/native-invoked\"\n".write(to:fakeNative,atomically:true,encoding:.utf8)
   try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:fakeNative.path)
   try FileManager.default.createDirectory(at:retainedRoot,withIntermediateDirectories:true)
   try await OfficialCLIRecovery.runOfficial(home:fakeNativeHome,directory:retainedRoot,inherited:["PATH":"/usr/bin:/bin","ANTHROPIC_API_KEY":"fixture","CLAUDE_ENV_FILE":"/fixture/env"])
@@ -186,6 +186,18 @@ actor FixtureGuardWorker: GuardWorking {
    try await OfficialCLIRecovery.runOfficial(home:fakeNativeHome,directory:retainedRoot,inherited:["PATH":"/usr/bin:/bin"],timeoutSeconds:1,terminationGrace:0.1)
   }
   require(true,"repeated fast native exits complete through callbacks without a task-thread waitUntilExit hang")
+  require(OfficialCLIRecovery.isPostAuthInferenceResponse("{\"type\":\"result\",\"is_error\":true,\"num_turns\":1,\"result\":\"429 rate_limit exceeded\"}")
+          && !OfficialCLIRecovery.isPostAuthInferenceResponse("{\"type\":\"result\",\"is_error\":true,\"num_turns\":1,\"result\":\"Not logged in · Please run /login\"}")
+          && !OfficialCLIRecovery.isPostAuthInferenceResponse("invalid_grant: refresh token revoked"),
+          "post-auth 429/quota rejections allow workspace readback while auth failures still reject")
+  try "#!/bin/sh\nprintf '{\"type\":\"result\",\"is_error\":true,\"num_turns\":1,\"result\":\"You have hit your usage limit (429)\"}\n'; exit 1\n".write(to:fakeNative,atomically:true,encoding:.utf8)
+  try await OfficialCLIRecovery.runOfficial(home:fakeNativeHome,directory:retainedRoot,inherited:["PATH":"/usr/bin:/bin"],timeoutSeconds:2,terminationGrace:0.2)
+  require(true,"post-auth 429 exit allows recover() to inspect whether OAuth rotation succeeded")
+  try "#!/bin/sh\nprintf '{\"type\":\"result\",\"is_error\":true,\"num_turns\":1,\"result\":\"Not logged in · Please run /login\"}\n'; exit 1\n".write(to:fakeNative,atomically:true,encoding:.utf8)
+  var authFailureRejected = false
+  do { try await OfficialCLIRecovery.runOfficial(home:fakeNativeHome,directory:retainedRoot,inherited:["PATH":"/usr/bin:/bin"],timeoutSeconds:2,terminationGrace:0.2) }
+  catch { authFailureRejected = true }
+  require(authFailureRejected,"auth failure exit from official CLI still fails runOfficial")
   var metadataOnly = false
   let fixtureExists = try KeychainReadAccess.contains(service:"fixture",account:"fixture",perform:{ query,_ in
    let q = query as NSDictionary
@@ -353,7 +365,11 @@ actor FixtureGuardWorker: GuardWorking {
           "manual sync fixes the default login without switching the desktop")
   store.cliStatus = .different; store.defaultCLISyncNeedsReview = true
   require(!store.canSyncDefaultCLI, "unconfirmed rollback suppresses the sync action")
-  store.defaultCLISyncNeedsReview = false; store.cliStatus = .matched
+  store.defaultCLISyncNeedsReview = false; store.cliStatus = .needsLogin; store.cliRecoverableForCurrent = false
+  require(!store.canSyncDefaultCLI, "signed-out default without recoverable login does not show sync banner")
+  store.cliRecoverableForCurrent = true
+  require(store.canSyncDefaultCLI, "signed-out default with recoverable backup or isolated login offers one-click sync")
+  store.cliRecoverableForCurrent = false; store.cliStatus = .matched
   store.protection.disable()
   require(store.followNotice(target: "Design", restoration: .needsLogin, previousTerminals: 2)
           == "桌面已切换；Design 还没有保存的终端登录，默认终端仍是上一个账号。请在终端里登录该账号。 还有 2 个终端进程在运行，未被关闭。",

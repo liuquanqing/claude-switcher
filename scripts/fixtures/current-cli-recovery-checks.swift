@@ -37,7 +37,7 @@ import SwitcherCore
     let code = #"""
     #!/bin/sh
     if [ "$1" = "--version" ]; then printf '2.1.314 (Claude Code)\n'; exit 0; fi
-    [ "$1" = "-p" ] && [ "$2" = "/usage" ] || exit 90
+    [ "$1" = "-p" ] && [ "$2" = "ok" ] && [ "$3" = "--model" ] && [ "$4" = "haiku" ] && [ "$5" = "--max-turns" ] && [ "$6" = "1" ] || exit 90
     [ -z "$CLAUDE_CONFIG_DIR" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && [ -z "$CLAUDE_CODE_OAUTH_REFRESH_TOKEN" ] || exit 91
     mode=$(/bin/cat "$HOME/scenario")
     printf 'called\n' >> "$HOME/calls"

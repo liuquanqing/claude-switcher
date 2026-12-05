@@ -238,6 +238,8 @@ final class Store: ObservableObject {
     @Published var cliBackupNotice: (target: CLIProfileIdentity, message: String)?
     /// Target whose terminal login did not follow the desktop; retry from the banner.
     @Published var cliFollowPending: String?
+    /// True when default CLI is logged out but the current profile has a recoverable backup or isolated login.
+    @Published var cliRecoverableForCurrent = false
     @Published var defaultCLISyncNeedsReview = false
     var currentCLIBackupAttemptAt: Date?
     var currentCLIRenewalPolicy = CLIRenewalPolicy()

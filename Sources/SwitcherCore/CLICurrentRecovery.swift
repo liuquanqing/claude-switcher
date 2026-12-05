@@ -99,7 +99,9 @@ public struct CLIInteractionRequired: Error, LocalizedError, Sendable {
             let old = try io.readBackup(target.name)
             if let old {
                 let backup = try CLIBackup(data: old)
-                guard try backup.login.identity?.samePrincipal(as: expected) == true else { return .backupPending }
+                if backup.login.hasSecrets {
+                    guard try backup.login.identity?.samePrincipal(as: expected) == true else { return .backupPending }
+                }
             }
             let data = try CLIBackup.verifiedData(login: recovered, identity: actual, now: now())
             guard try contextIsCurrent(), try live() == recovered, try io.readBackup(target.name) == old else { return .contextChanged }
