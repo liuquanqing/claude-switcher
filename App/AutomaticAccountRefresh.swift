@@ -43,6 +43,7 @@ struct LocalAccountObservation: Equatable {
             profiles[index].snapshot = nil; profiles[index].usageState = .notRequested
             resetCurrentCLIRecoveryObservation()
             invalidateCLIStatus()
+            updateCLIRoute()
             cliConnection.contextDidChange()
         }
         return changed

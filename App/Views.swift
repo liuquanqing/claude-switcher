@@ -182,6 +182,11 @@ struct Header: View {
         connection.preferredChoice ?? connection.currentBinding?.choice
     }
 
+    /// With directory routing the observed status is always the current account's own directory.
+    private var statusAppliesToTerminal: Bool {
+        store.cliRoutingEnabled || effectiveTerminalChoice != .isolated
+    }
+
     private var terminalDirectoryLabel: String? {
         guard subscriptionDesktop else { return nil }
         if let choice = effectiveTerminalChoice {
@@ -196,7 +201,7 @@ struct Header: View {
 
     private var terminalNeedsAttention: Bool {
         guard subscriptionDesktop else { return false }
-        if effectiveTerminalChoice != .isolated,
+        if statusAppliesToTerminal,
            store.cliStatus == .different || store.cliStatus == .needsLogin || store.cliFollowPending == store.current {
             return true
         }
@@ -211,7 +216,7 @@ struct Header: View {
     private var terminalConfirmedMatched: Bool {
         guard subscriptionDesktop else { return false }
         if connection.phase == .matched && connection.checkedAt != nil { return true }
-        if effectiveTerminalChoice != .isolated {
+        if statusAppliesToTerminal {
             if store.cliStatus == .matched { return true }
             if store.cliStatus == .reported {
                 if store.cliProfile == store.current { return true }
@@ -228,7 +233,7 @@ struct Header: View {
         guard subscriptionDesktop else { return .neutral }
         if connection.phase == .failed { return .failed }
         if terminalNeedsAttention { return .attention }
-        if effectiveTerminalChoice != .isolated {
+        if statusAppliesToTerminal {
             if store.cliStatus == .refreshNeeded { return .attention }
             if store.cliStatus == .otherAuthentication || store.cliStatus == .unsupportedStorage { return .otherAuth }
         }
@@ -270,7 +275,7 @@ struct Header: View {
         } else {
             lines.append(appText("cli.openTerminalHelp", language: language, arguments: ["account": account]))
         }
-        if effectiveTerminalChoice != .isolated {
+        if statusAppliesToTerminal {
             switch store.cliStatus {
             case .needsLogin:
                 lines.append(appText("cli.helpNeedsLogin", language: language))
@@ -320,7 +325,7 @@ struct Header: View {
                 ?? appText("cli.metaUnset", language: language)
             return (label, .bad)
         }
-        if effectiveTerminalChoice != .isolated {
+        if statusAppliesToTerminal {
             switch store.cliStatus {
             case .needsLogin: return (appText("cli.badgeNeedsLogin", language: language), .warn)
             case .different: return (appText("cli.badgeDifferent", language: language), .warn)
@@ -722,12 +727,12 @@ struct TerminalStrip: View {
     }
 
     private var defaultMismatch: Bool {
-        !isolatedBinding && store.cliStatus == .different
+        (store.cliRoutingEnabled || !isolatedBinding) && store.cliStatus == .different
     }
 
     private var usageLoginRequired: Bool {
         if showsConnectionPhase && verifiedMatch { return false }
-        return store.active?.usageState == .loginRequired || (!isolatedBinding && store.cliStatus == .needsLogin)
+        return store.active?.usageState == .loginRequired || ((store.cliRoutingEnabled || !isolatedBinding) && store.cliStatus == .needsLogin)
     }
 
     private func maskedEmail(_ email: String) -> String? {

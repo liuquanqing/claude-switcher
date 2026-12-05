@@ -3,8 +3,12 @@ import SwitcherCore
 
 @MainActor extension Store {
     func cliConfiguration(cwd: URL = FileManager.default.homeDirectoryForCurrentUser) -> AuthenticationConfiguration {
-        AuthenticationConfiguration.read(home: FileManager.default.homeDirectoryForCurrentUser,
-                                         cwd: cwd, environment: ProcessInfo.processInfo.environment)
+        var environment = ProcessInfo.processInfo.environment
+        // The shell routing hook may export CLAUDE_CONFIG_DIR into this process when it was started
+        // from zsh; Switcher itself always resolves directories explicitly.
+        if cliRoutingEnabled { environment.removeValue(forKey: "CLAUDE_CONFIG_DIR") }
+        return AuthenticationConfiguration.read(home: FileManager.default.homeDirectoryForCurrentUser,
+                                                cwd: cwd, environment: environment)
     }
     private func requireSupportedCLI() throws {
         let config = cliConfiguration()
@@ -206,6 +210,8 @@ import SwitcherCore
         let result = await operation()
         guard cliStatusGeneration == generationAtStart else { return }
         guard current == profileAtStart else { invalidateCLIStatus(); return }
+        // A transient read failure never replaces a completed observation.
+        if result.transientFailure, cliStatusCheckedAt != nil { return }
         // A saved account label is weaker than an explicit official report.
         if result.metadataOnly, cliStatus == .needsLogin, cliStatusCheckedAt != nil, result.status != .different { return }
         let sameIdentity = result.identity.map { cliObservedIdentity?.samePrincipal(as: $0) == true } ?? false
@@ -224,18 +230,23 @@ import SwitcherCore
             return // Retain the original verification time; metadata is not a new check.
         }
         cliProfile = result.profile; cliEmail = result.email; cliStatusDetail = result.detail
-        cliStatus = result.status; cliStandaloneVerified = result.standaloneVerified; cliStatusCheckedAt = result.metadataOnly ? nil : Date()
+        cliStatus = result.status; cliStandaloneVerified = result.standaloneVerified; cliStatusCheckedAt = (result.metadataOnly || result.transientFailure) ? nil : Date()
         if result.status == .matched || (result.status == .reported && result.profile == current) {
             cliRecoveryExhaustedProfiles.remove(current)
             cliRecoverableForCurrent = false
             setCLIFollowPending(nil)
             cliConnection.markDefaultLoginVerified()
         } else if result.status == .needsLogin {
-            let recoverable = await hasPassiveRecoverableCLILoginForCurrent()
-            guard cliStatusGeneration == generationAtStart, current == profileAtStart else { return }
-            cliRecoverableForCurrent = recoverable
-            if !recoverable && cliFollowPending == current {
-                setCLIFollowPending(nil)
+            if cliRoutingEnabled {
+                cliRecoverableForCurrent = false
+                if cliFollowPending != nil { setCLIFollowPending(nil) }
+            } else {
+                let recoverable = await hasPassiveRecoverableCLILoginForCurrent()
+                guard cliStatusGeneration == generationAtStart, current == profileAtStart else { return }
+                cliRecoverableForCurrent = recoverable
+                if !recoverable && cliFollowPending == current {
+                    setCLIFollowPending(nil)
+                }
             }
         } else {
             cliRecoverableForCurrent = false
@@ -270,12 +281,14 @@ import SwitcherCore
         cliScopeObservation = protection.$desktopScope.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.resetCurrentCLIRecoveryObservation()
             self?.invalidateCLIStatus()
+            self?.updateCLIRoute()
         }
     }
 
     /// Network verification is still gated. Only its final result is published to the UI.
     func refreshCLI(verify: Bool = false, allowInteraction: Bool = false) async {
         guard !isDemo else { return }
+        if cliRoutingEnabled { updateCLIRoute() }
         // Metadata observations retain stronger completed results only while the
         // account and organization still match; external login changes invalidate them.
         await updateCLIStatus { await evaluateCLIStatus(verify: verify, allowInteraction: allowInteraction) }
@@ -297,9 +310,18 @@ import SwitcherCore
             guard verify, reported.defaultSubscription else { return result }
         } else if !verify {
             // Passively consult `claude auth status` (local, zero-network, zero Keychain prompt)
-            // so stale `~/.claude.json` metadata never masks a logged-out or mismatched default CLI.
-            if let reported = try? await readReportedCLIStatus(configuration: configuration, timeoutSeconds: 5, graceSeconds: 1) {
+            // in the current account's routed directory, so stale metadata never masks its real state.
+            let routed = cliRoutingEnabled ? currentCLIRoute()?.directory : nil
+            if let reported = try? await readReportedCLIStatus(configuration: configuration, directory: routed,
+                                                               timeoutSeconds: 5, graceSeconds: 1) {
                 return reported.presentation
+            }
+            if cliRoutingEnabled {
+                // Never fall back to the default directory's metadata: it may belong to another account.
+                var pending = CLIStatusPresentation()
+                pending.transientFailure = true
+                pending.detail = "终端状态暂未读取到，稍后自动重试。"
+                return pending
             }
         }
         let io = NativeCLIStorage(allowInteraction: allowInteraction)
@@ -365,13 +387,17 @@ import SwitcherCore
     }
 
     private func readReportedCLIStatus(configuration: AuthenticationConfiguration,
+                                       directory: URL? = nil,
                                        timeoutSeconds: TimeInterval = 8,
                                        graceSeconds: TimeInterval = 2) async throws -> (presentation: CLIStatusPresentation, defaultSubscription: Bool) {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let report = try await CLIStatusReader.read(home: home, timeoutSeconds: timeoutSeconds, graceSeconds: graceSeconds)
-        var result = CLIStatusPresentation.localReport(report, expectedDirectory: home.appendingPathComponent(".claude"), configuration: configuration)
+        let defaultDirectory = home.appendingPathComponent(".claude")
+        let routed = directory.flatMap { $0.standardizedFileURL.path == defaultDirectory.standardizedFileURL.path ? nil : $0 }
+        let report = try await CLIStatusReader.read(home: home, configurationDirectory: routed,
+                                                    timeoutSeconds: timeoutSeconds, graceSeconds: graceSeconds)
+        var result = CLIStatusPresentation.localReport(report, expectedDirectory: routed ?? defaultDirectory, configuration: configuration)
         if result.defaultSubscription {
-            let document = try? Data(contentsOf: claudeJSON)
+            let document = try? Data(contentsOf: routed.map { $0.appendingPathComponent(".claude.json") } ?? claudeJSON)
             let metadata = try? CLIIdentity.metadata(CLIJSON.field(document, key: "oauthAccount"))
             let identity = report.savedRecord(matching: metadata) ?? report.identity
             result.presentation.identity = identity
@@ -396,7 +422,8 @@ import SwitcherCore
 
     private func reportedCLIStatus(configuration: AuthenticationConfiguration) async -> (presentation: CLIStatusPresentation, defaultSubscription: Bool) {
         do {
-            return try await readReportedCLIStatus(configuration: configuration)
+            return try await readReportedCLIStatus(configuration: configuration,
+                                                   directory: cliRoutingEnabled ? currentCLIRoute()?.directory : nil)
         } catch {
             var result = CLIStatusPresentation()
             result.detail = (error as? SafetyError)?.localizedDescription ?? "CLI 状态读取失败，请重试。"

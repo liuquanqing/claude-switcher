@@ -194,10 +194,11 @@ enum CLITerminalLaunch {
         }, save: { [weak self] binding in
             if self?.isDemo == true { demoBindings[try CLIBinding.key(binding.identity)] = binding; return }
             try repository.save(binding)
+            self?.updateCLIRoute()
         }, make: { [weak self] choice, identity in
             var directory = try CLIBinding.directory(for: choice, identity: identity, home: home)
             if choice == .isolated, let self, !self.isDemo, self.active?.snapshot?.identity.samePrincipal(as: identity) == true,
-               ProfileTransaction.validName(self.current) {
+               ProfileTransaction.validName(self.current), !FileManager.default.fileExists(atPath: directory.path) {
                 let existing = home.appendingPathComponent(".claude-switcher-cli").appendingPathComponent(self.current)
                 if FileManager.default.fileExists(atPath: existing.path) { directory = existing }
             }
@@ -209,11 +210,19 @@ enum CLITerminalLaunch {
             return try await self.prepareCLIConnection(home: home)
         }, usesDefaultLogin: { [weak self] identity in
             guard let self else { return false }
+            if self.cliRoutingEnabled {
+                // Only when the routed default directory actually holds this account; otherwise the
+                // account may freely pick its own isolated directory (no credential is moved).
+                return self.active?.snapshot?.identity.samePrincipal(as: identity) == true
+                    && self.currentCLIRoute()?.choice == .defaultLogin
+                    && self.cliObservedIdentity?.samePrincipal(as: identity) == true
+            }
             return self.cliObservedIdentity?.samePrincipal(as: identity) == true
                 || (self.isDemo && self.cliStatus == .matched && self.cliProfile == self.current)
         }, backupDefaultLogin: { [weak self] expected in
             guard let self else { throw SafetyError("CLI 备份尚未完成。") }
-            if self.isDemo { return }
+            // Directory routing never copies credentials: a copy of a rotating refresh token goes stale.
+            if self.isDemo || self.cliRoutingEnabled { return }
             guard self.current == expected.profile,
                   self.active?.snapshot?.identity.samePrincipal(as: expected.identity) == true else {
                 throw SafetyError("账号已变化，未更新 CLI 备份。")
@@ -227,12 +236,15 @@ enum CLITerminalLaunch {
         }, didVerifyLogin: { [weak self] expected, binding in
             self?.cliRecoveryExhaustedProfiles.remove(expected.profile)
             self?.clearStaleCLIUsageLoginNotice(profile: expected.profile, identity: binding.identity)
-            if binding.choice == .defaultLogin {
+            if binding.choice == .defaultLogin || self?.cliRoutingEnabled == true {
                 self?.publishLinkedDefaultCLIReport(binding.identity, profile: expected.profile)
             }
         }, didObserveDefaultStatus: { [weak self] expected, status in
             guard let self, !self.isDemo, self.current == expected.profile,
                   self.active?.snapshot?.identity.samePrincipal(as: expected.identity) == true else { return }
+            // The published status describes the routed directory; a default-directory probe only
+            // speaks for an account routed to the default directory.
+            if self.cliRoutingEnabled, self.currentCLIRoute()?.choice != .defaultLogin { return }
             if status == .notLoggedIn {
                 self.cliStatusGeneration += 1
                 self.cliObservedIdentity = nil
@@ -290,7 +302,7 @@ enum CLITerminalLaunch {
                     isolatedMetadata: isolated, expected: identity)
             } catch { return .unconfirmed }
         }, hasRecoverableBackup: { [weak self] expected in
-            guard let self, !self.isDemo, self.current == expected.profile,
+            guard let self, !self.isDemo, !self.cliRoutingEnabled, self.current == expected.profile,
                   ProfileTransaction.validName(expected.profile) else { return false }
             return try self.hasRecoverableCLILogin(for: expected, allowInteraction: true)
         }, restoreLegacyBackup: { [weak self] expected in

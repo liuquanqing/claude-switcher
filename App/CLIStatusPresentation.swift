@@ -11,6 +11,8 @@ struct CLIStatusPresentation: Equatable, Sendable {
     var standaloneVerified = false
     /// Saved identity metadata alone is not a completed login check.
     var metadataOnly = false
+    /// The local report could not be read this round; keep the last completed observation.
+    var transientFailure = false
 }
 
 /// Only interprets the official CLI's local report. No token, Keychain or network

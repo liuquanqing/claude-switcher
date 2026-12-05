@@ -13,6 +13,9 @@ enum CLIStatusReader {
             environment["HOME"] = home.path
             if let configurationDirectory {
                 environment = CLITerminalLaunch.environment(home: home, directory: configurationDirectory, inherited: environment)
+            } else {
+                // The default directory is meant: never inherit a routed directory from a parent shell.
+                environment.removeValue(forKey: "CLAUDE_CONFIG_DIR")
             }
             if let proxy { environment = proxy.environment(environment, bypass: "localhost,127.0.0.1,::1") }
             environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"

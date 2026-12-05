@@ -242,6 +242,8 @@ final class Store: ObservableObject {
     @Published var cliRecoverableForCurrent = false
     /// Profiles whose saved CLI refresh credentials were rejected as invalid/revoked this session.
     var cliRecoveryExhaustedProfiles: Set<String> = []
+    /// An external account change observed by reloadList re-routes once the profile list is rebuilt.
+    var routeAfterReload = false
     @Published var defaultCLISyncNeedsReview = false
     var currentCLIBackupAttemptAt: Date?
     var currentCLIRenewalPolicy = CLIRenewalPolicy()
@@ -372,9 +374,11 @@ final class Store: ObservableObject {
             try? fm.createDirectory(at: parkDir.appendingPathComponent(p), withIntermediateDirectories: true)
         }
         reloadList()
+        updateCLIRoute()
         if let savedPending = UserDefaults.standard.string(forKey: Self.cliFollowPendingKey) {
-            if savedPending == current { cliFollowPending = savedPending }
-            else { UserDefaults.standard.removeObject(forKey: Self.cliFollowPendingKey) }
+            // Directory routing has no pending follow; clear any value left by an older version.
+            UserDefaults.standard.removeObject(forKey: Self.cliFollowPendingKey)
+            _ = savedPending
         }
         desktopObservation = DesktopLifecycleObservation(center: NSWorkspace.shared.notificationCenter) { [weak self] note in
             MainActor.assumeIsolated {
@@ -422,6 +426,7 @@ final class Store: ObservableObject {
             current = observedProfile
             if cliFollowPending != nil && cliFollowPending != observedProfile { setCLIFollowPending(nil) }
             resetCurrentCLIRecoveryObservation(); invalidateCLIStatus()
+            routeAfterReload = true
         }
         claudeRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
         profiles = allProfileNames().map { n in
@@ -433,6 +438,7 @@ final class Store: ObservableObject {
             return Profile(name: n, snapshot: snapshot, signedIn: profileHasLocalData(directory: profileDir(n), cached: snapshot),
                            usageState: snapshot == nil ? .notRequested : .cached)
         }
+        if routeAfterReload { routeAfterReload = false; updateCLIRoute() }
         onChange?()
     }
 

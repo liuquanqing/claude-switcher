@@ -49,6 +49,15 @@ struct DesktopOnlySwitchOffer: Equatable {
                 self.protection.refreshStatus()
             })
             reloadList()
+            if cliRoutingEnabled {
+                // New `claude` processes follow the desktop through the route file; no credential moves.
+                setCLIFollowPending(nil)
+                updateCLIRoute()
+                cliConnection.contextDidChange()
+                await refreshCLI(verify: false)
+                if announce { banner = "桌面已切换。" }
+                return
+            }
             let follow = await followDefaultCLI(to: target, terminalsBefore: terminalsBefore)
             await refreshCLI(verify: false)
             if let follow { presentCLIRestoration(follow.restoration, target: target, identity: active?.snapshot?.identity) }
@@ -309,7 +318,9 @@ struct DesktopOnlySwitchOffer: Equatable {
     }
 
     var canSyncDefaultCLI: Bool {
-        protection.desktopScope == .subscription && !defaultCLISyncNeedsReview &&
+        // Directory routing has nothing to sync: each account keeps its own single login.
+        guard !cliRoutingEnabled else { return false }
+        return protection.desktopScope == .subscription && !defaultCLISyncNeedsReview &&
             (cliStatus == .different || cliFollowPending == current || (cliStatus == .needsLogin && cliRecoverableForCurrent))
     }
 

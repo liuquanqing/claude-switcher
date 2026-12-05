@@ -15,6 +15,15 @@ import SwitcherCore
             return
         }
         guard await prepareTerminalIdentity() else { return }
+        if cliRoutingEnabled {
+            // One click, no directory picker: open the current account's own directory, or sign in there once.
+            guard let route = updateCLIRoute() else {
+                await cliConnection.open(showLoginChoices: true)
+                return
+            }
+            await cliConnection.choose(route.choice)
+            return
+        }
         let usesDefault = (active?.snapshot?.identity).map { cliObservedIdentity?.samePrincipal(as: $0) == true } ?? false
         let showChoices = (cliConnection.currentBinding == nil && !usesDefault)
             || (cliStatus == .needsLogin && cliRecoverableForCurrent)

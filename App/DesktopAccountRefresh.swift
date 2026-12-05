@@ -24,6 +24,7 @@ import SwitcherCore
         profiles[index].signedIn = true
         cliConnection.contextDidChange()
         if !isDemo { saveCache(name, snapshot) }
+        if name == current { updateCLIRoute() }
     }
 
     /// First-install refresh must establish the active desktop identity before

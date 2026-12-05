@@ -378,10 +378,10 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         refreshLocalRecord()
     }
     func markDefaultLoginVerified() {
-        guard phase == .waitingForLogin, binding?.choice == .defaultLogin else { return }
+        guard phase == .waitingForLogin, let binding else { return }
         checkedAt = Date()
         phase = .matched
-        localRecord = .sameAccount(.defaultLogin)
+        localRecord = .sameAccount(binding.choice)
         clearFeedback()
     }
     func defaultLoginDidChange() {
