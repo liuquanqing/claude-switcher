@@ -225,6 +225,7 @@ enum CLITerminalLaunch {
                   !terminal.isTerminated else { return false }
             return terminal.isActive || terminal.activate(options: [])
         }, didVerifyLogin: { [weak self] expected, binding in
+            self?.cliRecoveryExhaustedProfiles.remove(expected.profile)
             self?.clearStaleCLIUsageLoginNotice(profile: expected.profile, identity: binding.identity)
             if binding.choice == .defaultLogin {
                 self?.publishLinkedDefaultCLIReport(binding.identity, profile: expected.profile)
@@ -241,7 +242,7 @@ enum CLITerminalLaunch {
                 self.cliStatusDetail = "CLI 报告默认配置未登录。"
                 self.cliStandaloneVerified = false
                 self.cliStatusCheckedAt = Date()
-                self.cliRecoverableForCurrent = self.hasPassiveRecoverableCLILoginForCurrent()
+                self.cliRecoverableForCurrent = false
                 self.cliConnection.refreshLocalRecord()
             } else if status == .different {
                 self.cliStatusGeneration += 1
@@ -295,7 +296,9 @@ enum CLITerminalLaunch {
         }, restoreLegacyBackup: { [weak self] expected in
             guard let self else { throw SafetyError("旧 CLI 备份无法恢复。") }
             guard await self.moveTerminal(to: expected.profile, confirmedIdentity: expected.identity) else {
-                throw SafetyError(self.banner ?? "旧 CLI 备份无法恢复。")
+                let reason = self.banner ?? "旧 CLI 备份无法恢复。"
+                if !self.defaultCLISyncNeedsReview { self.banner = nil }
+                throw SafetyError(reason)
             }
         }))
     }
@@ -309,7 +312,8 @@ enum CLITerminalLaunch {
     }
 
     func hasRecoverableCLILogin(for expected: CLIConnectionContext, allowInteraction: Bool) throws -> Bool {
-        guard !isDemo, ProfileTransaction.validName(expected.profile), expected.identity.isComplete else { return false }
+        guard !isDemo, ProfileTransaction.validName(expected.profile), expected.identity.isComplete,
+              !cliRecoveryExhaustedProfiles.contains(expected.profile) else { return false }
         if let data = try KeychainReadAccess.read(service: switcherService, account: "cli-" + expected.profile,
                                                   allowInteraction: allowInteraction) {
             let backup = try CLIBackup(data: data)
@@ -330,20 +334,25 @@ enum CLITerminalLaunch {
         return false
     }
 
-    /// Passive background check: never decrypts Keychain data (avoiding macOS ACL prompts).
-    /// Only inspects non-secret local files and zero-ACL Keychain attributes (`kSecReturnAttributes`).
-    func hasPassiveRecoverableCLILoginForCurrent() -> Bool {
+    /// Passive background check: never decrypts Keychain data and never guesses from stale
+    /// `.claude.json` or empty Keychain stubs. Only reports recoverable when the account's isolated
+    /// directory actually reports `loggedIn == true` via local `claude auth status` (zero network,
+    /// zero Keychain prompt) and recovery has not already been exhausted for this profile.
+    func hasPassiveRecoverableCLILoginForCurrent() async -> Bool {
         guard !isDemo, protection.desktopScope == .subscription,
               ProfileTransaction.validName(current),
+              !cliRecoveryExhaustedProfiles.contains(current),
               let identity = active?.snapshot?.identity, identity.isComplete else { return false }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let repository = CLIBindingRepository(file: protection.files.directory.appendingPathComponent("cli-bindings.json"), home: home)
-        if let directory = try? CLIDefaultMirror.isolatedDirectory(identity: identity, profile: current, home: home, repository: repository),
-           let docData = try? Data(contentsOf: directory.appendingPathComponent(".claude.json")),
-           let metadata = try? CLIIdentity.metadata(CLIJSON.field(docData, key: "oauthAccount")),
-           metadata.samePrincipal(as: identity) {
-            return true
+        guard let directory = try? CLIDefaultMirror.isolatedDirectory(identity: identity, profile: current, home: home, repository: repository),
+              let report = try? await CLIStatusReader.read(home: home, configurationDirectory: directory, timeoutSeconds: 4, graceSeconds: 1),
+              report.loggedIn, report.authMethod == "claude.ai" else {
+            return false
         }
-        return (try? KeychainReadAccess.contains(service: switcherService, account: "cli-" + current)) == true
+        let docData = try? Data(contentsOf: directory.appendingPathComponent(".claude.json"))
+        let metadata = docData.flatMap { try? CLIIdentity.metadata(CLIJSON.field($0, key: "oauthAccount")) }
+        let observed = report.savedRecord(matching: metadata) ?? report.identity
+        return observed.samePrincipal(as: identity)
     }
 }

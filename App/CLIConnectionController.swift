@@ -269,7 +269,12 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 legacyBackupAvailable = false
                 restoreBlockedFor.insert(expected.profile)
                 phase = .unconfirmed
-            } else { phase = .choosing }
+            } else {
+                if message.contains("已失效") || message.contains("已无法自动恢复") || message.contains("未找到此账号可恢复") {
+                    legacyBackupAvailable = false
+                }
+                phase = .choosing
+            }
         }
     }
     func choose(_ selected: CLIBindingChoice) async {
@@ -361,6 +366,23 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     func resetChoice() {
         guard !isBusy else { return }
         generation += 1; phase = .choosing; clearFeedback()
+    }
+    func cancelWaiting() {
+        guard phase == .waitingForLogin else { return }
+        generation += 1; phase = .unconfirmed; checkedAt = nil; clearFeedback()
+        refreshLocalRecord()
+    }
+    func dismissFailure() {
+        guard phase == .failed else { return }
+        generation += 1; phase = .unconfirmed; clearFeedback()
+        refreshLocalRecord()
+    }
+    func markDefaultLoginVerified() {
+        guard phase == .waitingForLogin, binding?.choice == .defaultLogin else { return }
+        checkedAt = Date()
+        phase = .matched
+        localRecord = .sameAccount(.defaultLogin)
+        clearFeedback()
     }
     func defaultLoginDidChange() {
         refreshLocalRecord()

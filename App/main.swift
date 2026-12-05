@@ -240,6 +240,8 @@ final class Store: ObservableObject {
     @Published var cliFollowPending: String?
     /// True when default CLI is logged out but the current profile has a recoverable backup or isolated login.
     @Published var cliRecoverableForCurrent = false
+    /// Profiles whose saved CLI refresh credentials were rejected as invalid/revoked this session.
+    var cliRecoveryExhaustedProfiles: Set<String> = []
     @Published var defaultCLISyncNeedsReview = false
     var currentCLIBackupAttemptAt: Date?
     var currentCLIRenewalPolicy = CLIRenewalPolicy()

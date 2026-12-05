@@ -184,6 +184,26 @@ private extension CLIConnectionOperations {
     await recoverableDefault.choose(.defaultLogin)
     require(recoverableDefault.phase == .waitingForLogin && recoverableDefaultLaunched,
             "explicitly choosing default sign-in from the picker launches sign-in even when a local backup exists")
+    recoverableDefault.cancelWaiting()
+    require(recoverableDefault.phase == .unconfirmed,
+            "cancelling waiting-for-login exits the pending authorization state cleanly")
+    await recoverableDefault.choose(.defaultLogin)
+    require(recoverableDefault.phase == .waitingForLogin, "re-entering sign-in returns to waitingForLogin")
+    recoverableDefault.markDefaultLoginVerified()
+    require(recoverableDefault.phase == .matched && recoverableDefault.checkedAt != nil,
+            "passive default login detection auto-completes waitingForLogin")
+    controller.dismissFailure()
+    require(controller.phase != .failed, "dismissFailure clears a failed terminal phase cleanly")
+    let exhaustedRestore = CLIConnectionController(operations: .init(context: { context }, load: { _ in nil },
+        save: { _ in }, make: operations.make, status: { _ in .notLoggedIn }, launch: { _ in },
+        hasRecoverableBackup: { _ in true },
+        restoreLegacyBackup: { _ in throw SafetyError("已保存的终端登录已失效，请点击右上角终端图标重新登录。") }))
+    await exhaustedRestore.open(showLoginChoices: true)
+    require(exhaustedRestore.phase == .choosing && exhaustedRestore.legacyBackupAvailable,
+            "restore card starts available before revoked-token attempt")
+    await exhaustedRestore.restoreLegacyBackup(for: context!)
+    require(exhaustedRestore.phase == .choosing && !exhaustedRestore.legacyBackupAvailable && exhaustedRestore.defaultLoginAvailable,
+            "a revoked/exhausted restore drops the dead restore card so default sign-in becomes primary")
 
     var backupChecks: [String] = [], restored: [CLIConnectionContext] = [], openedForRecovery: [CLIBinding] = []
     var backupExists = true, backupReadable = true, backupMatches = true

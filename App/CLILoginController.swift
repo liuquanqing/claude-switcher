@@ -176,6 +176,7 @@ import SwitcherCore
                 return try await native.recover(login, expected: identity)
             }, remote: { token in try await self.checkedCLIIdentity(token) })
         } catch let failure as CLIRecoveryPersistenceFailure { throw failure }
+        catch let loginRequired as CLIRecoveryLoginRequired { throw CLIPreparationFailure(loginRequired.localizedDescription, loginRequired: true) }
         catch { throw CLIPreparationFailure(error.localizedDescription) }
     }
 
@@ -190,6 +191,7 @@ import SwitcherCore
                 return try await native.recover(login, expected: identity)
             }, remote: { token in try await self.checkedCLIIdentity(token) })
         } catch let failure as CLIRecoveryPersistenceFailure { throw failure }
+        catch let loginRequired as CLIRecoveryLoginRequired { throw CLIPreparationFailure(loginRequired.localizedDescription, loginRequired: true) }
         catch { throw CLIPreparationFailure(error.localizedDescription) }
     }
 
@@ -223,9 +225,20 @@ import SwitcherCore
         }
         cliProfile = result.profile; cliEmail = result.email; cliStatusDetail = result.detail
         cliStatus = result.status; cliStandaloneVerified = result.standaloneVerified; cliStatusCheckedAt = result.metadataOnly ? nil : Date()
-        cliRecoverableForCurrent = result.status == .needsLogin && hasPassiveRecoverableCLILoginForCurrent()
         if result.status == .matched || (result.status == .reported && result.profile == current) {
+            cliRecoveryExhaustedProfiles.remove(current)
+            cliRecoverableForCurrent = false
             setCLIFollowPending(nil)
+            cliConnection.markDefaultLoginVerified()
+        } else if result.status == .needsLogin {
+            let recoverable = await hasPassiveRecoverableCLILoginForCurrent()
+            guard cliStatusGeneration == generationAtStart, current == profileAtStart else { return }
+            cliRecoverableForCurrent = recoverable
+            if !recoverable && cliFollowPending == current {
+                setCLIFollowPending(nil)
+            }
+        } else {
+            cliRecoverableForCurrent = false
         }
         cliConnection.refreshLocalRecord()
     }
@@ -234,6 +247,7 @@ import SwitcherCore
         guard current == name, identity.isComplete, active?.snapshot?.identity.samePrincipal(as: identity) == true else { return }
         // A newer native report supersedes a default-status operation that is still running.
         cliStatusGeneration += 1
+        cliRecoveryExhaustedProfiles.remove(name)
         if cliStatus == .matched, cliProfile == name, cliObservedIdentity?.samePrincipal(as: identity) == true { return }
         cliObservedIdentity = identity
         cliProfile = name; cliEmail = identity.email; cliStatusDetail = nil
@@ -435,6 +449,7 @@ import SwitcherCore
         defer { busy = nil }
         let gate = await protection.preflight(target: .cli)
         guard gate.allowed else { banner = gate.message; return false }
+        var recoveringTarget = false
         do {
             guard target == current, try confirmedCurrentProfile() == target,
                   DesktopModeInspector.read(support: support) == .subscription else {
@@ -468,7 +483,9 @@ import SwitcherCore
             try await prepareOutgoingCLIRecovery(profiles: context.1, target: context.0, io: io)
             guard try await stillSameDesktop() else { throw SafetyError("桌面账号或模式在同步期间变化，已保留备份，未覆盖 CLI 登录。") }
             let targetSource = try targetIsolatedStore(for: target, identity: context.0.identity, allowInteraction: true)
+            recoveringTarget = true
             try await prepareTargetCLIRecovery(target: context.0, io: io, source: targetSource, requireUsableLogin: true)
+            recoveringTarget = false
             guard try await stillSameDesktop() else { throw SafetyError("桌面账号或模式在同步期间变化，已保留备份，未覆盖 CLI 登录。") }
             let home = FileManager.default.homeDirectoryForCurrentUser
             let repository = CLIBindingRepository(file: protection.files.directory.appendingPathComponent("cli-bindings.json"), home: home)
@@ -478,19 +495,32 @@ import SwitcherCore
                 remote: { try await self.checkedCLIIdentity($0) }, contextIsCurrent: { try await stillSameDesktop() })
             guard outcome.restoration == .verifiedLogin else { throw SafetyError("当前账号的默认终端登录尚未同步。") }
             cliConnection.defaultLoginDidChange()
+            cliRecoveryExhaustedProfiles.remove(target)
             setCLIFollowPending(nil)
             await refreshCLI(verify: false)
             presentCLIRestoration(outcome.restoration, target: target, identity: context.0.identity)
             usageRefreshPolicy.credentialsChanged(profile: target)
-            banner = "已恢复默认 CLI 登录。请在新终端使用。"
+            banner = nil
             return true
         } catch {
             let message = error.localizedDescription
-            if message.contains("还原未确认") || message.contains("回滚未确认") || message.contains("停止切换") {
+            let loginExpired = (error as? CLIPreparationFailure)?.loginRequired == true
+                || error is CLIRecoveryLoginRequired
+                || message.contains("已无法自动恢复") || message.contains("没有可用的刷新凭据") || message.contains("已失效")
+            if loginExpired && recoveringTarget {
+                cliRecoveryExhaustedProfiles.insert(target)
+                cliRecoverableForCurrent = false
                 setCLIFollowPending(nil)
-                defaultCLISyncNeedsReview = true
+                banner = "已保存的终端登录已失效，请点击右上角终端图标重新登录。"
+            } else if loginExpired {
+                banner = "切出账号的默认终端登录已失效，未覆盖当前登录；请先确认原账号登录。"
+            } else {
+                if message.contains("还原未确认") || message.contains("回滚未确认") || message.contains("停止切换") {
+                    setCLIFollowPending(nil)
+                    defaultCLISyncNeedsReview = true
+                }
+                banner = message
             }
-            banner = message
             await refreshCLI(verify: false)
             return false
         }

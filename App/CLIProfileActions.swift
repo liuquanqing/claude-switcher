@@ -6,6 +6,14 @@ import SwitcherCore
     /// unbound account. All gating stays in the connection controller.
     func openTerminalFromHeader() async {
         guard protection.desktopScope == .subscription, !updating, busy == nil else { return }
+        banner = nil
+        if cliConnection.phase == .waitingForLogin {
+            await cliConnection.confirmLogin()
+            if cliConnection.phase == .waitingForLogin {
+                cliConnection.returnToAuthorizationTerminal()
+            }
+            return
+        }
         guard await prepareTerminalIdentity() else { return }
         let usesDefault = (active?.snapshot?.identity).map { cliObservedIdentity?.samePrincipal(as: $0) == true } ?? false
         let showChoices = (cliConnection.currentBinding == nil && !usesDefault)

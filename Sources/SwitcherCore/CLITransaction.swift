@@ -34,7 +34,11 @@ public enum CLIRestoration: Equatable, Sendable { case needsLogin, storedLogin, 
 /// Active CLI credentials and Desktop directories have not been changed at this point.
 public struct CLIPreparationFailure: Error, LocalizedError, Sendable {
     public let message: String
-    public init(_ message: String) { self.message = message }
+    public let loginRequired: Bool
+    public init(_ message: String, loginRequired: Bool = false) {
+        self.message = message
+        self.loginRequired = loginRequired
+    }
     public var errorDescription: String? { message }
 }
 

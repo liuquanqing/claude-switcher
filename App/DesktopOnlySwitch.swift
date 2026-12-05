@@ -267,7 +267,13 @@ struct DesktopOnlySwitchOffer: Equatable {
             cliConnection.defaultLoginDidChange()
             resetCurrentCLIRecoveryObservation()
             usageRefreshPolicy.credentialsChanged(profile: target); usageCatchUpPending = true
-            setCLIFollowPending(outcome.restoration == .needsLogin ? target : nil)
+            if outcome.restoration == .verifiedLogin {
+                cliRecoveryExhaustedProfiles.remove(target)
+                cliRecoverableForCurrent = false
+                setCLIFollowPending(nil)
+            } else {
+                setCLIFollowPending(nil)
+            }
             recordCLIFollowDiagnostic(target: target, phase: "done", status: String(describing: outcome.restoration))
             let notice = followNotice(target: target, restoration: outcome.restoration, previousTerminals: outcome.previousTerminals)
             return DefaultCLIFollow(restoration: outcome.restoration, notice: notice)
@@ -280,6 +286,19 @@ struct DesktopOnlySwitchOffer: Equatable {
                 setCLIFollowPending(nil)
                 defaultCLISyncNeedsReview = true
                 return DefaultCLIFollow(restoration: .needsLogin, notice: "默认终端登录同步未完成。\(message)")
+            }
+            let loginExpired = (error as? CLIPreparationFailure)?.loginRequired == true
+                || error is CLIRecoveryLoginRequired
+                || message.contains("已无法自动恢复") || message.contains("没有可用的刷新凭据") || message.contains("已失效")
+            if loginExpired && phase == "targetRecovery" {
+                cliRecoveryExhaustedProfiles.insert(target)
+                cliRecoverableForCurrent = false
+                setCLIFollowPending(nil)
+                return DefaultCLIFollow(restoration: .needsLogin, notice: "已保存的终端登录已失效，请点击右上角终端图标重新登录。")
+            }
+            if loginExpired && phase == "outgoingRecovery" {
+                setCLIFollowPending(target)
+                return DefaultCLIFollow(restoration: .needsLogin, notice: "切出账号的默认终端登录已失效，未覆盖当前登录；请先确认原账号登录。")
             }
             setCLIFollowPending(target)
             let remaining = Set(terminalsBefore).intersection(runningCLITerminals()).count
@@ -313,7 +332,7 @@ struct DesktopOnlySwitchOffer: Equatable {
         let result = await followDefaultCLI(to: target, terminalsBefore: before)
         await refreshCLI(verify: false)
         if let result { presentCLIRestoration(result.restoration, target: target, identity: active?.snapshot?.identity) }
-        banner = result?.notice ?? "默认终端登录已跟随当前账号。"
+        banner = result?.notice
     }
 
     /// The account's own directory uses the official CLI's directory-scoped Keychain item with a

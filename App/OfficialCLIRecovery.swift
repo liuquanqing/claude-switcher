@@ -8,6 +8,10 @@ struct CLIRecoveryTimedOut: Error, LocalizedError, Sendable {
     var errorDescription: String? { "官方 CLI 恢复超时，现有资料已保留；若重试仍失败，可能需要重新登录。" }
 }
 
+struct CLIRecoveryLoginRequired: Error, LocalizedError, Sendable {
+    var errorDescription: String? { "已保存的终端登录已失效，请重新登录该账号。" }
+}
+
 /// An isolated *preparation* directory, not a replacement for the default CLI.
 /// All credential I/O and execution are injectable; tests never touch a real keychain.
 @MainActor final class OfficialCLIRecovery {
@@ -65,6 +69,11 @@ struct CLIRecoveryTimedOut: Error, LocalizedError, Sendable {
             let credentials = try primary ?? CLIPrivateFile.read(credentialURL)
             return try CLIOwnedLogin(credentials: credentials, identityDocument: CLIPrivateFile.read(profileURL))
         }
+        func cleanupEmptyWorkspace() {
+            guard let current = try? readLogin(), !current.hasSecrets && !current.hasRefreshToken else { return }
+            try? deleteSecret(service)
+            try? FileManager.default.removeItem(at: directory)
+        }
         if let bytes = try CLIPrivateFile.read(receiptURL) {
             let receipt = try JSONDecoder().decode(Receipt.self, from: bytes)
             guard receipt.identity.samePrincipal(as: expected) else {
@@ -81,7 +90,8 @@ struct CLIRecoveryTimedOut: Error, LocalizedError, Sendable {
                 return result(retained, directory: directory, service: service)
             }
             guard retained.hasRefreshToken else {
-                throw SafetyError("恢复目录没有可用的刷新凭据，请在官方 CLI 重新登录。")
+                cleanupEmptyWorkspace()
+                throw CLIRecoveryLoginRequired()
             }
         } else {
             // Initialization can stop between its private file writes and receipt.
@@ -99,12 +109,27 @@ struct CLIRecoveryTimedOut: Error, LocalizedError, Sendable {
             }
             try CLIPrivateFile.write(JSONEncoder().encode(Receipt(identity: expected, seedDigest: seed.digest)), to: receiptURL)
         }
-        // Do not delete or reset the workspace on any failure: it may now hold a
-        // rotated refresh credential that cannot be reconstructed from the old backup.
+        // Do not delete or reset the workspace on any failure that still holds credentials:
+        // it may hold a rotated refresh credential that cannot be reconstructed from the old backup.
+        // Only clean up when Claude Code itself cleared the revoked token to empty (!hasSecrets && !hasRefreshToken).
         do { try await run(directory) }
         catch let timeout as CLIRecoveryTimedOut { throw timeout }
-        catch { throw SafetyError("官方 CLI 自动恢复未完成，恢复资料已保留；请稍后重试。") }
+        catch let loginRequired as CLIRecoveryLoginRequired {
+            cleanupEmptyWorkspace()
+            throw loginRequired
+        }
+        catch {
+            if let after = try? readLogin(), !after.hasSecrets && !after.hasRefreshToken {
+                cleanupEmptyWorkspace()
+                throw CLIRecoveryLoginRequired()
+            }
+            throw SafetyError("官方 CLI 自动恢复未完成，恢复资料已保留；请稍后重试。")
+        }
         let renewed = try readLogin()
+        if !renewed.hasSecrets && !renewed.hasRefreshToken {
+            cleanupEmptyWorkspace()
+            throw CLIRecoveryLoginRequired()
+        }
         guard renewed != seed, try renewed.identity?.samePrincipal(as: expected) == true,
               renewed.usableAccessToken(now: Date()) != nil else {
             throw SafetyError("官方 CLI 未写入可核验的新登录，恢复资料已保留。")
@@ -187,6 +212,9 @@ struct CLIRecoveryTimedOut: Error, LocalizedError, Sendable {
             workingDirectory: directory)
         if result.timedOut { throw CLIRecoveryTimedOut() }
         if result.status == 0 { return }
+        if OfficialCLICurrentRenewal.classify(status: result.status, text: result.text) == .loginRequired {
+            throw CLIRecoveryLoginRequired()
+        }
         if isPostAuthInferenceResponse(result.text) { return }
         throw SafetyError("官方 CLI 自动恢复未完成。")
     }

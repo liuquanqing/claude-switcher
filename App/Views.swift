@@ -827,6 +827,7 @@ struct TerminalStrip: View {
     private func runPrimaryAction(showLoginChoices: Bool = false) {
         guard subscriptionDesktop, !controlsLocked, !connection.isBusy else { return }
         showHelp = false
+        store.banner = nil
         if !showLoginChoices, showsConnectionPhase, connection.phase == .waitingForLogin {
             officialReportActive = true
             Task { await connection.confirmLogin() }
@@ -985,50 +986,58 @@ struct TerminalStrip: View {
         }
     }
 
-    /// V5: the terminal is a header icon; only states that need the user get a row here.
-    /// Unset / occupied directories are handled by the icon's sheet, not a standing row.
-    /// "Later" hides the row until the state changes or the terminal is opened again.
-    @State private var rowDismissedFor: String?
-    private var rowStateKey: String {
-        "\(connection.expectedProfile)|\(connection.phase)|\(connection.failureTitle ?? "")|\(connection.checkedAt?.timeIntervalSince1970 ?? 0)"
-    }
-    private var needsRow: Bool {
-        guard subscriptionDesktop else { return false }
-        guard rowDismissedFor != rowStateKey else { return false }
+    /// Single mutually-exclusive CLI status row inside the top card.
+    /// Consolidates waiting-for-login, open failure, syncable default CLI, and account mismatch
+    /// so the popover never stacks competing terminal warnings.
+    private enum RowMode { case waitingForLogin, failed, syncDefaultCLI, mismatched }
+    private var activeRowMode: RowMode? {
+        guard subscriptionDesktop else { return nil }
         switch connection.phase {
-        case .waitingForLogin, .mismatched, .failed: return true
-        default: return connection.localRecord == .differentAccount
+        case .waitingForLogin: return .waitingForLogin
+        case .failed: return .failed
+        default: break
         }
+        if store.canSyncDefaultCLI { return .syncDefaultCLI }
+        if connection.phase == .mismatched || connection.localRecord == .differentAccount { return .mismatched }
+        return nil
     }
+    private var needsRow: Bool { activeRowMode != nil }
 
     private var rowTitle: String {
-        switch connection.phase {
+        switch activeRowMode {
         case .waitingForLogin: return t("cli.rowWaiting")
-        case .mismatched: return t("cli.rowMismatch")
         case .failed: return t(connection.failureTitle ?? "cli.rowFailed")
-        default: return t("cli.rowMismatch")
+        case .syncDefaultCLI:
+            if store.cliStatus == .different { return t("switch.followMismatch") }
+            if store.cliStatus == .needsLogin && store.cliRecoverableForCurrent { return t("switch.followNeedsLoginRecoverable") }
+            return t("switch.followPending")
+        case .mismatched, nil: return t("cli.rowMismatch")
         }
     }
     private var rowTone: Color {
-        switch connection.phase {
-        case .failed: return .bad
-        case .waitingForLogin, .mismatched: return .warn
-        default: return .warn
-        }
+        activeRowMode == .failed ? .bad : .warn
     }
     private var rowSubtitle: String? {
-        if connection.phase == .waitingForLogin, let choice = connection.currentBinding?.choice { return directoryTitle(choice) }
-        if connection.phase == .failed || connection.phase == .mismatched { return connection.detail.map(generated) }
-        return nil
-    }
-    private var rowActionTitle: String {
-        switch connection.phase {
-        case .waitingForLogin: return t("cli.rowDone")
-        case .failed: return t(connection.failureTitle == "cli.routeNotVerified" ? "cli.recheckProxy" : "cli.retry")
-        default: return t("cli.loginOptions")
+        switch activeRowMode {
+        case .failed, .mismatched: return connection.detail.map(generated)
+        case .syncDefaultCLI:
+            guard store.cliStatus == .different else { return nil }
+            return store.cliProfile ?? store.cliEmail
+        case .waitingForLogin, nil: return nil
         }
     }
-    private var rowActionProminent: Bool { connection.phase == .waitingForLogin }
+    private var rowActionTitle: String {
+        switch activeRowMode {
+        case .waitingForLogin: return t("cli.rowDone")
+        case .failed: return t(connection.failureTitle == "cli.routeNotVerified" ? "cli.recheckProxy" : "cli.retry")
+        case .syncDefaultCLI:
+            return t((store.cliStatus == .needsLogin && store.cliRecoverableForCurrent) ? "switch.recoverToDefault" : "switch.retryFollow")
+        case .mismatched, nil: return t("cli.loginOptions")
+        }
+    }
+    private var rowActionProminent: Bool {
+        activeRowMode == .waitingForLogin || activeRowMode == .syncDefaultCLI
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1163,7 +1172,23 @@ struct TerminalStrip: View {
                     }
                     .frame(height: 26)
                 } else {
-                    Button { runPrimaryAction(showLoginChoices: connection.phase == .mismatched || connection.localRecord == .differentAccount) } label: {
+                    if activeRowMode == .syncDefaultCLI && store.cliStatus == .different {
+                        Button { runPrimaryAction(showLoginChoices: true) } label: {
+                            Text(t("cli.changeDirectory")).font(.system(size: 10, weight: .medium)).foregroundColor(.sub)
+                                .padding(.horizontal, 6).frame(height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(controlsLocked)
+                    }
+                    Button {
+                        if activeRowMode == .syncDefaultCLI {
+                            store.banner = nil
+                            Task { await store.syncDefaultCLI() }
+                        } else {
+                            runPrimaryAction(showLoginChoices: activeRowMode == .mismatched)
+                        }
+                    } label: {
                         Text(rowActionTitle).font(.system(size: 10.5, weight: .semibold)).lineLimit(1).fixedSize()
                             .padding(.horizontal, 11).frame(height: 26)
                             .foregroundColor(rowActionProminent ? .claude : .txt)
@@ -1174,23 +1199,33 @@ struct TerminalStrip: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(controlsLocked)
-                    .opacity(controlsLocked ? 0.5 : 1)
-                    .help(primaryActionHelp)
+                    .disabled(controlsLocked || (activeRowMode == .syncDefaultCLI && store.currentCLIRecoveryRunning))
+                    .opacity(controlsLocked || (activeRowMode == .syncDefaultCLI && store.currentCLIRecoveryRunning) ? 0.5 : 1)
+                    .help(activeRowMode == .syncDefaultCLI ? t("switch.retryFollowHelp") : primaryActionHelp)
                     .accessibilityLabel(rowActionTitle)
+                    if activeRowMode == .failed {
+                        Button { connection.dismissFailure() } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(.sub)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(t("protection.dismissAccessibility"))
+                        .accessibilityLabel(t("protection.dismissAccessibility"))
+                    }
                 }
             }
-            if connection.phase == .waitingForLogin {
+            if activeRowMode == .waitingForLogin {
                 Text(t("cli.rowHint")).font(.system(size: 10.5)).foregroundColor(.sub)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
                     drawerChip(t("cli.returnToAuthorizationTerminal")) { connection.returnToAuthorizationTerminal() }
-                    drawerChip(t("cli.relogin")) { runPrimaryAction(showLoginChoices: true) }
-                    drawerChip(t("cli.changeDirectory")) { connection.resetChoice() }
+                    drawerChip(t("cli.changeDirectory")) { runPrimaryAction(showLoginChoices: true) }
                     Spacer(minLength: 0)
-                    Button(t("cli.rowLater")) { rowDismissedFor = rowStateKey }
-                        .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(.sub)
-                        .help(t("cli.rowLaterHelp"))
+                    Button(t("common.cancel")) { connection.cancelWaiting() }
+                        .buttonStyle(.plain).font(.system(size: 10.5)).foregroundColor(.sub)
                 }
             }
             if showHelp { advancedDetails }
@@ -2052,31 +2087,6 @@ struct Panel: View {
                     .help(t("protection.dismissAccessibility"))
                     .accessibilityLabel(t("protection.dismissAccessibility"))
                     .onHover { bannerDismissHover = $0 }
-                }
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.warn.opacity(0.1)))
-            }
-            if store.canSyncDefaultCLI {
-                let followKey = store.cliStatus == .different ? "switch.followMismatch"
-                    : (store.cliStatus == .needsLogin && store.cliRecoverableForCurrent ? "switch.followNeedsLoginRecoverable" : "switch.followPending")
-                let followActionKey = (store.cliStatus == .needsLogin && store.cliRecoverableForCurrent) ? "switch.recoverToDefault" : "switch.retryFollow"
-                HStack(spacing: 8) {
-                    Image(systemName: "terminal").font(.system(size: 11)).foregroundColor(.warn)
-                    Text(t(followKey))
-                        .font(.system(size: 11)).foregroundColor(.warn)
-                        .lineLimit(1).truncationMode(.tail).minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .help(t(followKey))
-                    Button { Task { await store.syncDefaultCLI() } } label: {
-                        Text(t(followActionKey)).font(.system(size: 10.5, weight: .semibold)).foregroundColor(.claude)
-                            .lineLimit(1).fixedSize()
-                            .padding(.horizontal, 9).frame(height: 24)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.claude.opacity(0.12)))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.updating || store.busy != nil || store.refreshing || store.statusRefreshInProgress || store.currentCLIRecoveryRunning)
-                    .help(t("switch.retryFollowHelp"))
                 }
                 .padding(.horizontal, 10).padding(.vertical, 8)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.warn.opacity(0.1)))

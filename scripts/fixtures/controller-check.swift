@@ -194,10 +194,26 @@ actor FixtureGuardWorker: GuardWorking {
   try await OfficialCLIRecovery.runOfficial(home:fakeNativeHome,directory:retainedRoot,inherited:["PATH":"/usr/bin:/bin"],timeoutSeconds:2,terminationGrace:0.2)
   require(true,"post-auth 429 exit allows recover() to inspect whether OAuth rotation succeeded")
   try "#!/bin/sh\nprintf '{\"type\":\"result\",\"is_error\":true,\"num_turns\":1,\"result\":\"Not logged in · Please run /login\"}\n'; exit 1\n".write(to:fakeNative,atomically:true,encoding:.utf8)
-  var authFailureRejected = false
+  var authFailureIsLoginRequired = false
   do { try await OfficialCLIRecovery.runOfficial(home:fakeNativeHome,directory:retainedRoot,inherited:["PATH":"/usr/bin:/bin"],timeoutSeconds:2,terminationGrace:0.2) }
-  catch { authFailureRejected = true }
-  require(authFailureRejected,"auth failure exit from official CLI still fails runOfficial")
+  catch { authFailureIsLoginRequired = error is CLIRecoveryLoginRequired }
+  require(authFailureIsLoginRequired,"auth failure exit from official CLI reports CLIRecoveryLoginRequired instead of generic retry")
+  var deletedRevokedSecret = false
+  var revokedDir: URL?
+  var revokedSecret: Data? = nil
+  let revokedRecovery = OfficialCLIRecovery(root:root.appendingPathComponent("recovery-revoked"),
+      readSecret:{ _ in revokedSecret },
+      deleteSecret:{ _ in deletedRevokedSecret = true; revokedSecret = nil },
+      run:{ dir in
+          revokedDir = dir
+          revokedSecret = try CLIJSON.encode(["claudeAiOauth":["accessToken":"","refreshToken":"","expiresAt":0]])
+          throw CLIRecoveryLoginRequired()
+      })
+  var revokedLoginRequired = false
+  do { _ = try await revokedRecovery.recover(recoverySeed, expected: recoveryIdentity) }
+  catch { revokedLoginRequired = error is CLIRecoveryLoginRequired }
+  require(revokedLoginRequired && deletedRevokedSecret && revokedDir.map({ !FileManager.default.fileExists(atPath: $0.path) }) == true,
+          "revoked empty recovery workspace is cleaned up and surfaces CLIRecoveryLoginRequired")
   var metadataOnly = false
   let fixtureExists = try KeychainReadAccess.contains(service:"fixture",account:"fixture",perform:{ query,_ in
    let q = query as NSDictionary
