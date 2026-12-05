@@ -379,13 +379,13 @@ final class Store: ObservableObject {
         desktopObservation = DesktopLifecycleObservation(center: NSWorkspace.shared.notificationCenter) { [weak self] note in
             MainActor.assumeIsolated {
                 if note.name == NSWorkspace.didWakeNotification {
-                    Task { @MainActor in await self?.automaticRefresh() }
+                    Task { @MainActor in await self?.automaticRefresh(forceCLICheck: true) }
                     return
                 }
                 guard let application = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                       application.bundleIdentifier == bundleID else { return }
                 self?.reloadList(); self?.protection.refreshStatus()
-                Task { @MainActor in await self?.automaticRefresh() }
+                Task { @MainActor in await self?.automaticRefresh(forceCLICheck: true) }
             }
         }
         // One lightweight local observation per tick; the policy separately gates network requests.
@@ -405,7 +405,13 @@ final class Store: ObservableObject {
         reloadList()
         protection.refreshScope()
         protection.refreshStatus()
-        Task { await automaticRefresh() }
+        Task {
+            if automaticRefreshInProgress {
+                await refreshCLI(verify: false)
+            } else {
+                await automaticRefresh(forceCLICheck: true)
+            }
+        }
     }
 
 
@@ -419,7 +425,10 @@ final class Store: ObservableObject {
         }
         claudeRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
         profiles = allProfileNames().map { n in
-            if let existing = profiles.first(where: { $0.name == n }) { return existing }
+            if var existing = profiles.first(where: { $0.name == n }) {
+                existing.signedIn = profileHasLocalData(directory: profileDir(n), cached: existing.snapshot)
+                return existing
+            }
             let snapshot = loadCache(n)
             return Profile(name: n, snapshot: snapshot, signedIn: profileHasLocalData(directory: profileDir(n), cached: snapshot),
                            usageState: snapshot == nil ? .notRequested : .cached)

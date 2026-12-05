@@ -377,7 +377,14 @@ import SwitcherCore
             result.presentation.identity = identity
             result.presentation.email = identity.email
             let matches = profiles.filter { $0.snapshot?.identity.samePrincipal(as: identity) == true }
-            result.presentation.profile = matches.count == 1 ? matches.first?.name : nil
+            if matches.count == 1 {
+                result.presentation.profile = matches.first?.name
+            } else if protection.desktopScope == .subscription,
+                      active?.snapshot?.identity.samePrincipal(as: identity) == true {
+                result.presentation.profile = current
+            } else {
+                result.presentation.profile = nil
+            }
             if protection.desktopScope == .subscription, identity.isComplete,
                let desktop = profiles.first(where: { $0.name == current })?.snapshot?.identity,
                desktop.isComplete, !identity.samePrincipal(as: desktop) {

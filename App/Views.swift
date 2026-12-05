@@ -206,21 +206,60 @@ struct Header: View {
         }
     }
 
+    private enum TerminalVisualState { case ready, attention, failed, otherAuth, neutral }
+
     private var terminalConfirmedMatched: Bool {
         guard subscriptionDesktop else { return false }
         if connection.phase == .matched && connection.checkedAt != nil { return true }
         if effectiveTerminalChoice != .isolated {
-            return store.cliStatus == .matched || (store.cliStatus == .reported && store.cliProfile == store.current)
+            if store.cliStatus == .matched { return true }
+            if store.cliStatus == .reported {
+                if store.cliProfile == store.current { return true }
+                if let observed = store.cliObservedIdentity,
+                   store.active?.snapshot?.identity.samePrincipal(as: observed) == true {
+                    return true
+                }
+            }
         }
         return false
     }
 
-    private var terminalStatusDotColor: Color? {
-        guard subscriptionDesktop else { return nil }
-        if connection.phase == .failed { return .bad }
-        if terminalNeedsAttention { return .warn }
-        if terminalConfirmedMatched { return .good }
-        return nil
+    private var terminalVisualState: TerminalVisualState {
+        guard subscriptionDesktop else { return .neutral }
+        if connection.phase == .failed { return .failed }
+        if terminalNeedsAttention { return .attention }
+        if effectiveTerminalChoice != .isolated {
+            if store.cliStatus == .refreshNeeded { return .attention }
+            if store.cliStatus == .otherAuthentication || store.cliStatus == .unsupportedStorage { return .otherAuth }
+        }
+        if terminalConfirmedMatched { return .ready }
+        return .neutral
+    }
+
+    private var terminalIconColor: Color {
+        switch terminalVisualState {
+        case .ready: return .good
+        case .attention: return .warn
+        case .failed: return .bad
+        case .otherAuth: return terminalHover ? .txt : .sub
+        case .neutral: return terminalHover ? .txt : .txt.opacity(0.66)
+        }
+    }
+
+    private var terminalFillColor: Color {
+        switch terminalVisualState {
+        case .attention: return Color.warn.opacity(terminalHover ? 0.14 : 0.08)
+        case .failed: return Color.bad.opacity(terminalHover ? 0.14 : 0.08)
+        case .ready, .otherAuth, .neutral: return Color.white.opacity(terminalHover ? 0.09 : 0.04)
+        }
+    }
+
+    private var terminalStrokeColor: Color {
+        switch terminalVisualState {
+        case .attention: return Color.warn.opacity(terminalHover ? 0.42 : 0.28)
+        case .failed: return Color.bad.opacity(terminalHover ? 0.45 : 0.30)
+        case .ready, .otherAuth, .neutral: return terminalHover ? Color.hairlineStrong : Color.hairline
+        }
     }
 
     private var terminalHelp: String {
@@ -232,13 +271,22 @@ struct Header: View {
             lines.append(appText("cli.openTerminalHelp", language: language, arguments: ["account": account]))
         }
         if effectiveTerminalChoice != .isolated {
-            if store.cliStatus == .needsLogin {
+            switch store.cliStatus {
+            case .needsLogin:
                 lines.append(appText("cli.helpNeedsLogin", language: language))
-            } else if store.cliStatus == .different {
+            case .different:
                 let currentDefault = store.cliProfile ?? store.cliEmail ?? appText("cli.unconfirmedIdentity", language: language)
                 lines.append(appText("cli.helpDifferent", language: language, arguments: ["account": currentDefault]))
-            } else if store.cliStatus == .matched || (store.cliStatus == .reported && store.cliProfile == store.current) {
+            case .refreshNeeded:
+                lines.append(appText("cli.helpRefreshNeeded", language: language))
+            case .otherAuthentication, .unsupportedStorage:
+                lines.append(store.cliStatusDetail.map { AppLocalization.message($0, language: language) }
+                             ?? appText("cli.otherAuthentication", language: language))
+            case .matched,
+                 .reported where terminalConfirmedMatched:
                 lines.append(appText("cli.helpLoggedIn", language: language, arguments: ["account": account]))
+            case .reported, .unverified:
+                lines.append(appText("cli.helpUnverified", language: language))
             }
         }
         if let path = terminalPath { lines.append(path) }
@@ -263,16 +311,28 @@ struct Header: View {
     }
 
 
-    /// A tiny caption under the terminal icon names which login the terminal uses.
+    /// A short label beside the terminal icon names the active terminal state or directory.
     private var terminalCaption: (text: String, color: Color)? {
         guard subscriptionDesktop else { return nil }
         if connection.phase == .waitingForLogin { return (appText("cli.badgeWaiting", language: language), .warn) }
+        if connection.phase == .failed {
+            let label = effectiveTerminalChoice.map { appText($0 == .isolated ? "cli.badgeIsolated" : "cli.badgeDefault", language: language) }
+                ?? appText("cli.metaUnset", language: language)
+            return (label, .bad)
+        }
         if effectiveTerminalChoice != .isolated {
-            if store.cliStatus == .needsLogin { return (appText("cli.badgeNeedsLogin", language: language), .warn) }
-            if store.cliStatus == .different { return (appText("cli.badgeDifferent", language: language), .warn) }
+            switch store.cliStatus {
+            case .needsLogin: return (appText("cli.badgeNeedsLogin", language: language), .warn)
+            case .different: return (appText("cli.badgeDifferent", language: language), .warn)
+            case .refreshNeeded: return (appText("cli.badgeRefreshNeeded", language: language), .warn)
+            case .otherAuthentication: return (appText("cli.badgeOtherAuth", language: language), .sub)
+            case .unsupportedStorage: return (appText("cli.badgeCustomDir", language: language), .sub)
+            case .matched, .reported, .unverified: break
+            }
         }
         if let choice = effectiveTerminalChoice {
-            return (appText(choice == .isolated ? "cli.badgeIsolated" : "cli.badgeDefault", language: language), .txt.opacity(0.72))
+            let color: Color = terminalVisualState == .ready ? .txt.opacity(0.84) : .sub
+            return (appText(choice == .isolated ? "cli.badgeIsolated" : "cli.badgeDefault", language: language), color)
         }
         if connection.localRecord == .notPrepared || connection.localRecord == .differentAccount {
             return (appText("cli.metaUnset", language: language), .warn)
@@ -283,27 +343,21 @@ struct Header: View {
     private var terminalControl: some View {
         Button { Task { await store.openTerminalFromHeader() } } label: {
             HStack(spacing: 5) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "terminal").font(.system(size: 12, weight: .medium))
-                        .foregroundColor(terminalHover ? .txt : .txt.opacity(0.76))
-                    if let dotColor = terminalStatusDotColor {
-                        Circle().fill(dotColor).frame(width: 6, height: 6)
-                            .overlay(Circle().stroke(Color.card, lineWidth: 1.5))
-                            .offset(x: 3, y: -3)
-                    }
-                }
+                Image(systemName: "terminal")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(terminalIconColor)
                 if let terminalCaption, !compact {
                     Text(terminalCaption.text)
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(terminalHover ? .txt : terminalCaption.color)
+                        .foregroundColor(terminalHover && terminalVisualState != .attention && terminalVisualState != .failed ? .txt : terminalCaption.color)
                         .lineLimit(1).fixedSize()
                         .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, compact || terminalCaption == nil ? 9 : 10)
             .frame(height: 32)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(terminalHover ? 0.09 : 0.04)))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(terminalHover ? Color.hairlineStrong : Color.hairline, lineWidth: 1))
+            .background(RoundedRectangle(cornerRadius: 8).fill(terminalFillColor))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(terminalStrokeColor, lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)

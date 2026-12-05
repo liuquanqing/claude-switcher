@@ -48,12 +48,19 @@ struct LocalAccountObservation: Equatable {
         return changed
     }
 
-    func observeAccountMetadata(importUsage: Bool = true) async -> Bool {
+    func observeAccountMetadata(importUsage: Bool = true, forceCLICheck: Bool = false) async -> Bool {
         reloadList(); protection.refreshScope()
         let observation = LocalAccountObservation.read(desktop: liveDir.appendingPathComponent("config.json"),
                                                        cli: claudeJSON, profile: current, scope: protection.desktopScope)
         let changed = applyLocalAccountObservation(observation)
-        await refreshCLI(verify: false)
+        let now = Date()
+        let interval: TimeInterval = (panelIsVisible() || cliConnection.phase == .waitingForLogin) ? 15 : 60
+        let cliDue = forceCLICheck || changed || cliStatusCheckedAt == nil
+            || cliConnection.phase == .waitingForLogin
+            || now.timeIntervalSince(cliStatusCheckedAt ?? .distantPast) >= interval
+        if cliDue {
+            await refreshCLI(verify: false)
+        }
         cliConnection.contextDidChange()
         cliConnection.refreshLocalRecord()
         // A running official CLI may have written a new sample between network polls.
@@ -67,7 +74,7 @@ struct LocalAccountObservation: Equatable {
         return changed
     }
 
-    func automaticRefresh() async {
+    func automaticRefresh(forceCLICheck: Bool = false) async {
         guard !isDemo, !updating, busy == nil, !refreshing, !cliStatusRefreshing, !automaticRefreshInProgress, !statusRefreshInProgress else { return }
         automaticRefreshInProgress = true
         defer { automaticRefreshInProgress = false }
@@ -76,7 +83,7 @@ struct LocalAccountObservation: Equatable {
         // Never read the foreign file-based "Claude Code-credentials" keychain item
         // from background polling: macOS login.keychain-db ignores interactionNotAllowed
         // on ACL prompts after Claude Code recreates the item on token refresh.
-        _ = await observeAccountMetadata()
+        _ = await observeAccountMetadata(forceCLICheck: forceCLICheck)
         guard protection.desktopScope == .subscription, claudeRunning || panelIsVisible(),
               protection.enabled, let profile = active, profile.signedIn || localAccountObservation?.desktopAccountID != nil else { return }
         let name = current, now = Date()
