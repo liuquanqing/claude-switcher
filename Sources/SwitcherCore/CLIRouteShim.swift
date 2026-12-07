@@ -182,20 +182,52 @@ _cs_route_path
         let mtimeNsec: Int
         let sha256: String
 
-        static func capture(at url: URL) throws -> FileGeneration? {
+        static func fromFD(_ fd: Int32, data: Data) -> FileGeneration? {
             var info = stat()
-            if Darwin.lstat(url.path, &info) != 0 {
-                if errno == ENOENT { return nil }
-                throw SafetyError("无法检查 \(url.lastPathComponent) 的文件代次。")
-            }
-            guard (info.st_mode & S_IFMT) == S_IFREG else {
-                throw SafetyError("\(url.lastPathComponent) 不是普通文件，未修改。")
-            }
-            let data = try Data(contentsOf: url)
+            guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
             let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             return FileGeneration(ino: info.st_ino, size: info.st_size,
                                   mtimeSec: info.st_mtimespec.tv_sec, mtimeNsec: info.st_mtimespec.tv_nsec,
                                   sha256: hash)
+        }
+
+        /// Reads bytes and `fstat` metadata from the SAME open file descriptor (`O_NOFOLLOW`),
+        /// eliminating any read-vs-stat mismatch window.
+        static func readAndCapture(at url: URL) throws -> (data: Data, mode: mode_t, generation: FileGeneration)? {
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+            if fd < 0 {
+                if errno == ENOENT { return nil }
+                if errno == ELOOP {
+                    throw SafetyError("\(url.lastPathComponent) 不是普通文件，未修改。")
+                }
+                throw SafetyError("\(url.lastPathComponent) 不可读，未修改 shell 配置。")
+            }
+            defer { Darwin.close(fd) }
+            var info = stat()
+            guard Darwin.fstat(fd, &info) == 0 else {
+                throw SafetyError("无法检查 \(url.lastPathComponent) 的文件代次。")
+            }
+            guard (info.st_mode & S_IFMT) == S_IFREG else {
+                throw SafetyError("\(url.lastPathComponent) 不是普通文件，未修改 shell 配置。")
+            }
+            guard info.st_uid == getuid() else {
+                throw SafetyError("\(url.lastPathComponent) 不归当前用户所有，未修改 shell 配置。")
+            }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            let data: Data
+            do {
+                data = try handle.readToEnd() ?? Data()
+            } catch {
+                throw SafetyError("\(url.lastPathComponent) 不可读，未修改 shell 配置。")
+            }
+            guard let gen = fromFD(fd, data: data) else {
+                throw SafetyError("无法检查 \(url.lastPathComponent) 的文件代次。")
+            }
+            return (data, mode_t(info.st_mode & 0o777), gen)
+        }
+
+        static func capture(at url: URL) throws -> FileGeneration? {
+            try readAndCapture(at: url)?.generation
         }
     }
 
@@ -209,44 +241,31 @@ _cs_route_path
         var writtenGeneration: FileGeneration? = nil
     }
 
-    private static func resolveStartupTarget(for file: URL, defaultMode: mode_t) throws -> (target: URL, mode: mode_t, existed: Bool, data: Data?) {
+    private static func resolveStartupTarget(for file: URL, defaultMode: mode_t) throws -> (target: URL, mode: mode_t, existed: Bool, data: Data?, generation: FileGeneration?) {
         var info = stat()
         if Darwin.lstat(file.path, &info) != 0 {
-            if errno == ENOENT { return (file, defaultMode, false, nil) }
+            if errno == ENOENT { return (file, defaultMode, false, nil, nil) }
             throw SafetyError("无法读取 \(file.lastPathComponent) 状态，未修改 shell 配置。")
         }
         let kind = info.st_mode & S_IFMT
         let target: URL
-        let targetInfo: stat
         if kind == S_IFLNK {
-            let resolved = file.resolvingSymlinksInPath()
-            var resolvedInfo = stat()
-            guard Darwin.lstat(resolved.path, &resolvedInfo) == 0,
-                  (resolvedInfo.st_mode & S_IFMT) == S_IFREG,
-                  resolvedInfo.st_uid == getuid() else {
-                throw SafetyError("\(file.lastPathComponent) 符号链接目标不可写，未修改 shell 配置。")
-            }
-            target = resolved
-            targetInfo = resolvedInfo
+            target = file.resolvingSymlinksInPath()
         } else if kind == S_IFREG {
-            guard info.st_uid == getuid() else {
-                throw SafetyError("\(file.lastPathComponent) 不归当前用户所有，未修改 shell 配置。")
-            }
             target = file
-            targetInfo = info
         } else {
             throw SafetyError("\(file.lastPathComponent) 不是普通文件，未修改 shell 配置。")
         }
-        let rawData: Data
-        do {
-            rawData = try Data(contentsOf: target)
-        } catch {
-            throw SafetyError("\(file.lastPathComponent) 不可读，未修改 shell 配置。")
+        guard let snapshot = try FileGeneration.readAndCapture(at: target) else {
+            if kind == S_IFLNK {
+                throw SafetyError("\(file.lastPathComponent) 符号链接目标不可写，未修改 shell 配置。")
+            }
+            return (target, defaultMode, false, nil, nil)
         }
-        guard String(data: rawData, encoding: .utf8) != nil else {
+        guard String(data: snapshot.data, encoding: .utf8) != nil else {
             throw SafetyError("\(file.lastPathComponent) 不是有效 UTF-8 文本，未修改 shell 配置。")
         }
-        return (target, mode_t(targetInfo.st_mode & 0o777), true, rawData)
+        return (target, snapshot.mode, true, snapshot.data, snapshot.generation)
     }
 
     private static func writeFileStrictly(_ data: Data, to target: URL, mode: mode_t,
@@ -276,8 +295,11 @@ _cs_route_path
                 }
             }
         }
+        // Capture written generation directly from `fd` BEFORE rename so an external write after
+        // rename can never be mistaken for our own written file.
+        let writtenGen = failed ? nil : FileGeneration.fromFD(fd, data: data)
         Darwin.close(fd)
-        if failed {
+        if failed || writtenGen == nil {
             _ = Darwin.unlink(temp.path)
             throw SafetyError("无法写入 \(target.lastPathComponent)。")
         }
@@ -292,10 +314,7 @@ _cs_route_path
             _ = Darwin.unlink(temp.path)
             throw SafetyError("无法原子更新 \(target.lastPathComponent)。")
         }
-        guard let written = try FileGeneration.capture(at: target) else {
-            throw SafetyError("无法核验已写入的 \(target.lastPathComponent)。")
-        }
-        return written
+        return writtenGen!
     }
 
     private static func ensurePrivateDir(_ url: URL, label: String) throws {
@@ -323,22 +342,11 @@ _cs_route_path
         let shim = shimURL(home: home)
         let zshDir = zshConfigDirectory(home: home, environment: environment)
 
-        // Preflight ALL targets BEFORE any write so malformed/unreadable startup files fail cleanly.
-        var shimInfo = stat()
-        let shimExistedBefore: Bool
-        let previousShimData: Data?
-        if Darwin.lstat(shim.path, &shimInfo) == 0 {
-            guard (shimInfo.st_mode & S_IFMT) == S_IFREG, shimInfo.st_uid == getuid() else {
-                throw SafetyError("路由脚本位置不是普通文件，未安装。")
-            }
-            shimExistedBefore = true
-            previousShimData = try? Data(contentsOf: shim)
-        } else if errno == ENOENT {
-            shimExistedBefore = false
-            previousShimData = nil
-        } else {
-            throw SafetyError("无法检查路由脚本状态，未安装。")
-        }
+        // Preflight ALL targets BEFORE any write (capturing data + generation from the same fd).
+        let shimSnapshot = try FileGeneration.readAndCapture(at: shim)
+        let shimExistedBefore = shimSnapshot != nil
+        let previousShimData = shimSnapshot?.data
+        let shimExpectedBefore = shimSnapshot?.generation
 
         let startupSpecs: [(URL, String, mode_t)] = [
             (zshDir.appendingPathComponent(".zshenv"), zshenvBlock, 0o600),
@@ -352,7 +360,6 @@ _cs_route_path
             guard seenTargets.insert(resolved.target.standardizedFileURL.path).inserted else {
                 throw SafetyError("多个 zsh 启动文件指向同一个文件，已中止安装以避免互相覆盖。")
             }
-            let expectedBefore = try FileGeneration.capture(at: resolved.target)
             let existingText = resolved.data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
             let cleaned = stripManagedBlocks(from: existingText)
             let combined = cleaned.isEmpty ? block + "\n" : cleaned + "\n" + block + "\n"
@@ -361,11 +368,10 @@ _cs_route_path
                                               newData: Data(combined.utf8),
                                               previousData: resolved.data,
                                               existedBefore: resolved.existed,
-                                              expectedBefore: expectedBefore))
+                                              expectedBefore: resolved.generation))
         }
 
         // Apply with generation-checked writes and explicit rollback error reporting on failure.
-        let shimExpectedBefore = try FileGeneration.capture(at: shim)
         try ensurePrivateDir(routeRoot, label: "CLI 路由根目录")
         try ensurePrivateDir(binDir, label: "CLI 路由脚本目录")
         let writtenShimGen = try writeFileStrictly(Data(scriptSource.utf8), to: shim, mode: 0o755,
@@ -404,10 +410,11 @@ _cs_route_path
                                               expectedGeneration: .some(writtenShimGen))
                 } else {
                     let current = try FileGeneration.capture(at: shim)
-                    if current == writtenShimGen {
-                        if Darwin.unlink(shim.path) != 0 && errno != ENOENT {
-                            throw SafetyError("无法回滚删除路由脚本。")
-                        }
+                    guard current == writtenShimGen else {
+                        throw SafetyError("路由脚本已被外部修改，跳过回滚删除。")
+                    }
+                    if Darwin.unlink(shim.path) != 0 && errno != ENOENT {
+                        throw SafetyError("无法回滚删除路由脚本。")
                     }
                 }
             } catch let rbError {
@@ -534,7 +541,7 @@ _cs_route_path
             throw SafetyError("无法读取 \(file.lastPathComponent) 状态，卸载未完成。")
         }
         let resolved = try resolveStartupTarget(for: file, defaultMode: 0o600)
-        let expectedGen = try FileGeneration.capture(at: resolved.target)
+        let expectedGen = resolved.generation
         guard let existingData = resolved.data, let existing = String(data: existingData, encoding: .utf8) else { return }
         let cleaned = stripManagedBlocks(from: existing)
         guard cleaned != existing else { return }

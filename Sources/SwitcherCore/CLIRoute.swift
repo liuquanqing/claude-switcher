@@ -95,28 +95,19 @@ public enum CLIRoute {
     public struct SharePreferences: Codable, Equatable, Sendable {
         public var enabled: Bool
         public var entries: Set<SharedEntry>
-        public var migratedFromLegacy: Bool
-        public var migrationNoticePending: Bool
         public static let disabled = SharePreferences(enabled: false, entries: [])
 
-        public init(enabled: Bool = false, entries: Set<SharedEntry> = [],
-                    migratedFromLegacy: Bool = false, migrationNoticePending: Bool = false) {
+        public init(enabled: Bool = false, entries: Set<SharedEntry> = []) {
             self.enabled = enabled
             self.entries = entries
-            self.migratedFromLegacy = migratedFromLegacy
-            self.migrationNoticePending = migrationNoticePending
         }
 
-        private enum CodingKeys: String, CodingKey {
-            case enabled, entries, migratedFromLegacy, migrationNoticePending
-        }
+        private enum CodingKeys: String, CodingKey { case enabled, entries }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
             entries = try c.decodeIfPresent(Set<SharedEntry>.self, forKey: .entries) ?? []
-            migratedFromLegacy = try c.decodeIfPresent(Bool.self, forKey: .migratedFromLegacy) ?? false
-            migrationNoticePending = try c.decodeIfPresent(Bool.self, forKey: .migrationNoticePending) ?? false
         }
 
         public var activeFilenames: [String] {
@@ -310,17 +301,34 @@ public enum CLIRoute {
         managedLinks.remove(name)
     }
 
+    private static func loadManagedSettingsHashes(dirFD: Int32) -> Set<String> {
+        guard let markerData = readFileAt(dirFD: dirFD, name: managedSettingsMarkerName) else { return [] }
+        if let list = try? JSONDecoder().decode([String].self, from: markerData) {
+            return Set(list.filter { !$0.isEmpty })
+        }
+        if let single = String(data: markerData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !single.isEmpty {
+            return [single]
+        }
+        return []
+    }
+
+    private static func saveManagedSettingsHashes(_ hashes: [String], dirFD: Int32) throws {
+        let unique = Array(Set(hashes.filter { !$0.isEmpty })).sorted()
+        let data = try JSONEncoder().encode(unique)
+        try writePrivateFileAt(dirFD: dirFD, name: managedSettingsMarkerName, data: data)
+    }
+
     /// Removes a Switcher-managed verified `settings.json` snapshot (or Switcher-owned legacy symlink),
-    /// only when its contents still match our recorded sha256 marker (preserving user edits).
+    /// only when its contents match one of the recorded sha256 hashes (preserving user edits).
     private static func removeManagedSettings(dirFD: Int32, expectedSource: URL,
                                               managedLinks: inout Set<String>) throws {
         try removeManagedSymlink(dirFD: dirFD, name: "settings.json", expectedSource: expectedSource,
                                  managedLinks: &managedLinks)
-        guard let markerData = readFileAt(dirFD: dirFD, name: managedSettingsMarkerName),
-              let expectedHash = String(data: markerData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !expectedHash.isEmpty else { return }
+        let allowedHashes = loadManagedSettingsHashes(dirFD: dirFD)
+        guard !allowedHashes.isEmpty else { return }
         if let currentSettings = readFileAt(dirFD: dirFD, name: "settings.json") {
-            if sha256Hex(currentSettings) == expectedHash {
+            if allowedHashes.contains(sha256Hex(currentSettings)) {
                 if Darwin.unlinkat(dirFD, "settings.json", 0) != 0 && errno != ENOENT {
                     throw SafetyError("无法撤销共享快照 settings.json。")
                 }
@@ -331,72 +339,34 @@ public enum CLIRoute {
         }
     }
 
-    /// One-time upgrade migration: when `cli-sharing.json` does not exist yet, scans existing
-    /// isolated directories under `~/.claude-switcher-cli` for pre-existing symlinks pointing to
-    /// `~/.claude/<entry>`. If found, adopts them into `cli-sharing.json` (`enabled: true`,
-    /// `migratedFromLegacy: true`, `migrationNoticePending: true`) and records their ownership in
-    /// each directory's `.claude-switcher-managed-links.json` so upgrading never tears down
-    /// pre-existing links, while later explicit disabling still revokes them cleanly.
-    /// If `~/.claude/settings.json` fails auth checks, `.settings` is excluded from adoption and
-    /// any pre-existing user `settings.json` symlink is left untouched for the user to inspect.
-    public static func migrateLegacySharedSymlinksIfNeeded(home: URL, preferencesFile: URL) throws -> SharePreferences {
-        let repo = SharePreferencesRepository(file: preferencesFile)
-        if FileManager.default.fileExists(atPath: preferencesFile.path) {
-            return repo.load()
-        }
+    /// Pure read-only check: returns `true` when any existing isolated directory under
+    /// `~/.claude-switcher-cli` contains pre-upgrade symlinks pointing to `~/.claude/<entry>`
+    /// that are not recorded in `.claude-switcher-managed-links.json`. Never mutates disk or
+    /// widens sharing across accounts.
+    public static func hasPreexistingSharedSymlinks(home: URL) -> Bool {
         let root = home.appendingPathComponent(".claude-switcher-cli", isDirectory: true).standardizedFileURL
         let defaultDirectory = home.appendingPathComponent(".claude", isDirectory: true).standardizedFileURL
-        guard let rootFD = try openExistingPrivateDirectory(path: root.path, label: "CLI 根目录") else {
-            return .disabled
-        }
+        guard let rootFD = try? openExistingPrivateDirectory(path: root.path, label: "CLI 根目录") else { return false }
         defer { Darwin.close(rootFD) }
-        guard let dirNames = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
-            return .disabled
-        }
-
-        let settingsAuthBlocked = AuthenticationConfiguration.settingsShareBlockReason(
-            at: defaultDirectory.appendingPathComponent("settings.json")) != nil
-        var detectedEntries = Set<SharedEntry>()
-        var perDirAdopted: [(name: String, links: Set<String>)] = []
-
-        for dirName in dirNames.sorted() where !dirName.isEmpty && dirName != "." && dirName != ".." && !dirName.hasPrefix(".") {
+        guard let dirNames = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return false }
+        let allFilenames = SharedEntry.allCases.flatMap(\.filenames)
+        for dirName in dirNames where !dirName.isEmpty && dirName != "." && dirName != ".." && !dirName.hasPrefix(".") {
             guard let childFD = try? openExistingPrivateChild(parentFD: rootFD, name: dirName, label: "CLI 隔离目录") else {
                 continue
             }
             defer { Darwin.close(childFD) }
-            var adopted = loadManagedLinks(dirFD: childFD)
-            var foundInDir = false
-            for entry in SharedEntry.allCases {
-                if entry == .settings && settingsAuthBlocked { continue }
-                for filename in entry.filenames {
-                    let expected = defaultDirectory.appendingPathComponent(filename).path
-                    var info = stat()
-                    guard Darwin.fstatat(childFD, filename, &info, AT_SYMLINK_NOFOLLOW) == 0,
-                          (info.st_mode & S_IFMT) == S_IFLNK,
-                          readlinkAt(dirFD: childFD, name: filename) == expected else { continue }
-                    detectedEntries.insert(entry)
-                    adopted.insert(filename)
-                    foundInDir = true
+            let managed = loadManagedLinks(dirFD: childFD)
+            for filename in allFilenames where !managed.contains(filename) {
+                let expected = defaultDirectory.appendingPathComponent(filename).path
+                var info = stat()
+                if Darwin.fstatat(childFD, filename, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                   (info.st_mode & S_IFMT) == S_IFLNK,
+                   readlinkAt(dirFD: childFD, name: filename) == expected {
+                    return true
                 }
             }
-            if foundInDir {
-                perDirAdopted.append((dirName, adopted))
-            }
         }
-
-        guard !detectedEntries.isEmpty else { return .disabled }
-
-        // Persist ownership markers first so future explicit revocation covers all adopted links.
-        for item in perDirAdopted {
-            if let childFD = try openExistingPrivateChild(parentFD: rootFD, name: item.name, label: "CLI 隔离目录") {
-                defer { Darwin.close(childFD) }
-                try saveManagedLinks(item.links, dirFD: childFD)
-            }
-        }
-        let migrated = SharePreferences(enabled: true, entries: detectedEntries,
-                                        migratedFromLegacy: true, migrationNoticePending: true)
-        try repo.save(migrated)
-        return migrated
+        return false
     }
 
     /// Atomically writes a `0600` regular file inside `dirFD` using `O_CREAT | O_EXCL | O_NOFOLLOW` + `renameat`.
@@ -500,6 +470,18 @@ public enum CLIRoute {
             }
         }
 
+        // Guard against any pre-existing unmanaged `settings.json` symlink pointing to an auth-overridden
+        // `~/.claude/settings.json`: never silently delete the user's symlink, but refuse publishing the route.
+        let settingsSourceURL = defaultDirectory.appendingPathComponent("settings.json")
+        var existingSettingsInfo = stat()
+        if Darwin.fstatat(targetFD, "settings.json", &existingSettingsInfo, AT_SYMLINK_NOFOLLOW) == 0,
+           (existingSettingsInfo.st_mode & S_IFMT) == S_IFLNK,
+           readlinkAt(dirFD: targetFD, name: "settings.json") == settingsSourceURL.path {
+            if let blockReason = AuthenticationConfiguration.settingsShareBlockReason(at: settingsSourceURL) {
+                throw SafetyError(blockReason)
+            }
+        }
+
         guard !activeSet.isEmpty else {
             if managedLinks != initialManagedLinks {
                 try saveManagedLinks(managedLinks, dirFD: targetFD)
@@ -522,49 +504,53 @@ public enum CLIRoute {
         }
 
         // Handle `settings.json` as a verified `0600` snapshot (never a live mutable symlink).
+        // Read & validate BEFORE touching destination; write dual-hash marker BEFORE atomic `renameat`
+        // so there is zero missing-file window and revocation never loses ownership on crash.
         if activeSet.contains("settings.json") {
-            let settingsSource = defaultDirectory.appendingPathComponent("settings.json")
-            // Replace any Switcher-owned/adopted legacy symlink before syncing verified snapshot.
-            try removeManagedSymlink(dirFD: targetFD, name: "settings.json", expectedSource: settingsSource,
-                                     managedLinks: &managedLinks)
             let srcFD = Darwin.openat(defaultFD, "settings.json", O_RDONLY | O_NOFOLLOW)
             if srcFD >= 0 {
                 defer { Darwin.close(srcFD) }
                 var srcInfo = stat()
                 guard Darwin.fstat(srcFD, &srcInfo) == 0, (srcInfo.st_mode & S_IFMT) == S_IFREG else {
-                    try removeManagedSettings(dirFD: targetFD, expectedSource: settingsSource, managedLinks: &managedLinks)
+                    try removeManagedSettings(dirFD: targetFD, expectedSource: settingsSourceURL, managedLinks: &managedLinks)
                     throw SafetyError("共享来源 settings.json 不是普通文件，已拒绝共享。")
                 }
                 let handle = FileHandle(fileDescriptor: srcFD, closeOnDealloc: false)
                 guard let data = try? handle.readToEnd() else {
-                    try removeManagedSettings(dirFD: targetFD, expectedSource: settingsSource, managedLinks: &managedLinks)
+                    try removeManagedSettings(dirFD: targetFD, expectedSource: settingsSourceURL, managedLinks: &managedLinks)
                     throw SafetyError("settings.json 无法读取，已拒绝共享。")
                 }
                 if let blockReason = AuthenticationConfiguration.settingsShareBlockReason(document: data) {
-                    try removeManagedSettings(dirFD: targetFD, expectedSource: settingsSource, managedLinks: &managedLinks)
+                    try removeManagedSettings(dirFD: targetFD, expectedSource: settingsSourceURL, managedLinks: &managedLinks)
                     throw SafetyError(blockReason)
                 }
-                // Preserve user's own non-managed `settings.json`; only create or update Switcher-managed snapshot.
+                // Only create or atomically replace when destination is absent, a Switcher-owned symlink,
+                // or a Switcher-owned snapshot (never overwrite user-authored local settings.json or custom symlinks).
                 var destInfo = stat()
                 let destExists = Darwin.fstatat(targetFD, "settings.json", &destInfo, AT_SYMLINK_NOFOLLOW) == 0
-                let existingMarker = readFileAt(dirFD: targetFD, name: managedSettingsMarkerName)
-                    .flatMap { String(data: $0, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                let canWriteSnapshot: Bool
-                if !destExists {
-                    canWriteSnapshot = true
-                } else if let existingMarker, let currentData = readFileAt(dirFD: targetFD, name: "settings.json"),
-                          sha256Hex(currentData) == existingMarker {
-                    canWriteSnapshot = true
+                let existingHashes = loadManagedSettingsHashes(dirFD: targetFD)
+                let isManagedSymlink = destExists
+                    && (destInfo.st_mode & S_IFMT) == S_IFLNK
+                    && managedLinks.contains("settings.json")
+                    && readlinkAt(dirFD: targetFD, name: "settings.json") == settingsSourceURL.path
+                let isManagedSnapshot: Bool
+                if destExists, (destInfo.st_mode & S_IFMT) == S_IFREG, !existingHashes.isEmpty,
+                   let currentData = readFileAt(dirFD: targetFD, name: "settings.json"),
+                   existingHashes.contains(sha256Hex(currentData)) {
+                    isManagedSnapshot = true
                 } else {
-                    canWriteSnapshot = false
+                    isManagedSnapshot = false
                 }
-                if canWriteSnapshot {
-                    let hash = sha256Hex(data)
+                if !destExists || isManagedSymlink || isManagedSnapshot {
+                    let newHash = sha256Hex(data)
+                    // Record both prior and new hashes BEFORE atomic renameat replacement.
+                    try saveManagedSettingsHashes(Array(existingHashes) + [newHash], dirFD: targetFD)
                     try writePrivateFileAt(dirFD: targetFD, name: "settings.json", data: data)
-                    try writePrivateFileAt(dirFD: targetFD, name: managedSettingsMarkerName, data: Data((hash + "\n").utf8))
+                    managedLinks.remove("settings.json")
+                    try saveManagedSettingsHashes([newHash], dirFD: targetFD)
                 }
             } else if errno != ENOENT {
-                try removeManagedSettings(dirFD: targetFD, expectedSource: settingsSource, managedLinks: &managedLinks)
+                try removeManagedSettings(dirFD: targetFD, expectedSource: settingsSourceURL, managedLinks: &managedLinks)
                 throw SafetyError("共享来源 settings.json 不是普通文件或无法读取，已拒绝共享。")
             }
         }

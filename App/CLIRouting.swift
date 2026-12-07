@@ -10,18 +10,22 @@ import SwitcherCore
     var cliRouteFile: URL { protection.files.directory.appendingPathComponent("current-cli-dir") }
     var cliSharingFile: URL { protection.files.directory.appendingPathComponent("cli-sharing.json") }
 
+    private static let legacySymlinksNoticeKey = "CLILegacySharedSymlinksNoticeShownV1"
+
+    private func presentLegacySymlinksNoticeIfNeeded(home: URL) {
+        guard !UserDefaults.standard.bool(forKey: Self.legacySymlinksNoticeKey),
+              banner == nil,
+              CLIRoute.hasPreexistingSharedSymlinks(home: home) else { return }
+        UserDefaults.standard.set(true, forKey: Self.legacySymlinksNoticeKey)
+        banner = "检测到隔离目录保留了升级前的 ~/.claude 共享软链，已原样保留；如需统一管理请前往「设置 → 同人多账号共享设置…」。"
+    }
+
     func reloadCLIRoutingPreferences() {
         guard !isDemo else { return }
         let home = FileManager.default.homeDirectoryForCurrentUser
         cliShimInstalled = CLIRouteShim.isInstalled(home: home)
-        var prefs = (try? CLIRoute.migrateLegacySharedSymlinksIfNeeded(home: home, preferencesFile: cliSharingFile))
-            ?? CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
-        if prefs.migrationNoticePending {
-            prefs.migrationNoticePending = false
-            try? CLIRoute.SharePreferencesRepository(file: cliSharingFile).save(prefs)
-            banner = "已保留升级前 ~/.claude 的现有共享软链，可在「设置 → 同人多账号共享设置…」随时调整或关闭。"
-        }
-        cliSharePreferences = prefs
+        cliSharePreferences = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
+        presentLegacySymlinksNoticeIfNeeded(home: home)
     }
 
     func toggleCLIRouteShim() {
@@ -52,8 +56,9 @@ import SwitcherCore
         }
     }
 
-    /// Saves sharing preferences and reconciles ALL existing isolated directories under
-    /// `~/.claude-switcher-cli` so turning sharing off revokes links/snapshots across every account.
+    /// Saves sharing preferences BEFORE reconciling ALL isolated directories when disabling/narrowing
+    /// so a partial revocation failure on one account can never be undone by a background refresh
+    /// reading stale enabled preferences.
     @discardableResult
     func saveCLISharePreferences(_ preferences: CLIRoute.SharePreferences) -> String? {
         if isDemo { cliSharePreferences = preferences; return nil }
@@ -68,9 +73,9 @@ import SwitcherCore
             }
         }
         do {
-            try CLIRoute.syncAllIsolatedDirectories(home: home, sharing: preferences)
             try CLIRoute.SharePreferencesRepository(file: cliSharingFile).save(preferences)
             cliSharePreferences = preferences
+            try CLIRoute.syncAllIsolatedDirectories(home: home, sharing: preferences)
             _ = updateCLIRoute()
             return cliRouteError
         } catch {
@@ -118,9 +123,10 @@ import SwitcherCore
         try CLIPrivateFile.write(Data(contents.utf8), to: cliRouteFile)
     }
 
-    /// Writes `INVALID` to `current-cli-dir`; if writing fails, unlinks any stale route file so
-    /// an outgoing account's route can never remain active after a failure. Returns `true` only when
-    /// the stale route is confirmed neutralized.
+    /// Writes `INVALID` to `current-cli-dir`; if writing fails, unlinks any stale route file ONLY
+    /// when `cli-bindings.json` exists (so the shim still fails closed with `rc=78` instead of
+    /// seeing both files absent and falling back to default CLI). Returns `true` only when the
+    /// stale route is confirmed neutralized.
     @discardableResult
     private func publishInvalidRoute(_ reason: String) -> Bool {
         cliRouteError = reason
@@ -128,6 +134,9 @@ import SwitcherCore
             try writeRouteContents(CLIRoute.invalidRouteSentinel)
             return true
         } catch {
+            let bindingsURL = protection.files.directory.appendingPathComponent("cli-bindings.json")
+            var bindingsInfo = stat()
+            guard Darwin.lstat(bindingsURL.path, &bindingsInfo) == 0 else { return false }
             var info = stat()
             if Darwin.lstat(cliRouteFile.path, &info) != 0 {
                 return errno == ENOENT
@@ -186,17 +195,8 @@ import SwitcherCore
         }
 
         let candidate = CLIBinding(identity: identity, choice: resolved.choice, directory: resolved.directory)
-        let sharing = (try? CLIRoute.migrateLegacySharedSymlinksIfNeeded(home: home, preferencesFile: cliSharingFile))
-            ?? CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
-        if sharing.migrationNoticePending {
-            var cleared = sharing
-            cleared.migrationNoticePending = false
-            try? CLIRoute.SharePreferencesRepository(file: cliSharingFile).save(cleared)
-            cliSharePreferences = cleared
-            if banner == nil {
-                banner = "已保留升级前 ~/.claude 的现有共享软链，可在「设置 → 同人多账号共享设置…」随时调整或关闭。"
-            }
-        }
+        let sharing = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
+        presentLegacySymlinksNoticeIfNeeded(home: home)
         do {
             try candidate.validate(home: home)
             if resolved.choice == .isolated {

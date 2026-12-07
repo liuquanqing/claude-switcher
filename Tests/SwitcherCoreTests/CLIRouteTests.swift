@@ -362,6 +362,12 @@ final class CLIRouteTests: XCTestCase {
             XCTAssertFalse(out.contains("CFG="))
         }
 
+        // Legacy rc.14 shell carrying CLAUDE_CONFIG_DIR == CLAUDE_SWITCHER_ROUTE MUST hit INVALID -> rc=78
+        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+        let (rcLegacyInv, _) = try runShim(locale: "en_US.UTF-8",
+                                           extraEnv: ["CLAUDE_CONFIG_DIR": dirB.path, "CLAUDE_SWITCHER_ROUTE": dirB.path])
+        XCTAssertEqual(rcLegacyInv, 78)
+
         // Missing route file while cli-bindings.json exists -> rc=78 with uninstall recovery hint
         try fm.removeItem(at: routeFile)
         let (rcMissing, outMissing) = try runShim(locale: "en_US.UTF-8")
@@ -456,14 +462,11 @@ final class CLIRouteTests: XCTestCase {
         XCTAssertTrue(afterReinstall.contains("export USER_MUST_SURVIVE=1"), afterReinstall)
     }
 
-    func testUpgradeMigrationPreservesExistingSymlinksAcrossAccountsAndAllowsLaterExplicitRevoke() throws {
+    func testUpgradePreservesPreexistingSymlinksWithoutWideningToOtherAccounts() throws {
         let fm = FileManager.default
         let tempHome = fm.temporaryDirectory.appendingPathComponent("cliroute-upgrade-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: tempHome) }
         let defaultClaude = tempHome.appendingPathComponent(".claude", isDirectory: true)
-        let support = tempHome.appendingPathComponent("Library/Application Support/ClaudeSwitcher", isDirectory: true)
-        let sharingFile = support.appendingPathComponent("cli-sharing.json")
-        try fm.createDirectory(at: support, withIntermediateDirectories: true)
 
         // Seed realistic ~/.claude workspace (matching lqq's pre-upgrade setup)
         for dir in ["projects/matchat", "rules", "skills", "plugins", "sessions", "session-env", "file-history", "paste-cache"] {
@@ -476,77 +479,45 @@ final class CLIRouteTests: XCTestCase {
         let safeSettings = "{\"env\":{\"HTTPS_PROXY\":\"http://127.0.0.1:1082\"},\"hooks\":{}}\n"
         try Data(safeSettings.utf8).write(to: defaultClaude.appendingPathComponent("settings.json"))
 
-        // Pre-populate two isolated directories (A & B) with pre-upgrade symlinks and NO cli-sharing.json
+        // Account A has pre-upgrade symlinks; Account B has NONE (must NOT receive A's symlinks!)
         let dirA = try CLIBinding.directory(for: .isolated, identity: a, home: tempHome)
         let dirB = try CLIBinding.directory(for: .isolated, identity: b, home: tempHome)
         let root = dirA.deletingLastPathComponent()
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: dirA, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.createDirectory(at: dirB, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         _ = Darwin.chmod(root.path, 0o700)
+        _ = Darwin.chmod(dirA.path, 0o700)
+        _ = Darwin.chmod(dirB.path, 0o700)
         let legacyNames = ["projects", "CLAUDE.md", "rules", "skills", "plugins", "sessions", "session-env", "file-history", "history.jsonl", "settings.json"]
-        for iso in [dirA, dirB] {
-            try fm.createDirectory(at: iso, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            _ = Darwin.chmod(iso.path, 0o700)
-            for name in legacyNames {
-                try fm.createSymbolicLink(atPath: iso.appendingPathComponent(name).path,
-                                          withDestinationPath: defaultClaude.appendingPathComponent(name).path)
-            }
+        for name in legacyNames {
+            try fm.createSymbolicLink(atPath: dirA.appendingPathComponent(name).path,
+                                      withDestinationPath: defaultClaude.appendingPathComponent(name).path)
         }
 
-        // 1. Even calling prepareIsolatedDirectory with .disabled BEFORE migration MUST NOT delete pre-existing symlinks!
+        // 1. Read-only detector reports preexisting symlinks without mutating disk
+        XCTAssertTrue(CLIRoute.hasPreexistingSharedSymlinks(home: tempHome))
+
+        // 2. Automatic prepareIsolatedDirectory under default .disabled MUST preserve ALL of A's symlinks
+        //    (including safe settings.json) AND create ZERO symlinks in B (no widening!)
         try CLIRoute.prepareIsolatedDirectory(dirA, home: tempHome, sharing: .disabled)
+        try CLIRoute.prepareIsolatedDirectory(dirB, home: tempHome, sharing: .disabled)
         for name in legacyNames {
             XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dirA.appendingPathComponent(name).path),
                            defaultClaude.appendingPathComponent(name).path,
-                           "Pre-existing unmanaged symlink \(name) must never be torn down on default .disabled")
+                           "Pre-existing symlink \(name) in A must remain intact on upgrade")
         }
-
-        // 2. Run one-time upgrade migration -> adopts all existing entries into cli-sharing.json with notice flag
-        let migrated = try CLIRoute.migrateLegacySharedSymlinksIfNeeded(home: tempHome, preferencesFile: sharingFile)
-        XCTAssertTrue(migrated.enabled)
-        XCTAssertTrue(migrated.migratedFromLegacy)
-        XCTAssertTrue(migrated.migrationNoticePending)
-        XCTAssertTrue(migrated.entries.contains(.projects))
-        XCTAssertTrue(migrated.entries.contains(.settings))
-        XCTAssertTrue(migrated.entries.contains(.sessions))
-        XCTAssertTrue(migrated.entries.contains(.plugins))
-        XCTAssertTrue(migrated.entries.contains(.sessionEnv))
-        XCTAssertTrue(fm.fileExists(atPath: sharingFile.path))
-
-        // 3. Running prepareIsolatedDirectory with migrated prefs keeps every link intact & upgrades settings.json to verified 0600 snapshot
-        try CLIRoute.prepareIsolatedDirectory(dirA, home: tempHome, sharing: migrated)
-        try CLIRoute.prepareIsolatedDirectory(dirB, home: tempHome, sharing: migrated)
-        for iso in [dirA, dirB] {
-            XCTAssertTrue(fm.fileExists(atPath: iso.appendingPathComponent("projects/matchat/8a9a5abb.jsonl").path))
-            XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: iso.appendingPathComponent("projects").path),
-                           defaultClaude.appendingPathComponent("projects").path)
-            XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: iso.appendingPathComponent("sessions").path),
-                           defaultClaude.appendingPathComponent("sessions").path)
-            XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: iso.appendingPathComponent("plugins").path),
-                           defaultClaude.appendingPathComponent("plugins").path)
-            XCTAssertEqual(try String(contentsOf: iso.appendingPathComponent("settings.json"), encoding: .utf8), safeSettings)
-            XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: iso.appendingPathComponent("settings.json").path))
-        }
-
-        // 4. Subsequent explicit user disable revokes ALL adopted links & snapshots across BOTH accounts
-        try CLIRoute.syncAllIsolatedDirectories(home: tempHome, sharing: .disabled)
-        for iso in [dirA, dirB] {
-            for name in legacyNames {
-                XCTAssertNil(try? fm.attributesOfItem(atPath: iso.appendingPathComponent(name).path),
-                             "Adopted entry \(name) should be revoked after explicit user disable")
-            }
-        }
-        // Originals in ~/.claude remain 100% untouched
-        XCTAssertTrue(fm.fileExists(atPath: defaultClaude.appendingPathComponent("projects/matchat/8a9a5abb.jsonl").path))
-        XCTAssertEqual(try String(contentsOf: defaultClaude.appendingPathComponent("settings.json"), encoding: .utf8), safeSettings)
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: dirB.path).isEmpty,
+                      "Upgrade must never widen A's pre-existing symlinks into B")
+        XCTAssertNil(try? fm.attributesOfItem(atPath: dirA.appendingPathComponent("paste-cache").path),
+                     "Upgrade must not create paste-cache in A when not previously linked")
     }
 
-    func testUpgradeMigrationExcludesBlockedSettingsWithoutDeletingUserSymlink() throws {
+    func testPreexistingPoisonedSettingsSymlinkBlocksRouteWithoutDeletingUserLink() throws {
         let fm = FileManager.default
         let tempHome = fm.temporaryDirectory.appendingPathComponent("cliroute-upgrade-auth-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: tempHome) }
         let defaultClaude = tempHome.appendingPathComponent(".claude", isDirectory: true)
-        let support = tempHome.appendingPathComponent("Library/Application Support/ClaudeSwitcher", isDirectory: true)
-        let sharingFile = support.appendingPathComponent("cli-sharing.json")
         try fm.createDirectory(at: defaultClaude.appendingPathComponent("projects"), withIntermediateDirectories: true)
         try Data("{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://override.invalid\"}}\n".utf8)
             .write(to: defaultClaude.appendingPathComponent("settings.json"))
@@ -557,17 +528,12 @@ final class CLIRouteTests: XCTestCase {
         try fm.createDirectory(at: dirA, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         _ = Darwin.chmod(root.path, 0o700)
         _ = Darwin.chmod(dirA.path, 0o700)
-        try fm.createSymbolicLink(atPath: dirA.appendingPathComponent("projects").path,
-                                  withDestinationPath: defaultClaude.appendingPathComponent("projects").path)
         try fm.createSymbolicLink(atPath: dirA.appendingPathComponent("settings.json").path,
                                   withDestinationPath: defaultClaude.appendingPathComponent("settings.json").path)
 
-        let migrated = try CLIRoute.migrateLegacySharedSymlinksIfNeeded(home: tempHome, preferencesFile: sharingFile)
-        XCTAssertTrue(migrated.enabled)
-        XCTAssertTrue(migrated.entries.contains(.projects))
-        XCTAssertFalse(migrated.entries.contains(.settings))
-        // Pre-existing unmanaged settings.json symlink is NOT silently deleted behind user's back
-        try CLIRoute.prepareIsolatedDirectory(dirA, home: tempHome, sharing: migrated)
+        // Even under .disabled, a pre-existing settings.json symlink to auth-overridden settings MUST fail closed
+        // (so updateCLIRoute writes INVALID) while leaving the user's symlink intact for inspection.
+        XCTAssertThrowsError(try CLIRoute.prepareIsolatedDirectory(dirA, home: tempHome, sharing: .disabled))
         XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dirA.appendingPathComponent("settings.json").path),
                        defaultClaude.appendingPathComponent("settings.json").path)
     }
