@@ -96,6 +96,66 @@ func accountLine(_ p: Profile?, language: String) -> String? {
     return appText(p.usageState == .loading ? "account.readingInfo" : "account.noInfo", language: language)
 }
 
+/// Click-to-copy email line: looks identical to plain metadata at rest, reveals a subtle copy
+/// glyph on hover, and flashes a checkmark on click so signing into the matching account is fast.
+private struct CopyableAccountLine: View {
+    let profile: Profile?
+    let fontSize: CGFloat
+    @Environment(\.appLanguage) private var language
+    @State private var hover = false
+    @State private var copied = false
+
+    private var email: String? {
+        guard let profile, profile.signedIn,
+              let raw = profile.snapshot?.email?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    var body: some View {
+        if let email {
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(email, forType: .string)
+                copied = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    copied = false
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(email)
+                        .font(.system(size: fontSize))
+                        .foregroundColor(copied ? .good : (hover ? .txt : .sub))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if copied || hover {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: max(8.5, fontSize - 1.5), weight: .semibold))
+                            .foregroundColor(copied ? .good : .sub.opacity(0.85))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { hover = $0 }
+            .animation(.easeOut(duration: 0.12), value: hover)
+            .animation(.easeOut(duration: 0.12), value: copied)
+            .help(copied
+                  ? appText("account.copiedEmail", language: language)
+                  : appText("account.copyEmailHelp", language: language, arguments: ["email": email]))
+            .accessibilityLabel(appText("account.copyEmailAccessibility", language: language, arguments: ["email": email]))
+        } else {
+            Text(accountLine(profile, language: language) ?? "")
+                .font(.system(size: fontSize))
+                .foregroundColor(.sub)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+}
+
 // MARK: - Views
 
 struct Pill: View {
@@ -561,8 +621,7 @@ struct Header: View {
                                 .overlay(RoundedRectangle(cornerRadius: 4.5).stroke(Color.hairline, lineWidth: 0.75))
                         }
                     }
-                    Text(accountLine(a, language: language) ?? "")
-                        .font(.system(size: 10.5)).foregroundColor(.sub).lineLimit(1).truncationMode(.middle)
+                    CopyableAccountLine(profile: a, fontSize: 10.5)
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(modeTitle).font(.system(size: 19, weight: .bold)).foregroundColor(.txt).lineLimit(1)
@@ -1698,9 +1757,7 @@ struct ProfileCard: View {
                                 .background(RoundedRectangle(cornerRadius: 4.5).fill(Color.white.opacity(0.06)))
                                 .overlay(RoundedRectangle(cornerRadius: 4.5).stroke(Color.hairline, lineWidth: 0.75))
                         }
-                        Text(accountLine(p, language: language) ?? "")
-                            .font(.system(size: 10)).foregroundColor(.sub)
-                            .lineLimit(1).truncationMode(.middle)
+                        CopyableAccountLine(profile: p, fontSize: 10)
                     }
                 }
                 Spacer(minLength: 0)
@@ -2273,7 +2330,10 @@ struct Panel: View {
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background(RoundedRectangle(cornerRadius: 11).fill(Color.card.opacity(0.72)))
             .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.hairline, lineWidth: 1))
-            .onAppear(perform: dismissUpdateNoticeAfterDelay)
+            .onAppear {
+                dismissUpdateNoticeAfterDelay()
+                store.presentLegacySymlinksNoticeIfNeeded()
+            }
             .onChange(of: store.applicationUpdateNotice) { _ in dismissUpdateNoticeAfterDelay() }
         }
         .padding(12)

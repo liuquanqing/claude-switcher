@@ -470,14 +470,16 @@ public enum CLIRoute {
             }
         }
 
-        // Guard against any pre-existing unmanaged `settings.json` symlink pointing to an auth-overridden
-        // `~/.claude/settings.json`: never silently delete the user's symlink, but refuse publishing the route.
+        // Guard against any pre-existing unmanaged `settings.json` symlink (absolute OR relative)
+        // resolving to an auth-overridden `~/.claude/settings.json`: never silently delete the
+        // user's symlink, but refuse publishing the route.
         let settingsSourceURL = defaultDirectory.appendingPathComponent("settings.json")
         var existingSettingsInfo = stat()
         if Darwin.fstatat(targetFD, "settings.json", &existingSettingsInfo, AT_SYMLINK_NOFOLLOW) == 0,
-           (existingSettingsInfo.st_mode & S_IFMT) == S_IFLNK,
-           readlinkAt(dirFD: targetFD, name: "settings.json") == settingsSourceURL.path {
-            if let blockReason = AuthenticationConfiguration.settingsShareBlockReason(at: settingsSourceURL) {
+           (existingSettingsInfo.st_mode & S_IFMT) == S_IFLNK {
+            let linkURL = target.appendingPathComponent("settings.json")
+            if linkURL.resolvingSymlinksInPath().path == settingsSourceURL.resolvingSymlinksInPath().path,
+               let blockReason = AuthenticationConfiguration.settingsShareBlockReason(at: settingsSourceURL) {
                 throw SafetyError(blockReason)
             }
         }

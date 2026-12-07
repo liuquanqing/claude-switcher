@@ -531,10 +531,17 @@ final class CLIRouteTests: XCTestCase {
         try fm.createSymbolicLink(atPath: dirA.appendingPathComponent("settings.json").path,
                                   withDestinationPath: defaultClaude.appendingPathComponent("settings.json").path)
 
-        // Even under .disabled, a pre-existing settings.json symlink to auth-overridden settings MUST fail closed
-        // (so updateCLIRoute writes INVALID) while leaving the user's symlink intact for inspection.
+        // Even under .disabled, a pre-existing settings.json symlink (absolute OR relative) to
+        // auth-overridden settings MUST fail closed while leaving the user's symlink intact.
         XCTAssertThrowsError(try CLIRoute.prepareIsolatedDirectory(dirA, home: tempHome, sharing: .disabled))
         XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dirA.appendingPathComponent("settings.json").path),
                        defaultClaude.appendingPathComponent("settings.json").path)
+
+        try fm.removeItem(at: dirA.appendingPathComponent("settings.json"))
+        try fm.createSymbolicLink(atPath: dirA.appendingPathComponent("settings.json").path,
+                                  withDestinationPath: "../../.claude/settings.json")
+        XCTAssertThrowsError(try CLIRoute.prepareIsolatedDirectory(dirA, home: tempHome, sharing: .disabled))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dirA.appendingPathComponent("settings.json").path),
+                       "../../.claude/settings.json")
     }
 }

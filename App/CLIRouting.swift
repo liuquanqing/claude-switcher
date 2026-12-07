@@ -12,10 +12,12 @@ import SwitcherCore
 
     private static let legacySymlinksNoticeKey = "CLILegacySharedSymlinksNoticeShownV1"
 
-    private func presentLegacySymlinksNoticeIfNeeded(home: URL) {
-        guard !UserDefaults.standard.bool(forKey: Self.legacySymlinksNoticeKey),
-              banner == nil,
-              CLIRoute.hasPreexistingSharedSymlinks(home: home) else { return }
+    func presentLegacySymlinksNoticeIfNeeded() {
+        guard !isDemo, panelIsVisible(),
+              !UserDefaults.standard.bool(forKey: Self.legacySymlinksNoticeKey),
+              banner == nil else { return }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        guard CLIRoute.hasPreexistingSharedSymlinks(home: home) else { return }
         UserDefaults.standard.set(true, forKey: Self.legacySymlinksNoticeKey)
         banner = "检测到隔离目录保留了升级前的 ~/.claude 共享软链，已原样保留；如需统一管理请前往「设置 → 同人多账号共享设置…」。"
     }
@@ -25,7 +27,7 @@ import SwitcherCore
         let home = FileManager.default.homeDirectoryForCurrentUser
         cliShimInstalled = CLIRouteShim.isInstalled(home: home)
         cliSharePreferences = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
-        presentLegacySymlinksNoticeIfNeeded(home: home)
+        presentLegacySymlinksNoticeIfNeeded()
     }
 
     func toggleCLIRouteShim() {
@@ -75,8 +77,8 @@ import SwitcherCore
         do {
             try CLIRoute.SharePreferencesRepository(file: cliSharingFile).save(preferences)
             cliSharePreferences = preferences
+            defer { _ = updateCLIRoute() }
             try CLIRoute.syncAllIsolatedDirectories(home: home, sharing: preferences)
-            _ = updateCLIRoute()
             return cliRouteError
         } catch {
             return error.localizedDescription
@@ -196,7 +198,7 @@ import SwitcherCore
 
         let candidate = CLIBinding(identity: identity, choice: resolved.choice, directory: resolved.directory)
         let sharing = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
-        presentLegacySymlinksNoticeIfNeeded(home: home)
+        presentLegacySymlinksNoticeIfNeeded()
         do {
             try candidate.validate(home: home)
             if resolved.choice == .isolated {
