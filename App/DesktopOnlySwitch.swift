@@ -36,7 +36,13 @@ struct DesktopOnlySwitchOffer: Equatable {
             return
         }
         let terminalsBefore = runningCLITerminals()
-        if cliRoutingEnabled { suspendCLIRouteForSwitch() }
+        if cliRoutingEnabled {
+            guard suspendCLIRouteForSwitch() else {
+                resumeCLIRouteAfterSwitch()
+                banner = "无法挂起旧 CLI 路由，已中止切换以免新终端继续使用旧账号。"
+                return
+            }
+        }
         defer { if cliRoutingEnabled { resumeCLIRouteAfterSwitch() } }
         do {
             let targetConfig = parkDir.appendingPathComponent(target).appendingPathComponent("claude_desktop_config.json")

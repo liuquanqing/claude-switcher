@@ -14,7 +14,14 @@ import SwitcherCore
         guard !isDemo else { return }
         let home = FileManager.default.homeDirectoryForCurrentUser
         cliShimInstalled = CLIRouteShim.isInstalled(home: home)
-        cliSharePreferences = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
+        var prefs = (try? CLIRoute.migrateLegacySharedSymlinksIfNeeded(home: home, preferencesFile: cliSharingFile))
+            ?? CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
+        if prefs.migrationNoticePending {
+            prefs.migrationNoticePending = false
+            try? CLIRoute.SharePreferencesRepository(file: cliSharingFile).save(prefs)
+            banner = "已保留升级前 ~/.claude 的现有共享软链，可在「设置 → 同人多账号共享设置…」随时调整或关闭。"
+        }
+        cliSharePreferences = prefs
     }
 
     func toggleCLIRouteShim() {
@@ -112,26 +119,32 @@ import SwitcherCore
     }
 
     /// Writes `INVALID` to `current-cli-dir`; if writing fails, unlinks any stale route file so
-    /// an outgoing account's route can never remain active after a failure.
-    private func publishInvalidRoute(_ reason: String) {
+    /// an outgoing account's route can never remain active after a failure. Returns `true` only when
+    /// the stale route is confirmed neutralized.
+    @discardableResult
+    private func publishInvalidRoute(_ reason: String) -> Bool {
         cliRouteError = reason
         do {
             try writeRouteContents(CLIRoute.invalidRouteSentinel)
+            return true
         } catch {
             var info = stat()
-            if Darwin.lstat(cliRouteFile.path, &info) == 0,
-               (info.st_mode & S_IFMT) == S_IFREG || (info.st_mode & S_IFMT) == S_IFLNK {
-                _ = Darwin.unlink(cliRouteFile.path)
+            if Darwin.lstat(cliRouteFile.path, &info) != 0 {
+                return errno == ENOENT
             }
+            let kind = info.st_mode & S_IFMT
+            guard kind == S_IFREG || kind == S_IFLNK else { return false }
+            return Darwin.unlink(cliRouteFile.path) == 0 || errno == ENOENT
         }
     }
 
     /// Pauses CLI routing at the start of a desktop switch so no new `claude` process launches
-    /// against the outgoing account while profiles are moving.
-    func suspendCLIRouteForSwitch() {
-        guard cliRoutingEnabled else { return }
+    /// against the outgoing account while profiles are moving. Returns `false` if the stale route
+    /// could not be neutralized (caller must abort the switch).
+    func suspendCLIRouteForSwitch() -> Bool {
+        guard cliRoutingEnabled else { return true }
         cliRouteSuspendedForSwitch = true
-        publishInvalidRoute("桌面账号正在切换，CLI 路由暂时挂起。")
+        return publishInvalidRoute("桌面账号正在切换，CLI 路由暂时挂起。")
     }
 
     func resumeCLIRouteAfterSwitch() {
@@ -173,7 +186,17 @@ import SwitcherCore
         }
 
         let candidate = CLIBinding(identity: identity, choice: resolved.choice, directory: resolved.directory)
-        let sharing = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
+        let sharing = (try? CLIRoute.migrateLegacySharedSymlinksIfNeeded(home: home, preferencesFile: cliSharingFile))
+            ?? CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
+        if sharing.migrationNoticePending {
+            var cleared = sharing
+            cleared.migrationNoticePending = false
+            try? CLIRoute.SharePreferencesRepository(file: cliSharingFile).save(cleared)
+            cliSharePreferences = cleared
+            if banner == nil {
+                banner = "已保留升级前 ~/.claude 的现有共享软链，可在「设置 → 同人多账号共享设置…」随时调整或关闭。"
+            }
+        }
         do {
             try candidate.validate(home: home)
             if resolved.choice == .isolated {

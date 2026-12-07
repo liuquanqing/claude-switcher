@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Darwin
 
 /// Installs and uninstalls the per-invocation PATH routing shim (`~/.local/share/claude-switcher-route/bin/claude`)
@@ -174,12 +175,38 @@ _cs_route_path
 \(hookEndMarker)
 """
 
+    private struct FileGeneration: Equatable {
+        let ino: UInt64
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let sha256: String
+
+        static func capture(at url: URL) throws -> FileGeneration? {
+            var info = stat()
+            if Darwin.lstat(url.path, &info) != 0 {
+                if errno == ENOENT { return nil }
+                throw SafetyError("无法检查 \(url.lastPathComponent) 的文件代次。")
+            }
+            guard (info.st_mode & S_IFMT) == S_IFREG else {
+                throw SafetyError("\(url.lastPathComponent) 不是普通文件，未修改。")
+            }
+            let data = try Data(contentsOf: url)
+            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            return FileGeneration(ino: info.st_ino, size: info.st_size,
+                                  mtimeSec: info.st_mtimespec.tv_sec, mtimeNsec: info.st_mtimespec.tv_nsec,
+                                  sha256: hash)
+        }
+    }
+
     private struct PreparedFileWrite {
         let target: URL
         let mode: mode_t
         let newData: Data
         let previousData: Data?
         let existedBefore: Bool
+        let expectedBefore: FileGeneration?
+        var writtenGeneration: FileGeneration? = nil
     }
 
     private static func resolveStartupTarget(for file: URL, defaultMode: mode_t) throws -> (target: URL, mode: mode_t, existed: Bool, data: Data?) {
@@ -222,7 +249,14 @@ _cs_route_path
         return (target, mode_t(targetInfo.st_mode & 0o777), true, rawData)
     }
 
-    private static func writeFileStrictly(_ data: Data, to target: URL, mode: mode_t) throws {
+    private static func writeFileStrictly(_ data: Data, to target: URL, mode: mode_t,
+                                          expectedGeneration: FileGeneration?? = nil) throws -> FileGeneration {
+        if let expected = expectedGeneration {
+            let current = try FileGeneration.capture(at: target)
+            guard current == expected else {
+                throw SafetyError("\(target.lastPathComponent) 在操作期间被外部修改，已拒绝覆盖。")
+            }
+        }
         let temp = target.deletingLastPathComponent()
             .appendingPathComponent(".\(target.lastPathComponent).tmp.\(UUID().uuidString)")
         let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
@@ -247,10 +281,21 @@ _cs_route_path
             _ = Darwin.unlink(temp.path)
             throw SafetyError("无法写入 \(target.lastPathComponent)。")
         }
+        if let expected = expectedGeneration {
+            let current = try FileGeneration.capture(at: target)
+            guard current == expected else {
+                _ = Darwin.unlink(temp.path)
+                throw SafetyError("\(target.lastPathComponent) 在操作期间被外部修改，已拒绝覆盖。")
+            }
+        }
         if Darwin.rename(temp.path, target.path) != 0 {
             _ = Darwin.unlink(temp.path)
             throw SafetyError("无法原子更新 \(target.lastPathComponent)。")
         }
+        guard let written = try FileGeneration.capture(at: target) else {
+            throw SafetyError("无法核验已写入的 \(target.lastPathComponent)。")
+        }
+        return written
     }
 
     private static func ensurePrivateDir(_ url: URL, label: String) throws {
@@ -307,6 +352,7 @@ _cs_route_path
             guard seenTargets.insert(resolved.target.standardizedFileURL.path).inserted else {
                 throw SafetyError("多个 zsh 启动文件指向同一个文件，已中止安装以避免互相覆盖。")
             }
+            let expectedBefore = try FileGeneration.capture(at: resolved.target)
             let existingText = resolved.data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
             let cleaned = stripManagedBlocks(from: existingText)
             let combined = cleaned.isEmpty ? block + "\n" : cleaned + "\n" + block + "\n"
@@ -314,32 +360,61 @@ _cs_route_path
                                               mode: resolved.mode,
                                               newData: Data(combined.utf8),
                                               previousData: resolved.data,
-                                              existedBefore: resolved.existed))
+                                              existedBefore: resolved.existed,
+                                              expectedBefore: expectedBefore))
         }
 
-        // Apply with best-effort rollback on any mid-install error.
+        // Apply with generation-checked writes and explicit rollback error reporting on failure.
+        let shimExpectedBefore = try FileGeneration.capture(at: shim)
         try ensurePrivateDir(routeRoot, label: "CLI 路由根目录")
         try ensurePrivateDir(binDir, label: "CLI 路由脚本目录")
-        try writeFileStrictly(Data(scriptSource.utf8), to: shim, mode: 0o755)
+        let writtenShimGen = try writeFileStrictly(Data(scriptSource.utf8), to: shim, mode: 0o755,
+                                                   expectedGeneration: .some(shimExpectedBefore))
 
         var applied: [PreparedFileWrite] = []
         do {
-            for item in prepared {
-                try writeFileStrictly(item.newData, to: item.target, mode: item.mode)
+            for var item in prepared {
+                item.writtenGeneration = try writeFileStrictly(item.newData, to: item.target, mode: item.mode,
+                                                               expectedGeneration: .some(item.expectedBefore))
                 applied.append(item)
             }
         } catch {
+            var rollbackErrors: [String] = []
             for item in applied.reversed() {
-                if item.existedBefore, let prev = item.previousData {
-                    try? writeFileStrictly(prev, to: item.target, mode: item.mode)
-                } else {
-                    _ = Darwin.unlink(item.target.path)
+                do {
+                    if item.existedBefore, let prev = item.previousData {
+                        _ = try writeFileStrictly(prev, to: item.target, mode: item.mode,
+                                                  expectedGeneration: .some(item.writtenGeneration))
+                    } else {
+                        let current = try FileGeneration.capture(at: item.target)
+                        guard current == item.writtenGeneration else {
+                            throw SafetyError("\(item.target.lastPathComponent) 已被外部修改，跳过回滚删除。")
+                        }
+                        if Darwin.unlink(item.target.path) != 0 && errno != ENOENT {
+                            throw SafetyError("无法回滚删除 \(item.target.lastPathComponent)。")
+                        }
+                    }
+                } catch let rbError {
+                    rollbackErrors.append(rbError.localizedDescription)
                 }
             }
-            if shimExistedBefore, let prevShim = previousShimData {
-                try? writeFileStrictly(prevShim, to: shim, mode: 0o755)
-            } else {
-                _ = Darwin.unlink(shim.path)
+            do {
+                if shimExistedBefore, let prevShim = previousShimData {
+                    _ = try writeFileStrictly(prevShim, to: shim, mode: 0o755,
+                                              expectedGeneration: .some(writtenShimGen))
+                } else {
+                    let current = try FileGeneration.capture(at: shim)
+                    if current == writtenShimGen {
+                        if Darwin.unlink(shim.path) != 0 && errno != ENOENT {
+                            throw SafetyError("无法回滚删除路由脚本。")
+                        }
+                    }
+                }
+            } catch let rbError {
+                rollbackErrors.append(rbError.localizedDescription)
+            }
+            if !rollbackErrors.isEmpty {
+                throw SafetyError("\(error.localizedDescription) 回滚也未完全成功：\(rollbackErrors.joined(separator: " "))")
             }
             throw error
         }
@@ -459,15 +534,21 @@ _cs_route_path
             throw SafetyError("无法读取 \(file.lastPathComponent) 状态，卸载未完成。")
         }
         let resolved = try resolveStartupTarget(for: file, defaultMode: 0o600)
+        let expectedGen = try FileGeneration.capture(at: resolved.target)
         guard let existingData = resolved.data, let existing = String(data: existingData, encoding: .utf8) else { return }
         let cleaned = stripManagedBlocks(from: existing)
         guard cleaned != existing else { return }
         if cleaned.isEmpty && removeIfEmpty && (info.st_mode & S_IFMT) == S_IFREG {
+            let currentGen = try FileGeneration.capture(at: file)
+            guard currentGen == expectedGen else {
+                throw SafetyError("\(file.lastPathComponent) 在卸载期间被外部修改，未删除。")
+            }
             if Darwin.unlink(file.path) != 0 && errno != ENOENT {
                 throw SafetyError("无法删除空的 \(file.lastPathComponent)。")
             }
             return
         }
-        try writeFileStrictly(Data(cleaned.utf8), to: resolved.target, mode: resolved.mode)
+        _ = try writeFileStrictly(Data(cleaned.utf8), to: resolved.target, mode: resolved.mode,
+                                  expectedGeneration: .some(expectedGen))
     }
 }

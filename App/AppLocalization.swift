@@ -258,6 +258,12 @@ enum AppLocalization {
         (prefix: "", suffix: " 不归当前用户所有，未修改 shell 配置。",
          enPrefix: "",
          enSuffix: " is not owned by the current user. Shell configuration was not modified."),
+        (prefix: "", suffix: " 在操作期间被外部修改，已拒绝覆盖。",
+         enPrefix: "",
+         enSuffix: " changed externally during the operation. Overwrite was refused."),
+        (prefix: "", suffix: " 在卸载期间被外部修改，未删除。",
+         enPrefix: "",
+         enSuffix: " changed externally during uninstall. It was not deleted."),
     ]
 
     private static let generatedMessages = [
@@ -487,6 +493,9 @@ enum AppLocalization {
         "账号正在切换，请完成后再修改共享设置。": "An account switch is in progress. Try changing sharing settings after it finishes.",
         "多个 zsh 启动文件指向同一个文件，已中止安装以避免互相覆盖。": "Multiple zsh startup files resolve to the same file. Installation stopped to prevent overwriting.",
         "无法读取 CLI 根目录列表。": "Could not list the CLI root directory.",
+        "已保留升级前 ~/.claude 的现有共享软链，可在「设置 → 同人多账号共享设置…」随时调整或关闭。": "Preserved existing ~/.claude shared symlinks from before this upgrade. Adjust or disable them anytime under Settings → Same-Owner CLI Sharing…",
+        "无法挂起旧 CLI 路由，已中止切换以免新终端继续使用旧账号。": "Could not suspend the outgoing CLI route. Switch aborted so new terminals cannot keep using the previous account.",
+        "无法清理共享链接记录文件。": "Could not remove the managed shared-links record.",
         "目标没有保存的 CLI 登录；桌面可登录，CLI 需完成首次登录。": "The target has no saved CLI login. The desktop can sign in, but the CLI needs its first login.",
         "已回读确认保存登录，访问凭据需由 CLI 刷新后再核验。": "The saved login was read back. The CLI must refresh its access credentials before verification.",
         "默认保存身份尚未核验；未检测终端 shell 环境和各项目设置，不代表已运行的 CLI 任务。": "The saved default identity is unverified. Terminal shell and project settings were not inspected; this does not describe running CLI tasks.",
