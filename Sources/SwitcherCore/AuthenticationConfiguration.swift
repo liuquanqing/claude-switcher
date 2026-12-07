@@ -18,31 +18,166 @@ public struct AuthenticationConfiguration: Equatable, Sendable {
         if otherAuthentication { return "默认 CLI 配置含其他认证来源，可能覆盖订阅登录；请继续用原工具处理。" }
         return nil
     }
+    /// Single source of truth for settings/env fields that alter authentication, credentials,
+    /// provider routing, or execution environment. Shared by `inspect(...)` and shared-settings gating.
+    public static let topLevelAuthKeys = [
+        "apiKeyHelper",
+        "primaryApiKey",
+        "forceLoginMethod",
+        "forceLoginOrgUUID",
+        "awsAuthRefresh",
+        "awsCredentialExport",
+        "gcpAuthRefresh",
+        "otelHeadersHelper",
+    ]
+    public static let envAuthPrefixes = ["ANTHROPIC_"]
+    public static let envAuthKeys = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_PROFILE",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_SCOPES",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+        "CLAUDE_ENV_FILE",
+        "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "CLAUDE_CODE_CLIENT_CERT",
+        "CLAUDE_CODE_CLIENT_KEY",
+        "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    ]
+    public static let envAuthSwitches = [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+        "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+        "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    ]
+
+    private static func isPresentScalar(_ value: Any?) -> Bool {
+        guard let value, !(value is NSNull) else { return false }
+        return !String(describing: value).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func isEnabledSwitch(_ value: Any?) -> Bool {
+        guard let value, !(value is NSNull) else { return false }
+        if let bool = value as? Bool { return bool }
+        let normalized = String(describing: value).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.isEmpty || ["0", "false", "no"].contains(normalized) { return false }
+        return true
+    }
+
+    private static func matchesEnvAuthKey(_ key: String) -> Bool {
+        envAuthKeys.contains(key) || envAuthPrefixes.contains { key.hasPrefix($0) }
+    }
+
+    /// Fail-closed check used before sharing `~/.claude/settings.json` across isolated accounts.
+    /// Returns `nil` when safe to share; returns a secret-free reason naming the blocking key otherwise.
+    public static func settingsShareBlockReason(document data: Data) -> String? {
+        guard let object = try? CLIJSON.object(data) else {
+            return "settings.json 格式无法解析，已拒绝共享。"
+        }
+        if let rawEnv = object["env"], !(rawEnv is [String: Any]) {
+            return "settings.json 中的 env 字段格式异常，已拒绝共享。"
+        }
+        for key in topLevelAuthKeys {
+            guard let raw = object[key], !(raw is NSNull) else { continue }
+            guard let text = raw as? String else {
+                return "settings.json 中的 \(key) 字段类型异常，已拒绝共享。"
+            }
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "settings.json 包含认证或登录覆盖字段 \(key)，已拒绝共享。"
+            }
+        }
+        let env = object["env"] as? [String: Any] ?? [:]
+        for key in env.keys.sorted() {
+            let value = env[key]
+            if value == nil || value is NSNull { continue }
+            if key == "CLAUDE_CONFIG_DIR" {
+                guard let text = value as? String else {
+                    return "settings.json 中的 env.\(key) 字段类型异常，已拒绝共享。"
+                }
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return "settings.json 包含目录覆盖字段 env.\(key)，已拒绝共享。"
+                }
+                continue
+            }
+            if envAuthSwitches.contains(key) {
+                guard value is String || value is Bool || value is NSNumber else {
+                    return "settings.json 中的 env.\(key) 字段类型异常，已拒绝共享。"
+                }
+                if isEnabledSwitch(value) {
+                    return "settings.json 启用了第三方或认证开关 env.\(key)，已拒绝共享。"
+                }
+                continue
+            }
+            if matchesEnvAuthKey(key) {
+                guard value is String || value is Bool || value is NSNumber else {
+                    return "settings.json 中的 env.\(key) 字段类型异常，已拒绝共享。"
+                }
+                if isPresentScalar(value) {
+                    return "settings.json 包含认证或端点字段 env.\(key)，已拒绝共享。"
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func settingsShareBlockReason(at url: URL) -> String? {
+        do {
+            let data = try Data(contentsOf: url)
+            return settingsShareBlockReason(document: data)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return nil
+        } catch {
+            return "settings.json 无法读取，已拒绝共享。"
+        }
+    }
+
     public static func inspect(environment: [String: String], documents: [Data],
                                fallbackPresent: Bool = false, unreadable: Bool = false) -> Self {
-        let keys = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-                    "ANTHROPIC_BASE_URL", "ANTHROPIC_PROFILE"]
-        let switches = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]
-        func enabled(_ value: Any?) -> Bool { ["1", "true", "yes"].contains(String(describing: value ?? "").lowercased()) }
-        var other = keys.contains { environment[$0]?.isEmpty == false } || switches.contains { enabled(environment[$0]) }
+        var other = environment.contains { key, value in
+            (matchesEnvAuthKey(key) && isPresentScalar(value))
+                || (envAuthSwitches.contains(key) && isEnabledSwitch(value))
+        }
         var custom = environment["CLAUDE_CONFIG_DIR"]?.isEmpty == false
         var bad = unreadable
         for document in documents {
             guard let object = try? CLIJSON.object(document) else { bad = true; continue }
             if let raw = object["env"], !(raw is [String: Any]) { bad = true }
-            for key in ["apiKeyHelper", "primaryApiKey", "forceLoginMethod"] {
+            for key in topLevelAuthKeys {
                 if let raw = object[key], !(raw is String), !(raw is NSNull) { bad = true }
             }
             let env = object["env"] as? [String: Any] ?? [:]
-            other = other || keys.contains { key in
-                guard let value = env[key] else { return false }
-                return !(value is NSNull) && String(describing: value).isEmpty == false
+            for (key, value) in env {
+                if value is NSNull { continue }
+                if key == "CLAUDE_CONFIG_DIR" {
+                    if let text = value as? String { custom = custom || !text.isEmpty }
+                    else { bad = true }
+                } else if envAuthSwitches.contains(key) {
+                    if value is String || value is Bool || value is NSNumber {
+                        other = other || isEnabledSwitch(value)
+                    } else { bad = true }
+                } else if matchesEnvAuthKey(key) {
+                    if value is String || value is Bool || value is NSNumber {
+                        other = other || isPresentScalar(value)
+                    } else { bad = true }
+                }
             }
-            other = other || switches.contains { enabled(env[$0]) }
-            custom = custom || (env["CLAUDE_CONFIG_DIR"] as? String)?.isEmpty == false
-            other = other || (object["apiKeyHelper"] as? String)?.isEmpty == false
-                || (object["primaryApiKey"] as? String)?.isEmpty == false
-                || ["console", "gateway"].contains(object["forceLoginMethod"] as? String ?? "")
+            for key in topLevelAuthKeys {
+                guard let value = (object[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !value.isEmpty else { continue }
+                if key == "forceLoginMethod" {
+                    if value != "claudeai" { other = true }
+                } else {
+                    other = true
+                }
+            }
         }
         return Self(otherAuthentication: other, unsupportedStorage: custom, malformed: bad,
                     fileCredentialsPresent: fallbackPresent, customDirectory: custom)

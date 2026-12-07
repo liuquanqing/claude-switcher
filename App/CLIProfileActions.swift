@@ -44,6 +44,10 @@ import SwitcherCore
                 throw SafetyError("请先在切换器中打开终端，确认账号目录后再复制命令。")
             }
             let proxy = try CLITerminalLaunch.readSystemProxy()
+            if binding.choice == .isolated {
+                let sharing = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
+                try CLIRoute.prepareIsolatedDirectory(binding.directory, home: home, sharing: sharing)
+            }
             let command = try CLITerminalLaunch.command(binding: binding,
                 executable: CLITerminalLaunch.executable(home: home), home: home, proxy: proxy)
             NSPasteboard.general.clearContents()

@@ -1,0 +1,473 @@
+import Foundation
+import Darwin
+
+/// Installs and uninstalls the per-invocation PATH routing shim (`~/.local/share/claude-switcher-route/bin/claude`)
+/// and its zsh PATH hooks. Never exports `CLAUDE_CONFIG_DIR` globally so Claude Desktop stays on `~/.claude`.
+public enum CLIRouteShim {
+    public static let v1StartMarker = "# >>> Claude Switcher CLI routing"
+    public static let v1EndMarker = "# <<< Claude Switcher CLI routing <<<"
+    public static let v2StartMarker = "# >>> Claude Switcher CLI routing v2 (delete this block to undo) >>>"
+    public static let v2EndMarker = "# <<< Claude Switcher CLI routing v2 <<<"
+    public static let hookStartMarker = "# >>> Claude Switcher CLI routing path hook >>>"
+    public static let hookEndMarker = "# <<< Claude Switcher CLI routing path hook <<<"
+
+    public static func binDirectory(home: URL) -> URL {
+        home.appendingPathComponent(".local/share/claude-switcher-route/bin", isDirectory: true)
+    }
+
+    public static func shimURL(home: URL) -> URL {
+        binDirectory(home: home).appendingPathComponent("claude")
+    }
+
+    /// Resolves the zsh startup directory (`ZDOTDIR` when set to a real user-owned directory, else `home`).
+    public static func zshConfigDirectory(home: URL, environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        guard let raw = environment["ZDOTDIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return home }
+        let candidate = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+        var info = stat()
+        guard Darwin.lstat(candidate.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == getuid() else { return home }
+        return candidate
+    }
+
+    /// Reports installed ONLY when the shim itself is an executable regular file (non-symlink) AND
+    /// `.zshenv` contains the v2 routing hook marker (so partial installs never show as installed).
+    public static func isInstalled(home: URL, environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        let shim = shimURL(home: home)
+        var shimInfo = stat()
+        guard Darwin.lstat(shim.path, &shimInfo) == 0,
+              (shimInfo.st_mode & S_IFMT) == S_IFREG,
+              shimInfo.st_uid == getuid(),
+              FileManager.default.isExecutableFile(atPath: shim.path) else { return false }
+        let zshenv = zshConfigDirectory(home: home, environment: environment).appendingPathComponent(".zshenv")
+        guard let text = try? String(contentsOf: zshenv, encoding: .utf8) else { return false }
+        return text.contains(v2StartMarker) && text.contains(v2EndMarker)
+    }
+
+    /// Hardened POSIX `/bin/sh` shim (r2+):
+    /// - All variables are braced (`${var}`) to prevent macOS `/bin/sh` UTF-8 identifier parsing bugs under `set -u`.
+    /// - Probes official `claude` locations in order (`~/.local/bin/claude`, `/opt/homebrew/bin/claude`, `/usr/local/bin/claude`).
+    /// - Validates both `~/.claude-switcher-cli` root and target directory (non-symlink, dir, owner, 700).
+    /// - Rejects inherited auth/provider override env vars when routing to a managed subscription directory.
+    /// - Fails closed (`rc=78`) on invalid/sentinel/symlink/missing-while-managed routes with an uninstall recovery hint.
+    public static let scriptSource: String = #"""
+#!/bin/sh
+# Claude Switcher CLI 路由脚本（自动生成；卸载请用 Switcher 或删除 ~/.local/share/claude-switcher-route）
+set -u
+
+die() { printf 'claude-route: %s\n' "${1}" >&2; exit 78; }
+
+resolve_real() {
+  if [ -n "${CLAUDE_SWITCHER_REAL_BIN-}" ]; then
+    [ -x "${CLAUDE_SWITCHER_REAL_BIN}" ] || die "找不到真正的 claude：${CLAUDE_SWITCHER_REAL_BIN}"
+    [ "${CLAUDE_SWITCHER_REAL_BIN}" -ef "${0}" ] && die "CLAUDE_SWITCHER_REAL_BIN 指回了路由脚本自己"
+    printf '%s' "${CLAUDE_SWITCHER_REAL_BIN}"
+    return 0
+  fi
+  for cand in "${HOME}/.local/bin/claude" "/opt/homebrew/bin/claude" "/usr/local/bin/claude"; do
+    if [ -x "${cand}" ] && [ ! "${cand}" -ef "${0}" ]; then
+      printf '%s' "${cand}"
+      return 0
+    fi
+  done
+  die "找不到真正的 claude（已检查 ~/.local/bin/claude、/opt/homebrew/bin/claude、/usr/local/bin/claude）"
+}
+
+check_private_dir() {
+  [ -L "${1}" ] && die "${2}不能是软链：${1}"
+  [ -d "${1}" ] || die "${2}不存在：${1}"
+  [ -O "${1}" ] || die "${2}不归当前用户：${1}"
+  cs_mode=$(stat -f '%Lp' "${1}" 2>/dev/null) || die "读不到${2}权限：${1}"
+  [ "${cs_mode}" = 700 ] || die "${2}权限是 ${cs_mode}，要求 700：${1}"
+}
+
+check_auth_env_overrides() {
+  # Block any non-empty ANTHROPIC_* variable (matches AuthenticationConfiguration.envAuthPrefixes)
+  anth_hit=$(/usr/bin/env | /usr/bin/awk -F= '/^ANTHROPIC_[A-Za-z0-9_]+=.+/ { print $1; exit }')
+  if [ -n "${anth_hit}" ]; then
+    die "当前环境包含 ${anth_hit}，会覆盖 Switcher 订阅账号，已拒绝启动（如需使用 API/第三方，请显式设置 CLAUDE_CONFIG_DIR 或取消该变量）"
+  fi
+  for key in CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES \
+             CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR \
+             CLAUDE_ENV_FILE CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST AWS_BEARER_TOKEN_BEDROCK \
+             CLAUDE_CODE_CLIENT_CERT CLAUDE_CODE_CLIENT_KEY CLAUDE_CODE_CLIENT_KEY_PASSPHRASE; do
+    eval "val=\${${key}-}"
+    if [ -n "${val}" ]; then
+      die "当前环境包含 ${key}，会覆盖 Switcher 订阅账号，已拒绝启动（如需使用 API/第三方，请显式设置 CLAUDE_CONFIG_DIR 或取消该变量）"
+    fi
+  done
+  for sw in CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE \
+            CLAUDE_CODE_USE_ANTHROPIC_AWS \
+            CLAUDE_CODE_SKIP_BEDROCK_AUTH CLAUDE_CODE_SKIP_VERTEX_AUTH CLAUDE_CODE_SKIP_FOUNDRY_AUTH; do
+    eval "val=\${${sw}-}"
+    case "${val}" in
+      ""|0|false|FALSE|False|no|NO|No) ;;
+      *) die "当前环境启用了 ${sw}，会覆盖 Switcher 订阅账号，已拒绝启动（如需使用第三方，请显式设置 CLAUDE_CONFIG_DIR 或取消该变量）" ;;
+    esac
+  done
+}
+
+REAL=$(resolve_real) || exit 78
+CS_SUPPORT="${CLAUDE_SWITCHER_SUPPORT_DIR:-${HOME}/Library/Application Support/ClaudeSwitcher}"
+ROUTE_FILE="${CS_SUPPORT}/current-cli-dir"
+BINDINGS="${CS_SUPPORT}/cli-bindings.json"
+ROOT="${HOME}/.claude-switcher-cli"
+
+if [ -n "${CLAUDE_CONFIG_DIR-}" ]; then
+  if [ "${CLAUDE_SWITCHER_ROUTE-}" != "${CLAUDE_CONFIG_DIR}" ]; then
+    exec "${REAL}" "$@"
+  fi
+fi
+unset CLAUDE_CONFIG_DIR CLAUDE_SWITCHER_ROUTE
+
+[ -L "${ROUTE_FILE}" ] && die "路由文件不能是软链：${ROUTE_FILE}"
+if [ ! -e "${ROUTE_FILE}" ]; then
+  if [ -e "${BINDINGS}" ] || [ -L "${BINDINGS}" ]; then
+    die "Switcher 在管但路由文件缺失：${ROUTE_FILE}（请在 Switcher 重选账号；如已卸载，删除 ~/.local/share/claude-switcher-route 即可恢复）"
+  fi
+  exec "${REAL}" "$@"
+fi
+[ -f "${ROUTE_FILE}" ] || die "路由文件不是普通文件：${ROUTE_FILE}"
+[ -r "${ROUTE_FILE}" ] || die "路由文件不可读：${ROUTE_FILE}"
+
+dir=$(head -n 1 "${ROUTE_FILE}")
+dir=${dir%/}
+[ -n "${dir}" ] || die "路由文件为空：${ROUTE_FILE}"
+[ "${dir}" != "INVALID" ] || die "当前 CLI 路由准备未完成或已失效，请在 Switcher 中检查账号状态（如已卸载，删除 ~/.local/share/claude-switcher-route 即可恢复）"
+
+if [ "${dir}" = "${HOME}/.claude" ]; then
+  exec "${REAL}" "$@"
+fi
+
+check_auth_env_overrides
+
+case "${dir}" in
+  "${ROOT}"/*) ;;
+  *) die "路由目录不在 ${ROOT} 下：${dir}" ;;
+esac
+name=${dir#"${ROOT}"/}
+case "${name}" in
+  */*|''|.|..) die "路由目录必须是 ${ROOT} 下的具名子目录：${dir}" ;;
+esac
+
+check_private_dir "${ROOT}" "账号根目录"
+check_private_dir "${dir}" "路由目录"
+
+export CLAUDE_CONFIG_DIR="${dir}"
+exec "${REAL}" "$@"
+"""# + "\n"
+
+    public static let zshenvBlock: String = """
+\(v2StartMarker)
+_cs_route_path() {
+  local d="$HOME/.local/share/claude-switcher-route/bin"
+  [[ -x "$d/claude" ]] && path=("$d" ${path:#$d})
+}
+_cs_route_path
+\(v2EndMarker)
+"""
+
+    public static let pathHookBlock: String = """
+\(hookStartMarker)
+(( $+functions[_cs_route_path] )) && _cs_route_path
+\(hookEndMarker)
+"""
+
+    private struct PreparedFileWrite {
+        let target: URL
+        let mode: mode_t
+        let newData: Data
+        let previousData: Data?
+        let existedBefore: Bool
+    }
+
+    private static func resolveStartupTarget(for file: URL, defaultMode: mode_t) throws -> (target: URL, mode: mode_t, existed: Bool, data: Data?) {
+        var info = stat()
+        if Darwin.lstat(file.path, &info) != 0 {
+            if errno == ENOENT { return (file, defaultMode, false, nil) }
+            throw SafetyError("无法读取 \(file.lastPathComponent) 状态，未修改 shell 配置。")
+        }
+        let kind = info.st_mode & S_IFMT
+        let target: URL
+        let targetInfo: stat
+        if kind == S_IFLNK {
+            let resolved = file.resolvingSymlinksInPath()
+            var resolvedInfo = stat()
+            guard Darwin.lstat(resolved.path, &resolvedInfo) == 0,
+                  (resolvedInfo.st_mode & S_IFMT) == S_IFREG,
+                  resolvedInfo.st_uid == getuid() else {
+                throw SafetyError("\(file.lastPathComponent) 符号链接目标不可写，未修改 shell 配置。")
+            }
+            target = resolved
+            targetInfo = resolvedInfo
+        } else if kind == S_IFREG {
+            guard info.st_uid == getuid() else {
+                throw SafetyError("\(file.lastPathComponent) 不归当前用户所有，未修改 shell 配置。")
+            }
+            target = file
+            targetInfo = info
+        } else {
+            throw SafetyError("\(file.lastPathComponent) 不是普通文件，未修改 shell 配置。")
+        }
+        let rawData: Data
+        do {
+            rawData = try Data(contentsOf: target)
+        } catch {
+            throw SafetyError("\(file.lastPathComponent) 不可读，未修改 shell 配置。")
+        }
+        guard String(data: rawData, encoding: .utf8) != nil else {
+            throw SafetyError("\(file.lastPathComponent) 不是有效 UTF-8 文本，未修改 shell 配置。")
+        }
+        return (target, mode_t(targetInfo.st_mode & 0o777), true, rawData)
+    }
+
+    private static func writeFileStrictly(_ data: Data, to target: URL, mode: mode_t) throws {
+        let temp = target.deletingLastPathComponent()
+            .appendingPathComponent(".\(target.lastPathComponent).tmp.\(UUID().uuidString)")
+        let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+        guard fd >= 0 else {
+            throw SafetyError("无法创建 \(target.lastPathComponent) 的临时文件。")
+        }
+        var failed = false
+        if Darwin.fchmod(fd, mode) != 0 { failed = true }
+        if !failed {
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if n <= 0 { failed = true; break }
+                    written += n
+                }
+            }
+        }
+        Darwin.close(fd)
+        if failed {
+            _ = Darwin.unlink(temp.path)
+            throw SafetyError("无法写入 \(target.lastPathComponent)。")
+        }
+        if Darwin.rename(temp.path, target.path) != 0 {
+            _ = Darwin.unlink(temp.path)
+            throw SafetyError("无法原子更新 \(target.lastPathComponent)。")
+        }
+    }
+
+    private static func ensurePrivateDir(_ url: URL, label: String) throws {
+        var info = stat()
+        if Darwin.lstat(url.path, &info) == 0 {
+            guard (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
+                throw SafetyError("\(label)不是当前用户的普通目录，未安装。")
+            }
+            if (info.st_mode & 0o777) != 0o700 {
+                guard Darwin.chmod(url.path, 0o700) == 0 else {
+                    throw SafetyError("无法将\(label)权限设为 700。")
+                }
+            }
+            return
+        }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard Darwin.chmod(url.path, 0o700) == 0 else {
+            throw SafetyError("无法将\(label)权限设为 700。")
+        }
+    }
+
+    public static func install(home: URL, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        let binDir = binDirectory(home: home)
+        let routeRoot = binDir.deletingLastPathComponent()
+        let shim = shimURL(home: home)
+        let zshDir = zshConfigDirectory(home: home, environment: environment)
+
+        // Preflight ALL targets BEFORE any write so malformed/unreadable startup files fail cleanly.
+        var shimInfo = stat()
+        let shimExistedBefore: Bool
+        let previousShimData: Data?
+        if Darwin.lstat(shim.path, &shimInfo) == 0 {
+            guard (shimInfo.st_mode & S_IFMT) == S_IFREG, shimInfo.st_uid == getuid() else {
+                throw SafetyError("路由脚本位置不是普通文件，未安装。")
+            }
+            shimExistedBefore = true
+            previousShimData = try? Data(contentsOf: shim)
+        } else if errno == ENOENT {
+            shimExistedBefore = false
+            previousShimData = nil
+        } else {
+            throw SafetyError("无法检查路由脚本状态，未安装。")
+        }
+
+        let startupSpecs: [(URL, String, mode_t)] = [
+            (zshDir.appendingPathComponent(".zshenv"), zshenvBlock, 0o600),
+            (zshDir.appendingPathComponent(".zshrc"), pathHookBlock, 0o644),
+            (zshDir.appendingPathComponent(".zlogin"), pathHookBlock, 0o644),
+        ]
+        var prepared: [PreparedFileWrite] = []
+        var seenTargets = Set<String>()
+        for (file, block, defaultMode) in startupSpecs {
+            let resolved = try resolveStartupTarget(for: file, defaultMode: defaultMode)
+            guard seenTargets.insert(resolved.target.standardizedFileURL.path).inserted else {
+                throw SafetyError("多个 zsh 启动文件指向同一个文件，已中止安装以避免互相覆盖。")
+            }
+            let existingText = resolved.data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            let cleaned = stripManagedBlocks(from: existingText)
+            let combined = cleaned.isEmpty ? block + "\n" : cleaned + "\n" + block + "\n"
+            prepared.append(PreparedFileWrite(target: resolved.target,
+                                              mode: resolved.mode,
+                                              newData: Data(combined.utf8),
+                                              previousData: resolved.data,
+                                              existedBefore: resolved.existed))
+        }
+
+        // Apply with best-effort rollback on any mid-install error.
+        try ensurePrivateDir(routeRoot, label: "CLI 路由根目录")
+        try ensurePrivateDir(binDir, label: "CLI 路由脚本目录")
+        try writeFileStrictly(Data(scriptSource.utf8), to: shim, mode: 0o755)
+
+        var applied: [PreparedFileWrite] = []
+        do {
+            for item in prepared {
+                try writeFileStrictly(item.newData, to: item.target, mode: item.mode)
+                applied.append(item)
+            }
+        } catch {
+            for item in applied.reversed() {
+                if item.existedBefore, let prev = item.previousData {
+                    try? writeFileStrictly(prev, to: item.target, mode: item.mode)
+                } else {
+                    _ = Darwin.unlink(item.target.path)
+                }
+            }
+            if shimExistedBefore, let prevShim = previousShimData {
+                try? writeFileStrictly(prevShim, to: shim, mode: 0o755)
+            } else {
+                _ = Darwin.unlink(shim.path)
+            }
+            throw error
+        }
+    }
+
+    /// Safe non-recursive uninstall using pinned directory file descriptors (`open`/`openat`/
+    /// `fstatat`/`unlinkat`): validates parent directories, unlinks only regular files or symlinks,
+    /// strips shell hooks, and propagates unlink errors.
+    public static func uninstall(home: URL, supportDirectory: URL? = nil,
+                                 environment: [String: String] = ProcessInfo.processInfo.environment) throws {
+        let binDir = binDirectory(home: home)
+        let routeRoot = binDir.deletingLastPathComponent()
+        let zshDir = zshConfigDirectory(home: home, environment: environment)
+
+        func openOwnedDirIfPresent(_ url: URL, label: String) throws -> Int32? {
+            let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            if fd < 0 {
+                if errno == ENOENT { return nil }
+                throw SafetyError("\(label)不是当前用户的普通目录，卸载已中止。")
+            }
+            var info = stat()
+            guard Darwin.fstat(fd, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFDIR,
+                  info.st_uid == getuid() else {
+                Darwin.close(fd)
+                throw SafetyError("\(label)不是当前用户的普通目录，卸载已中止。")
+            }
+            return fd
+        }
+
+        func unlinkNonDirectoryAt(dirFD: Int32, name: String, label: String) throws {
+            var info = stat()
+            if Darwin.fstatat(dirFD, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { return }
+                throw SafetyError("无法检查\(label)状态，卸载未完成。")
+            }
+            let kind = info.st_mode & S_IFMT
+            guard kind == S_IFREG || kind == S_IFLNK else {
+                throw SafetyError("\(label)是目录或特殊文件，已拒绝删除。")
+            }
+            if Darwin.unlinkat(dirFD, name, 0) != 0 && errno != ENOENT {
+                throw SafetyError("无法删除\(label)。")
+            }
+        }
+
+        if let rootFD = try openOwnedDirIfPresent(routeRoot, label: "CLI 路由根目录") {
+            defer { Darwin.close(rootFD) }
+            let binFD = Darwin.openat(rootFD, "bin", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            if binFD >= 0 {
+                defer { Darwin.close(binFD) }
+                var binInfo = stat()
+                guard Darwin.fstat(binFD, &binInfo) == 0,
+                      (binInfo.st_mode & S_IFMT) == S_IFDIR,
+                      binInfo.st_uid == getuid() else {
+                    throw SafetyError("CLI 路由脚本目录不是当前用户的普通目录，卸载已中止。")
+                }
+                try unlinkNonDirectoryAt(dirFD: binFD, name: "claude", label: "CLI 路由脚本")
+                _ = Darwin.unlinkat(rootFD, "bin", AT_REMOVEDIR)
+            } else if errno != ENOENT {
+                throw SafetyError("CLI 路由脚本目录不是当前用户的普通目录，卸载已中止。")
+            }
+            _ = Darwin.rmdir(routeRoot.path)
+        }
+
+        try removeBlocks(in: zshDir.appendingPathComponent(".zshenv"), removeIfEmpty: false)
+        try removeBlocks(in: zshDir.appendingPathComponent(".zshrc"), removeIfEmpty: false)
+        try removeBlocks(in: zshDir.appendingPathComponent(".zlogin"), removeIfEmpty: true)
+
+        if let supportDirectory, let supportFD = try openOwnedDirIfPresent(supportDirectory, label: "Switcher 数据目录") {
+            defer { Darwin.close(supportFD) }
+            try unlinkNonDirectoryAt(dirFD: supportFD, name: "current-cli-dir", label: "CLI 路由文件")
+        }
+    }
+
+    /// Strips only tightly closed `(start ... end)` marker blocks without crossing another start
+    /// marker, so an unclosed/corrupted marker never deletes user lines between it and a later block.
+    private static func stripManagedBlocks(from text: String) -> String {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        func isAnyStart(_ line: String) -> Bool {
+            line == v2StartMarker || line == hookStartMarker || line.hasPrefix(v1StartMarker)
+        }
+        var kept: [String] = []
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            let expectedEnd: String?
+            if line == v2StartMarker { expectedEnd = v2EndMarker }
+            else if line == hookStartMarker { expectedEnd = hookEndMarker }
+            else if line.hasPrefix(v1StartMarker) { expectedEnd = v1EndMarker }
+            else { expectedEnd = nil }
+            if let expectedEnd {
+                var matchedEnd: Int?
+                var scan = index + 1
+                while scan < lines.count {
+                    if lines[scan] == expectedEnd { matchedEnd = scan; break }
+                    if isAnyStart(lines[scan]) { break }
+                    scan += 1
+                }
+                if let matchedEnd {
+                    index = matchedEnd + 1
+                    continue
+                }
+            }
+            kept.append(line)
+            index += 1
+        }
+        while kept.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            kept.removeLast()
+        }
+        return kept.isEmpty ? "" : kept.joined(separator: "\n") + "\n"
+    }
+
+    private static func removeBlocks(in file: URL, removeIfEmpty: Bool) throws {
+        var info = stat()
+        if Darwin.lstat(file.path, &info) != 0 {
+            if errno == ENOENT { return }
+            throw SafetyError("无法读取 \(file.lastPathComponent) 状态，卸载未完成。")
+        }
+        let resolved = try resolveStartupTarget(for: file, defaultMode: 0o600)
+        guard let existingData = resolved.data, let existing = String(data: existingData, encoding: .utf8) else { return }
+        let cleaned = stripManagedBlocks(from: existing)
+        guard cleaned != existing else { return }
+        if cleaned.isEmpty && removeIfEmpty && (info.st_mode & S_IFMT) == S_IFREG {
+            if Darwin.unlink(file.path) != 0 && errno != ENOENT {
+                throw SafetyError("无法删除空的 \(file.lastPathComponent)。")
+            }
+            return
+        }
+        try writeFileStrictly(Data(cleaned.utf8), to: resolved.target, mode: resolved.mode)
+    }
+}

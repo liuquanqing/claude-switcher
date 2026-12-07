@@ -35,9 +35,28 @@ final class ConfigurationScopeTests: FixtureTest {
     }
     func testSettingsHelperAndEnvironmentOverridesAreDetected() throws {
         for object: [String: Any] in [["apiKeyHelper": "fixture-command"], ["primaryApiKey": "fixture-key"],
-                                      ["env": ["ANTHROPIC_BASE_URL": "https://fixture.invalid"]], ["forceLoginMethod": "gateway"]] {
-            XCTAssertTrue(AuthenticationConfiguration.inspect(environment: [:], documents: [try CLIJSON.encode(object)]).otherAuthentication)
+                                      ["forceLoginOrgUUID": "org-123"], ["awsAuthRefresh": "cmd"],
+                                      ["awsCredentialExport": "cmd"], ["gcpAuthRefresh": "cmd"],
+                                      ["otelHeadersHelper": "cmd"],
+                                      ["env": ["ANTHROPIC_BASE_URL": "https://fixture.invalid"]],
+                                      ["env": ["ANTHROPIC_CUSTOM_HEADERS": "X-Test: 1"]],
+                                      ["env": ["CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "3"]],
+                                      ["env": ["CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR": "4"]],
+                                      ["env": ["AWS_BEARER_TOKEN_BEDROCK": "tok"]],
+                                      ["env": ["CLAUDE_CODE_CLIENT_CERT": "/tmp/cert.pem"]],
+                                      ["env": ["CLAUDE_CODE_USE_MANTLE": "1"]],
+                                      ["env": ["CLAUDE_CODE_SKIP_BEDROCK_AUTH": "true"]],
+                                      ["forceLoginMethod": "gateway"]] {
+            let data = try CLIJSON.encode(object)
+            XCTAssertTrue(AuthenticationConfiguration.inspect(environment: [:], documents: [data]).otherAuthentication)
+            XCTAssertNotNil(AuthenticationConfiguration.settingsShareBlockReason(document: data))
         }
+        // Safe proxy + hooks settings remain shareable
+        let safe = try CLIJSON.encode(["env": ["HTTPS_PROXY": "http://127.0.0.1:1082", "CLAUDE_CODE_USE_BEDROCK": "0"]])
+        XCTAssertTrue(AuthenticationConfiguration.inspect(environment: [:], documents: [safe]).allowsSubscriptionMutation)
+        XCTAssertNil(AuthenticationConfiguration.settingsShareBlockReason(document: safe))
+        // Malformed JSON fails closed
+        XCTAssertNotNil(AuthenticationConfiguration.settingsShareBlockReason(document: Data("bad".utf8)))
     }
     func testCustomStorageRemainsUnsupportedButDefaultFileIsEligibleForValidation() {
         XCTAssertTrue(AuthenticationConfiguration.inspect(environment: ["CLAUDE_CONFIG_DIR": "/fixture"], documents: []).unsupportedStorage)

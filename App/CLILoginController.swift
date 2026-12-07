@@ -288,13 +288,13 @@ import SwitcherCore
     /// Network verification is still gated. Only its final result is published to the UI.
     func refreshCLI(verify: Bool = false, allowInteraction: Bool = false) async {
         guard !isDemo else { return }
-        if cliRoutingEnabled { updateCLIRoute() }
+        let preparedRoute = cliRoutingEnabled ? updateCLIRoute() : nil
         // Metadata observations retain stronger completed results only while the
         // account and organization still match; external login changes invalidate them.
-        await updateCLIStatus { await evaluateCLIStatus(verify: verify, allowInteraction: allowInteraction) }
+        await updateCLIStatus { await evaluateCLIStatus(verify: verify, allowInteraction: allowInteraction, preparedRoute: preparedRoute) }
     }
 
-    private func evaluateCLIStatus(verify: Bool, allowInteraction: Bool) async -> CLIStatusPresentation {
+    private func evaluateCLIStatus(verify: Bool, allowInteraction: Bool, preparedRoute: CLIRoute.Resolution? = nil) async -> CLIStatusPresentation {
         var result = CLIStatusPresentation()
         result.detail = "默认保存身份尚未核验；未检测终端 shell 环境和各项目设置，不代表已运行的 CLI 任务。"
         let configuration = cliConfiguration()
@@ -304,14 +304,20 @@ import SwitcherCore
             result.detail = configuration.explanation
             return result
         }
+        if cliRoutingEnabled, preparedRoute == nil, let routeError = cliRouteError {
+            result.profile = nil; result.email = nil
+            result.status = .unverified
+            result.detail = routeError
+            return result
+        }
         if configuration.fileCredentialsPresent && allowInteraction {
-            let reported = await reportedCLIStatus(configuration: configuration)
+            let reported = await reportedCLIStatus(configuration: configuration, preparedRoute: preparedRoute)
             result = reported.presentation
             guard verify, reported.defaultSubscription else { return result }
         } else if !verify {
             // Passively consult `claude auth status` (local, zero-network, zero Keychain prompt)
-            // in the current account's routed directory, so stale metadata never masks its real state.
-            let routed = cliRoutingEnabled ? currentCLIRoute()?.directory : nil
+            // in the current account's prepared routed directory, so stale metadata never masks its real state.
+            let routed = cliRoutingEnabled ? preparedRoute?.directory : nil
             if let reported = try? await readReportedCLIStatus(configuration: configuration, directory: routed,
                                                                timeoutSeconds: 5, graceSeconds: 1) {
                 return reported.presentation
@@ -420,10 +426,11 @@ import SwitcherCore
         return result
     }
 
-    private func reportedCLIStatus(configuration: AuthenticationConfiguration) async -> (presentation: CLIStatusPresentation, defaultSubscription: Bool) {
+    private func reportedCLIStatus(configuration: AuthenticationConfiguration,
+                                   preparedRoute: CLIRoute.Resolution? = nil) async -> (presentation: CLIStatusPresentation, defaultSubscription: Bool) {
         do {
             return try await readReportedCLIStatus(configuration: configuration,
-                                                   directory: cliRoutingEnabled ? currentCLIRoute()?.directory : nil)
+                                                   directory: cliRoutingEnabled ? preparedRoute?.directory : nil)
         } catch {
             var result = CLIStatusPresentation()
             result.detail = (error as? SafetyError)?.localizedDescription ?? "CLI 状态读取失败，请重试。"

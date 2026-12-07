@@ -36,6 +36,8 @@ struct DesktopOnlySwitchOffer: Equatable {
             return
         }
         let terminalsBefore = runningCLITerminals()
+        if cliRoutingEnabled { suspendCLIRouteForSwitch() }
+        defer { if cliRoutingEnabled { resumeCLIRouteAfterSwitch() } }
         do {
             let targetConfig = parkDir.appendingPathComponent(target).appendingPathComponent("claude_desktop_config.json")
             try await DesktopOnlyFlow.run(transaction: ProfileTransaction(live: liveDir, parked: parkDir, marker: currentFile),
@@ -52,10 +54,15 @@ struct DesktopOnlySwitchOffer: Equatable {
             if cliRoutingEnabled {
                 // New `claude` processes follow the desktop through the route file; no credential moves.
                 setCLIFollowPending(nil)
-                updateCLIRoute()
+                resumeCLIRouteAfterSwitch()
+                let route = updateCLIRoute()
                 cliConnection.contextDidChange()
                 await refreshCLI(verify: false)
-                if announce { banner = "桌面已切换。" }
+                if route == nil, let routeError = cliRouteError {
+                    banner = "桌面已切换；CLI 路由未就绪：\(routeError)"
+                } else if announce {
+                    banner = "桌面已切换。"
+                }
                 return
             }
             let follow = await followDefaultCLI(to: target, terminalsBefore: terminalsBefore)
@@ -63,7 +70,7 @@ struct DesktopOnlySwitchOffer: Equatable {
             if let follow { presentCLIRestoration(follow.restoration, target: target, identity: active?.snapshot?.identity) }
             if let message = follow?.notice ?? (announce ? "桌面已切换。" : nil) { banner = message }
         } catch {
-            reloadList(); await refreshCLI(verify: false)
+            reloadList(); if cliRoutingEnabled { resumeCLIRouteAfterSwitch(); _ = updateCLIRoute() }; await refreshCLI(verify: false)
             let outcome = (error as? DesktopOnlyFailure)?.directoryChanged
             let phase: String
             switch outcome {

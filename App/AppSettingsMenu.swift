@@ -69,6 +69,20 @@ struct AppSettingsMenu: View {
                 .disabled(installationInProgress)
                 .help(t(installationInProgress ? "settings.updateChannelLockedHelp" : "settings.includePrereleasesHelp"))
             Divider()
+            Button {
+                store.toggleCLIRouteShim()
+            } label: {
+                Label(t(store.cliShimInstalled ? "settings.cliShimUninstall" : "settings.cliShimInstall"),
+                      systemImage: store.cliShimInstalled ? "terminal.fill" : "terminal")
+            }
+            .help(t(store.cliShimInstalled ? "settings.cliShimUninstallHelp" : "settings.cliShimInstallHelp"))
+            Button {
+                store.showCLISharingSheet = true
+            } label: {
+                Label(t("settings.cliSharing"), systemImage: "folder.badge.person.crop")
+            }
+            .help(t("settings.cliSharingHelp"))
+            Divider()
             Toggle(isOn: openAtLoginBinding) {
                 Label(t("settings.openAtLogin"), systemImage: "arrow.up.forward.app")
             }

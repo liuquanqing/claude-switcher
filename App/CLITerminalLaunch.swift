@@ -97,15 +97,15 @@ enum CLITerminalLaunch {
         return NetworkObservation.countryFromTrace(lines.dropLast().joined(separator: "\n"), httpStatus: code)
     }
     @MainActor static func open(binding: CLIBinding, home: URL, proxy: UsageQueryProxy,
-                                intent: CLITerminalIntent, authorizationInstructions: String) async throws {
+                                intent: CLITerminalIntent, authorizationInstructions: String,
+                                sharing: CLIRoute.SharePreferences = .disabled) async throws {
         try binding.validate(home: home)
         let executable = try executable(home: home)
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
             throw CLITerminalFailure.terminalUnavailable
         }
         if binding.choice == .isolated {
-            try FileManager.default.createDirectory(at: binding.directory, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
+            try CLIRoute.prepareIsolatedDirectory(binding.directory, home: home, sharing: sharing)
         }
         let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("dev.claudeswitcher.candidate/CLI Launchers")
@@ -149,11 +149,12 @@ enum CLITerminalLaunch {
         }
         let config = try protection.files.loadConfig()
         let proxy = try await checkedCLIProxy()
+        let sharingFile = protection.files.directory.appendingPathComponent("cli-sharing.json")
         return CLIConnectionAccess(status: { binding in
             try binding.validate(home: home)
+            let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()
             if binding.choice == .isolated {
-                try FileManager.default.createDirectory(at: binding.directory, withIntermediateDirectories: true,
-                                                        attributes: [.posixPermissions: 0o700])
+                try CLIRoute.prepareIsolatedDirectory(binding.directory, home: home, sharing: sharing)
             }
             let report = try await CLIStatusReader.read(home: home, configurationDirectory: binding.directory,
                                                         proxy: proxy, timeoutSeconds: 12)
@@ -175,8 +176,10 @@ enum CLITerminalLaunch {
                   self.active?.snapshot?.identity.samePrincipal(as: binding.identity) == true else {
                 throw SafetyError("账号或保护配置已变化，未打开终端。")
             }
+            let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()
             try await CLITerminalLaunch.open(binding: binding, home: home, proxy: proxy, intent: intent,
-                authorizationInstructions: appText("cli.authorizationTerminalInstructions", language: self.appLanguage))
+                authorizationInstructions: appText("cli.authorizationTerminalInstructions", language: self.appLanguage),
+                sharing: sharing)
         })
     }
 

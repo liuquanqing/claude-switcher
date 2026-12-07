@@ -244,6 +244,15 @@ final class Store: ObservableObject {
     var cliRecoveryExhaustedProfiles: Set<String> = []
     /// An external account change observed by reloadList re-routes once the profile list is rebuilt.
     var routeAfterReload = false
+    /// Non-nil when the last `updateCLIRoute()` failed validation/preparation and wrote `INVALID`.
+    @Published var cliRouteError: String?
+    /// True while a desktop profile switch is in flight so concurrent actions cannot republish the outgoing route.
+    var cliRouteSuspendedForSwitch = false
+    /// Whether the PATH routing shim (`~/.local/share/claude-switcher-route/bin/claude`) is installed.
+    @Published var cliShimInstalled = false
+    /// Opt-in same-person multi-account sharing preferences (default: disabled / zero sharing).
+    @Published var cliSharePreferences: CLIRoute.SharePreferences = .disabled
+    @Published var showCLISharingSheet = false
     @Published var defaultCLISyncNeedsReview = false
     var currentCLIBackupAttemptAt: Date?
     var currentCLIRenewalPolicy = CLIRenewalPolicy()
@@ -374,6 +383,7 @@ final class Store: ObservableObject {
             try? fm.createDirectory(at: parkDir.appendingPathComponent(p), withIntermediateDirectories: true)
         }
         reloadList()
+        reloadCLIRoutingPreferences()
         updateCLIRoute()
         if let savedPending = UserDefaults.standard.string(forKey: Self.cliFollowPendingKey) {
             // Directory routing has no pending follow; clear any value left by an older version.

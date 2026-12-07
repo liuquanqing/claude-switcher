@@ -2280,6 +2280,10 @@ struct Panel: View {
         .frame(width: width)
         .background(Color.bg)
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $store.showCLISharingSheet) {
+            CLISharingSheet(store: store)
+                .environment(\.appLanguage, language)
+        }
     }
 }
 
