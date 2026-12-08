@@ -446,8 +446,9 @@ private extension CLIConnectionOperations {
     [ "$CLAUDE_CONFIG_DIR" = "$EXPECTED_CLI_DIR" ] || exit 11
     [ "$HTTPS_PROXY" = 'http://127.0.0.1:9876' ] || exit 12
     [ "$NO_PROXY" = 'localhost,127.0.0.1,::1' ] || exit 13
-    [ "$#" = 5 ] && [ "$1" = '--setting-sources' ] && [ -z "$2" ] &&
-        [ "$3 $4 $5" = 'auth login --claudeai' ] || exit 14
+    [ -z "${ALL_PROXY-}${all_proxy-}" ] || exit 16
+    [ "$#" = 7 ] && [ "$1" = '--setting-sources' ] && [ -z "$2" ] &&
+        [ "$3 $4 $5 $6 $7" = 'auth login --claudeai --email a@example.invalid' ] || exit 14
     IFS= read -r code
     [ "$code" = 'fictional-code' ] || exit 15
     printf official-login-fixture
@@ -458,10 +459,124 @@ private extension CLIConnectionOperations {
                                 authorizationInstructions: directions)
         .write(to: launcher, atomically: true, encoding: .utf8)
     let signInFixture = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
-        arguments: [launcher.path], inherited: ["HOME": quotedHome.path, "EXPECTED_CLI_DIR": separate.directory.path],
+        arguments: [launcher.path], inherited: ["HOME": quotedHome.path, "EXPECTED_CLI_DIR": separate.directory.path,
+            "ALL_PROXY": "http://127.0.0.1:1082"],
         timeoutSeconds: 5, graceSeconds: 1, input: Data("fictional-code\n".utf8))
     require(signInFixture.status == 0 && signInFixture.text == directions + "\n\nofficial-login-fixture",
-            "the launcher shows directions and passes standard input directly to native auth in the selected directory")
+            "the launcher shows directions, passes --email, unsets ALL_PROXY, and passes standard input directly to native auth")
+    let attemptDiagDir = root.appendingPathComponent("Diagnostics", isDirectory: true)
+    let attemptFail = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-fail")
+    let failLauncher = root.appendingPathComponent("launch-fail.command")
+    try """
+    #!/bin/sh
+    [ "$1" = '--setting-sources' ] && [ -z "$2" ] && [ "$3" = '--debug-file' ] || exit 21
+    printf '2026-12-08 [ERROR] oauth_callback_authorize_error\\n' > "$4"
+    exit 1
+    """.write(to: fakeCLI, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+    try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy, intent: .signIn,
+                                authorizationInstructions: directions, attempt: attemptFail, english: false)
+        .write(to: failLauncher, atomically: true, encoding: .utf8)
+    let failedSignIn = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
+        arguments: [failLauncher.path], inherited: ["HOME": quotedHome.path], timeoutSeconds: 5, graceSeconds: 1)
+    require(failedSignIn.status == 1 && failedSignIn.text.contains("无痕窗口") && failedSignIn.text.contains("回到 Claude Switcher"),
+            "failed sign-in diagnoses cause, points back to Switcher for gated retry, and exits cleanly")
+    require(!FileManager.default.fileExists(atPath: attemptFail.rawLog.path)
+                && !FileManager.default.fileExists(atPath: failLauncher.path),
+            "trap immediately removes both raw debug log and .command launcher on failure")
+    require(CLILoginDiagnostics.readAttemptResult(from: attemptFail.resultFile) == .browserAuthorizationCanceled,
+            "Switcher reads only the fixed enum failure code from the per-attempt result file")
+    CLILoginDiagnostics.cleanupAttemptFiles(attemptFail)
+    // On success, both raw debug log, result file, and launcher script are cleaned up.
+    let attemptOk = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-ok")
+    let okLauncher = root.appendingPathComponent("launch-ok.command")
+    try "#!/bin/sh\nexit 0\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+    try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy, intent: .signIn,
+                                authorizationInstructions: directions, attempt: attemptOk, english: true)
+        .write(to: okLauncher, atomically: true, encoding: .utf8)
+    let okSignIn = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
+        arguments: [okLauncher.path], inherited: ["HOME": quotedHome.path], timeoutSeconds: 5, graceSeconds: 1)
+    require(okSignIn.status == 0 && !FileManager.default.fileExists(atPath: attemptOk.rawLog.path)
+                && !FileManager.default.fileExists(atPath: attemptOk.resultFile.path)
+                && !FileManager.default.fileExists(atPath: okLauncher.path),
+            "successful sign-in cleans up raw log, result file, and launcher script")
+    // Self-delete launcher works even when diagnostic attempt files are unavailable (attempt == nil).
+    let noDiagLauncher = root.appendingPathComponent("launch-nodiag.command")
+    try "#!/bin/sh\nexit 1\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+    try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy, intent: .signIn,
+                                authorizationInstructions: directions, attempt: nil, english: true, selfDeleteLauncher: true)
+        .write(to: noDiagLauncher, atomically: true, encoding: .utf8)
+    let noDiagRun = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
+        arguments: [noDiagLauncher.path], inherited: ["HOME": quotedHome.path], timeoutSeconds: 5, graceSeconds: 1)
+    require(noDiagRun.status == 1 && !FileManager.default.fileExists(atPath: noDiagLauncher.path)
+                && noDiagRun.text.contains("Return to Claude Switcher to retry"),
+            "self-delete trap removes .command launcher even when diagnostics are disabled")
+    // Isolated directory with stale wrong-account metadata when signed out must allow sign-in,
+    // surface per-attempt FailureReason on failed confirm, enforce pinned context & auth-type checks,
+    // and never save/publish a binding while the directory still reports a different account.
+    var isoStatus: CLIBindingStatus = .notLoggedIn
+    var isoOtherAuth = false
+    var isoLaunches: [CLITerminalIntent] = []
+    var isoCleared = 0
+    var isoSaves = 0
+    var isoStoredBinding: CLIBinding? = nil
+    var isoDiagnostic: CLILoginDiagnostics.FailureReason? = .browserAuthorizationCanceled
+    var isoFocuses = 0
+    let isoExpected = CLIConnectionContext(profile: "Personal", identity: identity)
+    let isoOtherContext = CLIConnectionContext(profile: "Design", identity: other)
+    let isoOps = CLIConnectionOperations(
+        context: { isoExpected },
+        load: { _ in isoStoredBinding },
+        save: { isoStoredBinding = $0; isoSaves += 1 },
+        make: { _, _ in separate },
+        access: { CLIConnectionAccess(status: { _ in
+            if isoOtherAuth { throw CLITerminalFailure.otherAuthentication }
+            return isoStatus
+        }, launch: { _, intent in isoLaunches.append(intent) }) },
+        focusAuthorizationTerminal: { isoFocuses += 1; return true },
+        localRecord: { _, _ in .differentAccount },
+        lastLoginDiagnostic: { isoDiagnostic },
+        clearSignInAttempt: { isoCleared += 1 },
+        mismatchDetail: { _, _ in "fixture actual b@example.invalid != a@example.invalid" }
+    )
+    let isoRecovery = CLIConnectionController(operations: isoOps)
+    // Unbound isolated directory currently reporting .different must NOT save/publish binding before .matched
+    isoStatus = .different
+    await isoRecovery.reSignInIsolated(for: isoOtherContext)
+    require(isoLaunches.isEmpty && isoSaves == 0,
+            "reSignInIsolated ignores stale click when active account differs from clicked context")
+    isoOtherAuth = true
+    await isoRecovery.reSignInIsolated(for: isoExpected)
+    require(isoRecovery.phase == .failed && isoRecovery.failureTitle == "cli.otherAuthentication" && isoLaunches.isEmpty,
+            "reSignInIsolated re-verifies auth type and refuses non-subscription authentication")
+    isoOtherAuth = false
+    await isoRecovery.reSignInIsolated(for: isoExpected)
+    require(isoRecovery.phase == .waitingForLogin && isoLaunches == [.signIn] && isoSaves == 0 && isoStoredBinding == nil,
+            "reSignInIsolated defers saving/publishing an unbound isolated directory while status is still .different")
+    isoRecovery.returnToAuthorizationTerminal()
+    require(isoFocuses == 1, "returnToAuthorizationTerminal works while an isolated binding is pending confirmation")
+    // Confirming while still .different preserves the failure reason alongside mismatch detail
+    await isoRecovery.confirmLogin()
+    require(isoRecovery.phase == .mismatched && isoRecovery.lastFailureReason == .browserAuthorizationCanceled
+                && isoRecovery.detail?.contains("b@example.invalid") == true && isoCleared >= 1,
+            "confirmLogin surfaces mismatch detail and preserves prior failure diagnosis on failed re-sign-in")
+    // Once status becomes .matched, confirmLogin saves and commits the deferred binding
+    isoStatus = .matched
+    isoDiagnostic = nil
+    await isoRecovery.confirmLogin()
+    require(isoRecovery.phase == .matched && isoSaves == 1 && isoStoredBinding == separate,
+            "confirmLogin commits deferred isolated binding only after live status matches")
+    // Signed-out isolated directory with stale wrong-account metadata still launches sign-in
+    isoStatus = .notLoggedIn
+    isoDiagnostic = .browserAuthorizationCanceled
+    await isoRecovery.choose(.isolated)
+    require(isoRecovery.phase == .waitingForLogin && isoLaunches == [.signIn, .signIn],
+            "signed-out isolated directory with stale wrong-account metadata still launches sign-in")
+    await isoRecovery.confirmLogin()
+    require(isoRecovery.phase == .waitingForLogin && isoRecovery.lastFailureReason == .browserAuthorizationCanceled,
+            "confirmLogin exposes typed FailureReason for dynamic localization and failure-only retry")
     let cacheTime = Date().addingTimeInterval(-60)
     func usageDocument(for owner: CLIIdentity, used: Double) throws -> Data {
         try CLIJSON.encode(["oauthAccount": ["accountUuid": owner.accountID!, "organizationUuid": owner.organizationID!],

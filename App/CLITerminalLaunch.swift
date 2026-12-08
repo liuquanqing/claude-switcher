@@ -57,21 +57,105 @@ enum CLITerminalLaunch {
     static func command(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy) throws -> String {
         try binding.validate(home: home)
         func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let unset = (authOverrides + ["CLAUDE_CONFIG_DIR"]).map { "-u " + $0 }.joined(separator: " ")
+        let unset = (authOverrides + ["CLAUDE_CONFIG_DIR", "ALL_PROXY", "all_proxy"]).map { "-u " + $0 }.joined(separator: " ")
         let directory = binding.choice == .isolated ? "CLAUDE_CONFIG_DIR=" + quote(binding.directory.path) + " " : ""
-        let routing = proxy.environment([:], bypass: "localhost,127.0.0.1,::1").sorted { $0.key < $1.key }
+        let routing = proxy.environment([:], bypass: "localhost,127.0.0.1,::1", includeAllProxy: false).sorted { $0.key < $1.key }
             .map { $0.key + "=" + quote($0.value) + " " }.joined()
         return "/usr/bin/env " + unset + " " + directory + routing + quote(executable.path)
     }
     static func script(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy,
-                       intent: CLITerminalIntent = .open, authorizationInstructions: String = "") throws -> String {
+                       intent: CLITerminalIntent = .open, authorizationInstructions: String = "",
+                       attempt: CLILoginDiagnostics.AttemptFiles? = nil, english: Bool = false,
+                       selfDeleteLauncher: Bool = false) throws -> String {
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let launch = try command(binding: binding, executable: executable, home: home, proxy: proxy)
         // The official sign-in runs by itself. Account matching is checked before opening an interactive session.
-        let arguments = intent == .signIn ? " --setting-sources '' auth login --claudeai" : ""
+        var signInParts: [String] = []
+        if intent == .signIn {
+            signInParts.append("--setting-sources ''")
+            if let attempt {
+                signInParts.append("--debug-file " + quote(attempt.rawLog.standardizedFileURL.path))
+            }
+            signInParts.append("auth login --claudeai")
+            if let email = CLILoginDiagnostics.sanitizedEmailHint(binding.identity.email) {
+                signInParts.append("--email " + quote(email))
+            }
+        }
+        let arguments = signInParts.isEmpty ? "" : " " + signInParts.joined(separator: " ")
         let instructions = intent == .signIn && !authorizationInstructions.isEmpty
             ? "printf '%s\\n\\n' " + quote(authorizationInstructions) + "\n" : ""
-        return "#!/bin/zsh\ncd " + quote(home.path) + " || exit 1\n" + instructions + "exec " + launch + arguments + "\n"
+        guard intent == .signIn, attempt != nil || selfDeleteLauncher else {
+            return "#!/bin/zsh\ncd " + quote(home.path) + " || exit 1\n" + instructions + "exec " + launch + arguments + "\n"
+        }
+        let prefix = english ? "Reason: " : "原因："
+        let retryHint = english
+            ? "Sign-in did not complete (exit code %s). Return to Claude Switcher to retry (route protection and target account will be re-verified)."
+            : "登录未完成（退出码 %s）。请回到 Claude Switcher 重新发起登录（将重新校验保护线路与目标账号）。"
+        var lines = ["#!/bin/zsh", "__cs_self=\"$0\""]
+        if let attempt {
+            lines.append("__cs_dir=" + quote(attempt.directory.standardizedFileURL.path))
+            lines.append("__cs_log=" + quote(attempt.rawLog.standardizedFileURL.path))
+            lines.append("__cs_res=" + quote(attempt.resultFile.standardizedFileURL.path))
+            lines.append("__cs_cleanup() { rm -f \"$__cs_log\" \"$__cs_self\" 2>/dev/null || true; rmdir \"$__cs_dir\" 2>/dev/null || true; }")
+        } else {
+            lines.append("__cs_cleanup() { rm -f \"$__cs_self\" 2>/dev/null || true; }")
+        }
+        // Install traps before `cd` and exit explicitly on signals so a launcher never stays executable.
+        lines.append("trap '__cs_cleanup' EXIT")
+        lines.append("trap '__cs_cleanup; exit 130' INT")
+        lines.append("trap '__cs_cleanup; exit 143' TERM")
+        lines.append("trap '__cs_cleanup; exit 129' HUP")
+        lines.append("cd " + quote(home.path) + " || exit 1")
+        if attempt != nil {
+            lines.append("if [[ ! -d \"$__cs_dir\" || -L \"$__cs_dir\" || ! -O \"$__cs_dir\" || -e \"$__cs_log\" || -L \"$__cs_log\" || -e \"$__cs_res\" || -L \"$__cs_res\" ]]; then")
+            lines.append("  printf '%s\\n' " + quote(english ? "Sign-in diagnostic path check failed; aborted." : "登录诊断路径校验失败，已中止。") + " >&2")
+            lines.append("  exit 78")
+            lines.append("fi")
+            lines.append("umask 077")
+        }
+        if !instructions.isEmpty { lines.append(instructions.trimmingCharacters(in: .newlines)) }
+        lines.append(launch + arguments)
+        lines.append("__cs_rc=$?")
+        lines.append("if [[ $__cs_rc -eq 0 ]]; then exit 0; fi")
+        lines.append("if [[ $__cs_rc -eq 130 ]]; then exit 130; fi")
+        if attempt != nil {
+            lines.append("__cs_code=''")
+            lines.append("__cs_msg=''")
+            lines.append("if [[ -r \"$__cs_log\" && ! -L \"$__cs_log\" && -f \"$__cs_log\" && -O \"$__cs_log\" ]]; then")
+            lines.append("  if grep -qE 'oauth_callback_account_on_hold' \"$__cs_log\" 2>/dev/null; then")
+            lines.append("    __cs_code=" + quote(CLILoginDiagnostics.FailureReason.accountOnHold.rawValue))
+            lines.append("    __cs_msg=" + quote(prefix + CLILoginDiagnostics.FailureReason.accountOnHold.summary(english: english)))
+            lines.append("  elif grep -qE 'oauth_callback_state_mismatch|Invalid state parameter' \"$__cs_log\" 2>/dev/null; then")
+            lines.append("    __cs_code=" + quote(CLILoginDiagnostics.FailureReason.staleAuthorizationTab.rawValue))
+            lines.append("    __cs_msg=" + quote(prefix + CLILoginDiagnostics.FailureReason.staleAuthorizationTab.summary(english: english)))
+            lines.append("  elif grep -qE 'oauth_callback_authorize_error|OAuthCallbackError|access_denied' \"$__cs_log\" 2>/dev/null; then")
+            lines.append("    __cs_code=" + quote(CLILoginDiagnostics.FailureReason.browserAuthorizationCanceled.rawValue))
+            lines.append("    __cs_msg=" + quote(prefix + CLILoginDiagnostics.FailureReason.browserAuthorizationCanceled.summary(english: english)))
+            lines.append("  elif grep -qE 'oauth_pasted_code_refused|oauth_exchange_invalid_code' \"$__cs_log\" 2>/dev/null; then")
+            lines.append("    __cs_code=" + quote(CLILoginDiagnostics.FailureReason.codeRefused.rawValue))
+            lines.append("    __cs_msg=" + quote(prefix + CLILoginDiagnostics.FailureReason.codeRefused.summary(english: english)))
+            lines.append("  elif grep -qE 'oauth_callback_server_start_failed' \"$__cs_log\" 2>/dev/null; then")
+            lines.append("    __cs_code=" + quote(CLILoginDiagnostics.FailureReason.localCallbackUnavailable.rawValue))
+            lines.append("    __cs_msg=" + quote(prefix + CLILoginDiagnostics.FailureReason.localCallbackUnavailable.summary(english: english)))
+            lines.append("  elif grep -qE 'cli_auth_login_not_saved' \"$__cs_log\" 2>/dev/null; then")
+            lines.append("    __cs_code=" + quote(CLILoginDiagnostics.FailureReason.keychainSaveFailed.rawValue))
+            lines.append("    __cs_msg=" + quote(prefix + CLILoginDiagnostics.FailureReason.keychainSaveFailed.summary(english: english)))
+            lines.append("  elif grep -qE 'ECONNRESET|ECONNREFUSED|ETIMEDOUT|ERR_PROXY_TUNNEL|AxiosError|socket hang up|status=502|status=503' \"$__cs_log\" 2>/dev/null; then")
+            lines.append("    __cs_code=" + quote(CLILoginDiagnostics.FailureReason.networkOrProxyInterrupted.rawValue))
+            lines.append("    __cs_msg=" + quote(prefix + CLILoginDiagnostics.FailureReason.networkOrProxyInterrupted.summary(english: english)))
+            lines.append("  fi")
+            lines.append("fi")
+            lines.append("if [[ -n \"$__cs_code\" && -d \"$__cs_dir\" && ! -L \"$__cs_dir\" && ! -e \"$__cs_res\" && ! -L \"$__cs_res\" ]]; then")
+            lines.append("  (umask 077 && set -C && printf '%s\\n' \"$__cs_code\" > \"$__cs_res\") 2>/dev/null || true")
+            lines.append("fi")
+            lines.append("printf '\\n' >&2")
+            lines.append("if [[ -n \"$__cs_msg\" ]]; then printf '%s\\n' \"$__cs_msg\" >&2; fi")
+        } else {
+            lines.append("printf '\\n' >&2")
+        }
+        lines.append("printf " + quote(retryHint + "\\n") + " \"$__cs_rc\" >&2")
+        lines.append("exit $__cs_rc")
+        return lines.joined(separator: "\n") + "\n"
     }
     static func readSystemProxy() throws -> UsageQueryProxy {
         let (status, proxyText) = try LocalCommand.run("/usr/sbin/scutil", ["--proxy"])
@@ -98,7 +182,9 @@ enum CLITerminalLaunch {
     }
     @MainActor static func open(binding: CLIBinding, home: URL, proxy: UsageQueryProxy,
                                 intent: CLITerminalIntent, authorizationInstructions: String,
-                                sharing: CLIRoute.SharePreferences = .disabled) async throws {
+                                sharing: CLIRoute.SharePreferences = .disabled,
+                                attempt: CLILoginDiagnostics.AttemptFiles? = nil,
+                                english: Bool = false) async throws {
         try binding.validate(home: home)
         let executable = try executable(home: home)
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
@@ -112,15 +198,21 @@ enum CLITerminalLaunch {
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let command = cache.appendingPathComponent(UUID().uuidString + ".command")
         try script(binding: binding, executable: executable, home: home, proxy: proxy, intent: intent,
-                   authorizationInstructions: authorizationInstructions).write(to: command, atomically: true, encoding: .utf8)
+                   authorizationInstructions: authorizationInstructions,
+                   attempt: attempt, english: english, selfDeleteLauncher: intent == .signIn).write(to: command, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            NSWorkspace.shared.open([command], withApplicationAt: terminal, configuration: config) { _, error in
-                if error != nil { continuation.resume(throwing: CLITerminalFailure.terminalUnavailable) }
-                else { continuation.resume() }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                NSWorkspace.shared.open([command], withApplicationAt: terminal, configuration: config) { _, error in
+                    if error != nil { continuation.resume(throwing: CLITerminalFailure.terminalUnavailable) }
+                    else { continuation.resume() }
+                }
             }
+        } catch {
+            try? FileManager.default.removeItem(at: command)
+            throw error
         }
     }
 }
@@ -141,7 +233,9 @@ enum CLITerminalLaunch {
         return proxy
     }
 
-    private func prepareCLIConnection(home: URL) async throws -> CLIConnectionAccess {
+    private func prepareCLIConnection(home: URL,
+                                      recordObserved: @escaping (URL, CLIIdentity?) -> Void,
+                                      registerAttempt: @escaping (CLILoginDiagnostics.AttemptFiles?) -> Void) async throws -> CLIConnectionAccess {
         guard !updating else { throw SafetyError("应用正在更新，请稍后打开 CLI。") }
         if isDemo {
             return CLIConnectionAccess(status: { $0.choice == .defaultLogin ? .different : .notLoggedIn },
@@ -164,6 +258,8 @@ enum CLITerminalLaunch {
             }
             let document = AccountUsageQuery.document(for: binding, home: home)
             let metadata = (try? Data(contentsOf: document)).flatMap { try? CLIIdentity.metadata(CLIJSON.field($0, key: "oauthAccount")) }
+            let liveIdentity = report.loggedIn ? (report.savedRecord(matching: metadata) ?? report.identity) : nil
+            recordObserved(binding.directory, liveIdentity)
             return CLIBindingPolicy.assess(report, binding: binding, metadata: metadata)
         }, launch: { [weak self] binding, intent in
             // Check the listener selection without repeating the remote probes.
@@ -176,10 +272,36 @@ enum CLITerminalLaunch {
                   self.active?.snapshot?.identity.samePrincipal(as: binding.identity) == true else {
                 throw SafetyError("账号或保护配置已变化，未打开终端。")
             }
+            let launchedProfile = self.current
             let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()
-            try await CLITerminalLaunch.open(binding: binding, home: home, proxy: proxy, intent: intent,
-                authorizationInstructions: appText("cli.authorizationTerminalInstructions", language: self.appLanguage),
-                sharing: sharing)
+            let english = self.appLanguage == "en"
+            let targetLabel = CLILoginDiagnostics.sanitizedEmailHint(binding.identity.email)
+                .map { english ? "\(launchedProfile) (\($0))" : "\(launchedProfile)（\($0)）" } ?? launchedProfile
+            let instructions = appText("cli.authorizationTerminalInstructions", language: self.appLanguage,
+                                       arguments: ["account": targetLabel])
+            let attempt: CLILoginDiagnostics.AttemptFiles? = intent == .signIn
+                ? (try? CLILoginDiagnostics.createExclusiveAttemptFiles(
+                    in: self.protection.files.directory.appendingPathComponent("Diagnostics", isDirectory: true)))
+                : nil
+            do {
+                try await CLITerminalLaunch.open(binding: binding, home: home, proxy: proxy, intent: intent,
+                    authorizationInstructions: instructions,
+                    sharing: sharing,
+                    attempt: attempt,
+                    english: english)
+                // Re-verify the exact launched profile and identity after Terminal open returns so a
+                // stale async callback never attaches an old attempt to a newly switched profile.
+                guard self.current == launchedProfile,
+                      (try? confirmedCurrentProfile()) == launchedProfile,
+                      self.active?.snapshot?.identity.samePrincipal(as: binding.identity) == true else {
+                    if let attempt { CLILoginDiagnostics.cleanupAttemptFiles(attempt) }
+                    return
+                }
+                registerAttempt(attempt)
+            } catch {
+                if let attempt { CLILoginDiagnostics.cleanupAttemptFiles(attempt) }
+                throw error
+            }
         })
     }
 
@@ -187,6 +309,8 @@ enum CLITerminalLaunch {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let repository = CLIBindingRepository(file: protection.files.directory.appendingPathComponent("cli-bindings.json"), home: home)
         var demoBindings: [String: CLIBinding] = [:]
+        var observedLiveByDirectory: [String: CLIIdentity] = [:]
+        var activeAttempt: CLILoginDiagnostics.AttemptFiles?
         return CLIConnectionController(operations: .init(context: { [weak self] in
             guard let self, self.protection.desktopScope == .subscription,
                   let identity = self.active?.snapshot?.identity, identity.isComplete else { return nil }
@@ -203,14 +327,40 @@ enum CLITerminalLaunch {
             if choice == .isolated, let self, !self.isDemo, self.active?.snapshot?.identity.samePrincipal(as: identity) == true,
                ProfileTransaction.validName(self.current), !FileManager.default.fileExists(atPath: directory.path) {
                 let existing = home.appendingPathComponent(".claude-switcher-cli").appendingPathComponent(self.current)
-                if FileManager.default.fileExists(atPath: existing.path) { directory = existing }
+                if FileManager.default.fileExists(atPath: existing.path) {
+                    let docURL = existing.appendingPathComponent(".claude.json")
+                    var reusable = false
+                    do {
+                        let data = try Data(contentsOf: docURL)
+                        if let field = try CLIJSON.field(data, key: "oauthAccount") {
+                            reusable = (try CLIIdentity.metadata(field))?.samePrincipal(as: identity) == true
+                        } else {
+                            reusable = true
+                        }
+                    } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                        reusable = true
+                    } catch {
+                        reusable = false
+                    }
+                    if reusable { directory = existing }
+                }
             }
             let binding = CLIBinding(identity: identity, choice: choice, directory: directory)
             if self?.isDemo != true { try binding.validate(home: home) }
             return binding
         }, access: { [weak self] in
             guard let self else { throw CLITerminalFailure.terminalUnavailable }
-            return try await self.prepareCLIConnection(home: home)
+            return try await self.prepareCLIConnection(
+                home: home,
+                recordObserved: { directory, liveIdentity in
+                    let key = directory.standardizedFileURL.path
+                    if let liveIdentity { observedLiveByDirectory[key] = liveIdentity }
+                    else { observedLiveByDirectory.removeValue(forKey: key) }
+                },
+                registerAttempt: { newAttempt in
+                    if let old = activeAttempt { CLILoginDiagnostics.cleanupAttemptFiles(old) }
+                    activeAttempt = newAttempt
+                })
         }, usesDefaultLogin: { [weak self] identity in
             guard let self else { return false }
             if self.cliRoutingEnabled {
@@ -315,6 +465,40 @@ enum CLITerminalLaunch {
                 if !self.defaultCLISyncNeedsReview { self.banner = nil }
                 throw SafetyError(reason)
             }
+        }, lastLoginDiagnostic: { [weak self] in
+            guard let self, !self.isDemo, let attempt = activeAttempt else { return nil }
+            return CLILoginDiagnostics.readAttemptResult(from: attempt.resultFile)
+        }, clearSignInAttempt: {
+            if let old = activeAttempt {
+                CLILoginDiagnostics.cleanupAttemptFiles(old)
+                activeAttempt = nil
+            }
+        }, mismatchDetail: { [weak self] binding, expected in
+            guard let self, !self.isDemo else { return nil }
+            let english = self.appLanguage == "en"
+            let observed = observedLiveByDirectory[binding.directory.standardizedFileURL.path]
+            let actual = observed?.email.flatMap { CLILoginDiagnostics.sanitizedEmailHint($0) }
+            let target = CLILoginDiagnostics.sanitizedEmailHint(expected.identity.email) ?? expected.profile
+            if let actual {
+                if actual.caseInsensitiveCompare(target) == .orderedSame {
+                    let sameOrg = observed?.organizationID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        == expected.identity.organizationID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if sameOrg {
+                        return english
+                            ? "This directory is signed in as \(actual) with a different account ID than \(expected.profile). Sign in again with the matching account."
+                            : "该目录当前登录的是 \(actual)，但账号 ID 与 \(expected.profile) 不一致；请重新授权并选择对应账号。"
+                    }
+                    return english
+                        ? "This directory is signed in as \(actual) in a different organization than \(expected.profile). Sign in again and pick the matching organization."
+                        : "该目录当前登录的是 \(actual)，但所属组织与 \(expected.profile) 不一致；请重新授权并选择对应组织。"
+                }
+                return english
+                    ? "This directory is signed in as \(actual), not \(expected.profile) (\(target)). Sign in again with the target account."
+                    : "该目录当前登录的是 \(actual)，与目标账号 \(expected.profile)（\(target)）不一致；请用目标账号重新授权。"
+            }
+            return english
+                ? "This directory is signed into a different account or organization than \(expected.profile) (\(target)). Sign in again with the target account."
+                : "该目录登录的账号或组织与 \(expected.profile)（\(target)）不一致；请用目标账号重新授权。"
         }))
     }
 

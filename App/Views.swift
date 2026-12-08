@@ -773,6 +773,9 @@ struct TerminalStrip: View {
         case .matched:
             return verifiedMatch ? t("cli.verifiedReportDetail", arguments: ["account": accountName]) : t("cli.unconfirmedDetail")
         case .waitingForLogin:
+            if let reason = connection.lastFailureReason {
+                return reason.summary(english: language == "en")
+            }
             return connection.detail.map(generated) ?? t("cli.waitingDetail")
         case .mismatched:
             return t("cli.mismatchDetail", arguments: ["account": accountName])
@@ -1137,11 +1140,21 @@ struct TerminalStrip: View {
     }
     private var rowSubtitle: String? {
         switch activeRowMode {
-        case .failed, .mismatched: return connection.detail.map(generated)
+        case .failed, .mismatched:
+            if let reason = connection.lastFailureReason {
+                let diag = reason.summary(english: language == "en")
+                if let extra = connection.detail.map(generated), !extra.isEmpty {
+                    return extra + " " + diag
+                }
+                return diag
+            }
+            return connection.detail.map(generated)
         case .syncDefaultCLI:
             guard store.cliStatus == .different else { return nil }
             return store.cliProfile ?? store.cliEmail
-        case .waitingForLogin, nil: return nil
+        case .waitingForLogin:
+            return connection.lastFailureReason?.summary(english: language == "en") ?? connection.detail.map(generated)
+        case nil: return nil
         }
     }
     private var rowActionTitle: String {
@@ -1150,7 +1163,11 @@ struct TerminalStrip: View {
         case .failed: return t(connection.failureTitle == "cli.routeNotVerified" ? "cli.recheckProxy" : "cli.retry")
         case .syncDefaultCLI:
             return t((store.cliStatus == .needsLogin && store.cliRecoverableForCurrent) ? "switch.recoverToDefault" : "switch.retryFollow")
-        case .mismatched, nil: return t("cli.loginOptions")
+        case .mismatched, nil:
+            if store.cliRoutingEnabled && (connection.currentBinding?.choice == .isolated || connection.preferredChoice == .isolated) {
+                return t("cli.reSignIn")
+            }
+            return t("cli.loginOptions")
         }
     }
     private var rowActionProminent: Bool {
@@ -1303,6 +1320,12 @@ struct TerminalStrip: View {
                         if activeRowMode == .syncDefaultCLI {
                             store.banner = nil
                             Task { await store.syncDefaultCLI() }
+                        } else if activeRowMode == .mismatched && store.cliRoutingEnabled
+                            && (connection.currentBinding?.choice == .isolated || connection.preferredChoice == .isolated),
+                                  let identity = store.active?.snapshot?.identity, identity.isComplete {
+                            store.banner = nil
+                            let pinned = CLIConnectionContext(profile: store.current, identity: identity)
+                            Task { await connection.reSignInIsolated(for: pinned) }
                         } else {
                             runPrimaryAction(showLoginChoices: activeRowMode == .mismatched)
                         }
@@ -1336,10 +1359,28 @@ struct TerminalStrip: View {
                 }
             }
             if activeRowMode == .waitingForLogin {
-                Text(t("cli.rowHint")).font(.system(size: 10.5)).foregroundColor(.sub)
+                let confirmedFailure = connection.lastFailureReason?.summary(english: language == "en")
+                let hintText = confirmedFailure ?? rowSubtitle ?? t("cli.rowHint")
+                Text(hintText).font(.system(size: 10.5))
+                    .foregroundColor(confirmedFailure == nil ? .sub : .warn)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
-                    drawerChip(t("cli.returnToAuthorizationTerminal")) { connection.returnToAuthorizationTerminal() }
+                    if confirmedFailure != nil {
+                        if store.cliRoutingEnabled,
+                           let identity = store.active?.snapshot?.identity, identity.isComplete,
+                           connection.currentBinding?.choice == .isolated || connection.preferredChoice == .isolated {
+                            drawerChip(t("cli.reSignIn")) {
+                                let pinned = CLIConnectionContext(profile: store.current, identity: identity)
+                                Task { await connection.reSignInIsolated(for: pinned) }
+                            }
+                        } else {
+                            drawerChip(t("cli.reSignIn")) {
+                                Task { await connection.choose(.defaultLogin) }
+                            }
+                        }
+                    } else {
+                        drawerChip(t("cli.returnToAuthorizationTerminal")) { connection.returnToAuthorizationTerminal() }
+                    }
                     drawerChip(t("cli.changeDirectory")) { runPrimaryAction(showLoginChoices: true) }
                     Spacer(minLength: 0)
                     Button(t("common.cancel")) { connection.cancelWaiting() }
