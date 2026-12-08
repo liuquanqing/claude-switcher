@@ -2,7 +2,7 @@
 
 Claude Switcher 常驻菜单栏，安装后不会自动接管 Claude。完成账号设置，或主动开启保护后，才会参与相应的切换与检查流程。
 
-适用版本：`v1.3.6-rc.12`（预览版）；1.3.5 正式版入口保留。
+适用版本：`v1.3.8`（正式版，Developer ID 签名并经 Apple 公证与装订）。
 
 ## 系统要求
 
@@ -11,7 +11,7 @@ Claude Switcher 常驻菜单栏，安装后不会自动接管 Claude。完成账
 
 ## 1. 下载并校验
 
-推荐直接[下载 macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.6-rc.12/ClaudeSwitcher-1.3.6-rc.12-arm64-developer-id-preview.dmg)，打开后将应用拖入“应用程序”。也可以在[当前版本的 Release 页面](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.6-rc.12)下载：
+推荐直接[下载 macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.8/ClaudeSwitcher-1.3.8-arm64.dmg)，打开后将应用拖入“应用程序”。也可以在[当前版本的 Release 页面](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.8)下载：
 
 - `.dmg` 或 `.zip`（二选一）
 - `SHA256SUMS`
@@ -25,23 +25,23 @@ cat SHA256SUMS
 
 把第一条命令输出的哈希值和 `SHA256SUMS` 里同名文件的那一行对比，完全一致才继续。不一致时，请删除文件并重新下载。
 
-## 预览版与已有守卫
+## 升级与已有守卫
 
-RC6 及更早的 Preview 需先安装一次完整 RC12 包，此后可在设置中「检查更新」，下载验证后安装并重启。普通升级不替换账号登录或迁移会话。
+已在 `1.3.7` 或 `1.3.8-rc.x` 的用户，可直接在应用内点击「检查更新」，下载并通过签名/公证校验后自动替换并重启；普通升级不替换账号登录或迁移会话。RC6 及更早版本请先手动安装一次完整 `1.3.8` 包。
 
-本页默认下载 RC12 预览版；需要旧正式版可到 [1.3.5 Release](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.5)。旧附件保留原签名状态。已经注册守卫的用户，请先核对 LaunchAgent 引用的组件路径，不能为了清理旧 GUI 直接删除它。手动迁移或停用服务须按具体升级方案执行，本页不提供自动停止守卫操作。[已有守卫兼容路径说明](releases/1.3.6-rc.2-delivery.md)解释了如何保留兼容运行组件。
+已经注册守卫的用户，请先核对 LaunchAgent 引用的组件路径，不能为了清理旧 GUI 直接删除它。手动迁移或停用服务须按具体升级方案执行，本页不提供自动停止守卫操作。[已有守卫兼容路径说明](releases/1.3.6-rc.2-delivery.md)解释了如何保留兼容运行组件。
 
 ## 2. 拖进“应用程序”
 
-打开 DMG（或解压 ZIP），把 **`Claude Switcher Preview.app`** 拖进 **应用程序（/Applications）** 文件夹。
+打开 DMG（或解压 ZIP），把应用拖进 **应用程序（/Applications）** 文件夹。
 
-- 预览包名称为 `Claude Switcher Preview.app`，可与原版 `Claude Switcher.app` 并存；不要覆盖原版。内部 Bundle ID 保留 `dev.claudeswitcher.candidate`，以延续既有应用身份。
+- 正式版沿用 `dev.claudeswitcher.candidate` Bundle ID 与 RC6 一致的 Designated Requirement，以便从 `1.3.7` / `1.3.8-rc.x` 平滑升级并延续应用身份；若同时保留旧原版 `Claude Switcher.app`，请勿覆盖原版。
 - **不要直接在磁盘映像或下载/临时目录里运行。** 独立守卫会记录 App 内 helper 的路径。磁盘映像推出后或临时目录被清理后，这个路径就会失效。
 - **本版和原版共享同一个账号目录。** 两者可以并存，但不要同时用两个管理器切号，也不要在两个管理器里同时开启保护。
 
 ## 3. 首次打开
 
-当前 RC9 预览包已完成 Developer ID 签名与 Apple 公证，正常首次打开仍可能要求确认；钥匙串或后台项目授权按实际系统提示处理。下面“仍要打开”的步骤仅供旧 ad-hoc 版本参考，不是本版必须操作。
+`1.3.8` 正式版已完成 Developer ID 签名、Apple 公证与装订，正常首次打开仍可能要求确认；钥匙串或后台项目授权按实际系统提示处理。下面“仍要打开”的步骤仅供旧 ad-hoc 版本参考，不是本版必须操作。
 
 确认下载来自本仓库并完成哈希校验后：
 
@@ -56,9 +56,10 @@ RC6 及更早的 Preview 需先安装一次完整 RC12 包，此后可在设置�
 
 各版本的签名状态见 [macOS 分发说明](MACOS-DISTRIBUTION.md) 与对应 Release；不要将新预览版的公证状态套用到旧正式版附件。
 
-## 4. 开启保护（可选）
+## 4. 开启保护与终端自动路由（可选）
 
-在设置中填写目标出口国家（两位国家代码，例如 `SG`），选择代理检测方式（Shadowrocket 或自动/TUN），然后启用保护。启用后：
+- **终端自动切换路由（PATH 路由脚本）**：如需普通终端中的 `claude` 自动跟随当前账号，在菜单中点击「安装终端自动切换路由」（写入 `~/.local/share/claude-switcher-route/bin/claude` 及 shell PATH 钩子，不导出全局 `CLAUDE_CONFIG_DIR`，不影响 Claude Desktop 原生 `~/.claude`）。不需要时在菜单一键卸载即可原子清理脚本与钩子。
+- **后台网络保护**：在设置中填写目标出口国家（两位国家代码，例如 `SG`），选择代理检测方式（Shadowrocket 或自动/TUN），然后启用保护。启用后：
 
 - 会在 `~/Library/LaunchAgents/` 下注册用户级任务 `dev.claudeswitcher.guard`，大约每 10 秒复查一次。
 - 守卫只管理通过本工具打开的 Claude Desktop，或者你明确确认过的订阅模式桌面。API 模式和无法确认模式的桌面不会被自动纳入。

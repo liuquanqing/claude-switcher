@@ -9,14 +9,14 @@
 A quiet macOS menu bar companion for Claude Desktop and Claude Code.<br>
 Accounts, usage, sessions and network checks meet in one place.
 
-[![Release](https://img.shields.io/github/v/release/liuquanqing/claude-switcher?include_prereleases&label=release)](https://github.com/liuquanqing/claude-switcher/releases)
+[![Release](https://img.shields.io/github/v/release/liuquanqing/claude-switcher?label=release)](https://github.com/liuquanqing/claude-switcher/releases)
 [![Platform](https://img.shields.io/badge/platform-macOS%2013%2B%20%C2%B7%20Apple%20Silicon-lightgrey)](https://github.com/liuquanqing/claude-switcher/releases)
 [![License](https://img.shields.io/github/license/liuquanqing/claude-switcher)](LICENSE)
 [![macOS checks](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml)
 
-[![Download macOS DMG](https://img.shields.io/badge/macOS-Download_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.6-rc.12/ClaudeSwitcher-1.3.6-rc.12-arm64-developer-id-preview.dmg)
+[![Download macOS DMG](https://img.shields.io/badge/macOS-Download_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.8/ClaudeSwitcher-1.3.8-arm64.dmg)
 
-**1.3.6 RC12 · Preview** · Apple Silicon · macOS 13+
+**1.3.8 Stable** · Apple Silicon · macOS 13+
 
 [Download](#download) · [Features](#features) · [Quick start](#quick-start) · [Scope](#scope) · [中文](README.md)
 
@@ -39,13 +39,13 @@ Claude Switcher keeps that work in the menu bar: see the current account, check 
 
 | | |
 | --- | --- |
-| **Account switching** | Keep separate Claude Desktop data directories for different working identities; leave the default CLI login unchanged. |
-| **Desktop + CLI** | Reuse a verified CLI directory first, recover an old backup or sign in officially when needed. No automatic default-login overwrite. [Details](docs/design/cli-directory-link/README.md) |
+| **Account switching** | Keep separate Claude Desktop data directories for different working identities; click any account email to copy the full address. |
+| **Desktop + CLI routing** | Route each subscription account to its own isolated `0700` CLI directory (no credential copying) via an installable per-invocation PATH shim that keeps Claude Desktop on native `~/.claude`, with opt-in same-owner sharing and hardened official OAuth login diagnostics. [Details](docs/design/cli-directory-link/README.md) |
 | **Preflight** | Inspect the proxy, TUN interface, Claude domains and expected region before changing accounts. |
 | **Background guard** | Observe explicitly confirmed subscription desktops while the panel is closed. |
-| **Session copying** | Copy, update, back up, undo and restore supported local desktop session indexes. |
+| **Session sync** | Chain-based fork resolution, auto cutoff, wait-for-quit, post-write verification, plus backup, undo and restore for supported local desktop session indexes. |
 | **Config awareness** | Detect Magpie and CC Switch configuration sources without taking over their secrets or exit flow. |
-| **Usage at a glance** | Show existing Claude Code quota samples and their original timestamps. |
+| **Usage at a glance** | Refresh Desktop subscription quota independently (falling back to weekly quota when no 5-hour limit applies) without background Keychain prompts. |
 
 ## Switch flow
 
@@ -54,7 +54,7 @@ flowchart LR
     A[Choose account] --> B[Check network and Desktop]
     B --> C[Preserve current state]
     C --> D[Switch Desktop account]
-    D --> E[Optional: use the dedicated CLI command]
+    D --> E[Update active CLI route directory]
 ```
 
 Known failures, unknown states and unresolved conflicts stop the operation before account data is moved.
@@ -80,22 +80,22 @@ All account details in these screenshots are fictional. See [bilingual protectio
 
 ## Download
 
-Version 1.3.6 RC12 refreshes subscription usage from Desktop without requiring CLI sign-in, improves CLI reuse and backup recovery, and simplifies terminal status, session import and protection settings. See [release notes](docs/releases/1.3.6-rc.12.md).
+Version 1.3.8 introduces per-invocation PATH CLI routing (replacing global `~/.zshenv` export so Claude Desktop stays on native `~/.claude`), zero-sharing isolated directories with opt-in verified `settings.json` snapshots, hardened official CLI OAuth sign-in (`--email` hint, clean proxy isolation, and structured failure diagnostics), chain-based Session Sync, Desktop quota refresh with weekly fallback, and click-to-copy full email addresses. See [release notes](docs/releases/1.3.8.md).
 
-**[Download Claude Switcher 1.3.6 RC12 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.6-rc.12/ClaudeSwitcher-1.3.6-rc.12-arm64-developer-id-preview.dmg)**
+**[Download Claude Switcher 1.3.8 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.8/ClaudeSwitcher-1.3.8-arm64.dmg)**
 
-For **Apple Silicon (M1 or newer) · macOS 13+**. Open the DMG and drag `Claude Switcher.app` to Applications.
+For **Apple Silicon (M1 or newer) · macOS 13+**. Open the DMG and drag the app to Applications. Users on `1.3.7` or `1.3.8-rc.x` can also upgrade directly via the built-in updater.
 
-[Release notes](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.6-rc.12) · [SHA256 checksums](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.6-rc.12/SHA256SUMS) · [All releases](https://github.com/liuquanqing/claude-switcher/releases)
+[Release notes](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.8) · [SHA256 checksums](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.8/SHA256SUMS) · [All releases](https://github.com/liuquanqing/claude-switcher/releases)
 
-This prerelease is Developer ID signed and notarized by Apple. Normal first-open and Keychain prompts may still apply. [Stable 1.3.5](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.5) remains available; see each release for signing status and [the installation guide](docs/INSTALL.md).
+This release is Developer ID signed, notarized and stapled by Apple. Normal first-open and Keychain prompts may still apply. See [the installation guide](docs/INSTALL.md).
 
 ## Quick start
 
-1. Download and verify the archive.
-2. Move `Claude Switcher Preview.app` to Applications and keep the original app.
+1. Download and verify the archive (or use "Check for Updates" from `1.3.7` / `1.3.8-rc.x`).
+2. Move the app to Applications; back up or rename any previous copy first if you want to keep it alongside.
 3. Follow the macOS first-launch prompts. System and Keychain permissions remain managed by macOS. See [installation guidance](docs/INSTALL.md).
-4. Add an account, or switch to an empty account and sign in through Claude.
+4. Add an account, or switch to an empty account and sign in through Claude. Optionally install the automatic terminal PATH route from the menu so ordinary terminals follow account switches on the next `claude` invocation.
 5. If you want background protection, confirm the region, proxy mode and desktop scope in Settings.
 
 Keep only one Claude account manager active. This release and the original Claude Switcher share the same account directories.
@@ -110,9 +110,9 @@ No. Claude Switcher changes the active account by rotating local Claude Desktop 
 </details>
 
 <details>
-<summary><strong>Why might an already-running CLI task keep the previous identity?</strong></summary>
+<summary><strong>Why do already-running CLI tasks keep their original identity?</strong></summary>
 
-Desktop switching leaves the default CLI login in place. A dedicated command selects the configuration directory for a new session. Running tasks can keep their original identity even after a manual default-login replacement.
+With the PATH routing shim installed, each new `claude` invocation resolves the active account's isolated directory at launch. Running CLI processes and any child `claude` processes they spawn keep their existing `CLAUDE_CONFIG_DIR` to avoid mid-task account flips; the next `claude` command you run in an open terminal immediately picks up the switched account.
 
 </details>
 
@@ -134,14 +134,14 @@ Rename or back up the original first to avoid replacing an app with the same fil
 
 This release operates as a **switch gate and periodic observer**, alongside host-level network controls. Network isolation and immediate enforcement are still under separate validation and are not part of this release.
 
-- The default CLI login is replaced only after explicit confirmation. Claude Code manages sign-in for dedicated directories.
+- Each subscription account defaults to an isolated `0700` CLI directory managed by the official Claude CLI without copying credentials across accounts; optional sharing stays off by default and uses a verified `0600` snapshot for `settings.json`.
 - API-mode and unknown-mode desktops are not enrolled automatically.
-- Session copying supports adapted local desktop indexes, not complete cloud chat migration.
+- Session sync supports adapted local desktop indexes, not complete cloud chat migration.
 - The background guard checks approximately every 10 seconds, so it cannot observe every event between checks.
 
 ## Validation
 
-The public source currently passes 176 Core tests, 147 isolated controller checks, and a release build plus signature verification.
+The public source currently passes 367 Core tests, 608 isolated controller checks, 15 Developer ID signing boundary tests, plus Developer ID signing, Apple notarization, stapling and Gatekeeper verification.
 
 See [VALIDATION.md](docs/VALIDATION.md) and the [GitHub Actions workflow](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml).
 

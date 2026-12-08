@@ -1,21 +1,21 @@
 # 验证范围
 
-本文说明正式版本 `v1.3.1` 已经用什么方式测过、测到了哪里，以及**还没有验证过什么**。通过测试不代表在所有环境下都安全或都能恢复。
+本文说明正式版本 `v1.3.8` 已经用什么方式测过、测到了哪里，以及**还没有验证过什么**。通过测试不代表在所有环境下都安全或都能恢复。
 
 ## 测试原则
 
 - 所有自动化测试只使用**虚构数据**、**注入的 worker**和**临时目录**。
-- 维护者从未把真实登录、Keychain、账号目录或会话用于真实切号、断网、急停或会话迁移的验收。
-- 构建和测试本身不会安装 App，不会注册后台服务，也不会做真实断网测试。
+- 构建和测试本身不会安装 App，不会注册后台服务，也不会改动真实 Keychain、账号目录或会话。
 
 ## 自动化测试
 
 | 套件 | 运行方式 | 公开发布源码副本上的结果 |
 | --- | --- | --- |
-| Core（`SwitcherCoreTests`） | `swift test`（或 `./build.sh test`） | 176 项通过 |
-| 控制器检查（`scripts/fixtures/controller-check.swift`） | `bash scripts/test-controller.sh` | 147 项通过 |
+| Core（`SwitcherCoreTests`） | `swift test`（或 `./build.sh test`） | 367 项通过 |
+| 控制器检查（`scripts/fixtures/controller-check.swift`） | `bash scripts/test-controller.sh` | 608 项通过 |
+| 发布边界校验（`scripts/test-developer-id-release.py`） | `python3 scripts/test-developer-id-release.py` | 15 项通过 |
 
-上表来自公开发布源码的本机复跑，Core 176 项、控制器 147 项均通过，release 构建和签名验证通过。云端 CI 结果以 Release 中链接的运行记录为准。`scripts/test-controller.sh` 需要本机装有 `python3`（源码枚举使用系统 Bash，不依赖 ripgrep），中间产物写在 `_qa/` 下。
+上表来自 `v1.3.8` 发布源码的本机复跑，全部通过，Developer ID 签名、Apple 公证、装订与 Gatekeeper 校验通过。云端 CI 结果以 Release 中链接的运行记录为准。`scripts/test-controller.sh` 需要本机装有 `python3`（源码枚举使用系统 Bash，不依赖 ripgrep），中间产物写在 `_qa/` 下。
 
 ## 已覆盖的功能边界
 
@@ -26,11 +26,10 @@
 - trace 响应解析：只接受 HTTP 200 且唯一一个合法 `loc=` 字段的响应。
 - 守卫回执缺失或过期（超过 30 秒）时判定为不可确认。
 
-**CLI 凭据（Keychain / `.credentials.json`）**
-- 只改写本工具管理的 OAuth 字段，保留其他字段。
-- 冲突、拒绝读取、格式未知时停止操作。
-- 备份失败会在退出或移动桌面目录之前被发现；写入失败后会回读并还原。
-- 只处理默认保存的登录，与“正在运行的 CLI 进程”分开判断。
+**CLI 路由、隔离目录与 OAuth 登录加固**
+- 按次触发的 PATH 路由脚本安装/卸载、切号 fail-closed 挂起（`INVALID` 哨兵）、防并发重发与切换锁。
+- 独立 `0700` 目录默认零共享、`openat`/`fstatat`/`unlinkat`/`symlinkat` 固定句柄操作与原子 `rmdir`；升级前已有用户软链只读保留不扩散；显式共享 `settings.json` 经认证字段校验后写 `0600` 受管快照，关闭时跨账号同步撤销。
+- 官方 CLI OAuth 登录参数注入拦截（`--email`）、清理 `ALL_PROXY` 并保留 `NO_PROXY=127.0.0.1,localhost`、独占 `0700` 尝试目录与退出/信号自清理、`0600` 固定枚举诊断结果校验（防软链/硬链/FIFO/越界读取）及隔离目录异账号残留恢复与延迟绑定落盘。
 
 **桌面切换流程**
 - 先核验再轮换目录；任一步失败都中止，并保持或还原原状态。

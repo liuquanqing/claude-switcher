@@ -9,14 +9,14 @@
 为 Claude Desktop 与 Claude Code 打造的 macOS 菜单栏伙伴。<br>
 账号、额度、会话与网络状态，在一个安静的入口里衔接起来。
 
-[![Release](https://img.shields.io/github/v/release/liuquanqing/claude-switcher?include_prereleases&label=release)](https://github.com/liuquanqing/claude-switcher/releases)
+[![Release](https://img.shields.io/github/v/release/liuquanqing/claude-switcher?label=release)](https://github.com/liuquanqing/claude-switcher/releases)
 [![Platform](https://img.shields.io/badge/platform-macOS%2013%2B%20%C2%B7%20Apple%20Silicon-lightgrey)](https://github.com/liuquanqing/claude-switcher/releases)
 [![License](https://img.shields.io/github/license/liuquanqing/claude-switcher)](LICENSE)
 [![macOS checks](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml)
 
-[![下载 macOS DMG](https://img.shields.io/badge/macOS-%E4%B8%8B%E8%BD%BD_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.6-rc.12/ClaudeSwitcher-1.3.6-rc.12-arm64-developer-id-preview.dmg)
+[![下载 macOS DMG](https://img.shields.io/badge/macOS-%E4%B8%8B%E8%BD%BD_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.8/ClaudeSwitcher-1.3.8-arm64.dmg)
 
-**1.3.6 RC12 · 预览版** · Apple Silicon · macOS 13+
+**1.3.8 正式版** · Apple Silicon · macOS 13+
 
 [下载](#下载) · [核心能力](#核心能力) · [快速开始](#快速开始) · [边界与验证](#边界与验证) · [English](README.en.md)
 
@@ -35,9 +35,9 @@
 
 它关注三件事：
 
-- **少打断**：账号状态和 Claude Code 已产生的额度缓存自动更新；没有新数据时保留原采样时间。
-- **保持一致**：桌面档案可配合专用的 Claude Code 目录；也可手动同步默认登录。
-- **有依据**：启动与切号前检查代理、TUN 和目标地区；无法确认时停在原地。
+- **少打断**：桌面订阅额度独立刷新，无 5 小时限额时自动回退周额度；没有新数据时保留原采样时间，后台轮询不触碰 Keychain。
+- **桌面与终端各安其位**：每个订阅账号拥有独立 Claude Code 目录，可选安装按次触发的 PATH 路由脚本（不向 `~/.zshenv` 全局导出 `CLAUDE_CONFIG_DIR`，不污染 Claude Desktop）；切号后已开终端的下一次 `claude` 调用即刻生效。
+- **有依据**：启动与切号前检查代理、TUN 和目标地区；官方 CLI OAuth 登录内置邮箱提示、代理隔离与精准失败诊断；无法确认时停在原地。
 
 ## 核心能力
 
@@ -47,14 +47,14 @@
 
 **在账号之间从容切换**
 
-为不同工作身份保留独立的 Claude Desktop 数据目录；默认 CLI 登录保持原样。
+为不同工作身份保留独立的 Claude Desktop 数据目录；账号卡片与顶部邮箱均支持点击一键复制完整地址。
 
 </td>
 <td width="50%" valign="top">
 
 **桌面与 CLI 一起对齐**
 
-优先复用已核验的 CLI 目录；需要时恢复旧备份或走官方登录，不自动覆盖默认登录。[使用说明](docs/design/cli-directory-link/README.md)
+按账号分目录路由（不复制凭据），提供可安装/卸载的按次 PATH 路由脚本、默认零共享与显式按项共享，以及加固后的官方 CLI OAuth 登录与失败诊断。[使用说明](docs/design/cli-directory-link/README.md)
 
 </td>
 </tr>
@@ -79,7 +79,7 @@
 
 **把会话带到下一站**
 
-为适配的桌面会话提供复制、增量更新、备份、撤销与恢复，默认只处理可核验的本地索引。
+支持链式分叉解析、自动截止点、等待桌面退出与写后校验的桌面会话同步，并保留备份、撤销与恢复。
 
 </td>
 <td valign="top">
@@ -99,7 +99,7 @@ flowchart LR
     A[选择目标账号] --> B[检查网络与桌面条件]
     B --> C[保存当前账号状态]
     C --> D[切换 Desktop 账号]
-    D --> E[可选：使用档案专用 CLI 命令]
+    D --> E[切换当前账号 CLI 路由目录]
 ```
 
 只有当检查结果明确通过，流程才会继续。API 模式、未知桌面模式、无法确认的 CLI 存储或冲突中的会话，都会停在原状态，等待你处理。
@@ -125,22 +125,22 @@ English
 
 ## 下载
 
-1.3.6 RC12 恢复桌面账号独立查询订阅额度，不要求 CLI 登录；优化 CLI 复用与备份恢复，并精简终端状态、会话导入和保护设置。详见[本版说明](docs/releases/1.3.6-rc.12.md)。
+1.3.8 正式版整合了按次触发的 PATH 自动路由脚本、默认零共享的隔离目录与显式按项共享、官方 CLI OAuth 登录加固（`--email` 提示、代理隔离与诊断重试）、会话同步链式分叉解析、桌面独立额度刷新与点击邮箱一键复制。详见[本版说明](docs/releases/1.3.8.md)。
 
-**[下载 Claude Switcher 1.3.6 RC12 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.6-rc.12/ClaudeSwitcher-1.3.6-rc.12-arm64-developer-id-preview.dmg)**
+**[下载 Claude Switcher 1.3.8 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.8/ClaudeSwitcher-1.3.8-arm64.dmg)**
 
-适用于 **Apple Silicon（M1 及更新芯片）· macOS 13+**。打开 DMG，将预览应用拖入“应用程序”。启用独立守卫的旧版本请先阅读升级说明，保留它使用的运行组件。
+适用于 **Apple Silicon（M1 及更新芯片）· macOS 13+**。打开 DMG，将应用拖入“应用程序”。已在 `1.3.7` 或 `1.3.8-rc.x` 的用户可直接在应用内点击「检查更新」一键升级；启用独立守卫的旧版本请先阅读[安装说明](docs/INSTALL.md)。
 
-[版本说明](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.6-rc.12) · [SHA256 校验文件](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.6-rc.12/SHA256SUMS) · [所有版本](https://github.com/liuquanqing/claude-switcher/releases)
+[版本说明](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.8) · [SHA256 校验文件](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.8/SHA256SUMS) · [所有版本](https://github.com/liuquanqing/claude-switcher/releases)
 
-> 本预览版使用 Developer ID 签名并通过 Apple 公证，仍可能需要正常的首次打开及钥匙串授权。[1.3.5 正式版](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.5)保留，签名状态以各版本说明为准。升级与卸载见[安装说明](docs/INSTALL.md)。
+> 本版使用 Developer ID 签名并通过 Apple 公证与装订，仍可能需要正常的首次打开及钥匙串授权。升级、路由脚本安装与卸载见[安装说明](docs/INSTALL.md)。
 
 ## 快速开始
 
-1. 下载并校验安装包。
-2. 将 `Claude Switcher Preview.app` 拖入“应用程序”，保留原版。
+1. 下载并校验安装包（或从 `1.3.7` / `1.3.8-rc.x` 应用内直接检查更新）。
+2. 将应用拖入“应用程序”；如同时保留原版，先做好备份再替换。
 3. 按 macOS 提示完成首次打开；系统及钥匙串授权仍由 macOS 管理，详见[安装说明](docs/INSTALL.md)。
-4. 添加账号，或切换到一个空账号后在 Claude 中完成登录。
+4. 添加账号，或切换到一个空账号后在 Claude 中完成登录；如需普通终端自动跟随切号，在菜单中启用「安装终端自动切换路由」。
 5. 如需后台保护，在设置中确认目标地区、代理方式和桌面范围。
 
 安装前建议只保留一个 Claude 账号管理器在运行。本版与原版 Claude Switcher 共享同一账号目录，不要同时切号。
@@ -155,9 +155,9 @@ English
 </details>
 
 <details>
-<summary><strong>为什么已经运行的 CLI 任务不一定立即换号？</strong></summary>
+<summary><strong>为什么已经运行的 CLI 任务不会中途跳号？</strong></summary>
 
-桌面切换不会改写默认 CLI 登录。专用命令只选择新启动会话的目录；手动同步默认登录时，已经启动的任务仍可能使用原身份。
+安装 PATH 路由脚本后，路由按次在启动 `claude` 时解析当前账号的独立目录；已经运行中的 CLI 进程及其派生的子 `claude` 进程会沿用原 `CLAUDE_CONFIG_DIR`，避免任务中途切号。已打开的终端在下次新运行 `claude` 时即刻生效。
 
 </details>
 
@@ -181,16 +181,17 @@ Claude Switcher 的定位是**切换门禁与周期性状态观察**，与系统
 
 网络检查、CLI 同步和会话复制都以可确认的边界为前提：
 
-- 默认 CLI 登录只在明确确认兼容同步时才会被改写。专用目录中的登录由官方 CLI 管理。
+- 每个订阅账号默认使用独立 `0700` 隔离目录并由官方 CLI 管理登录，不跨账号复制凭据；共享 `~/.claude` 配置项默认关闭，开启共享 `settings.json` 时同步经认证校验的 `0600` 快照。
 - API 或未知模式的桌面不会自动纳入订阅保护。
-- 会话复制面向已适配的桌面索引，不等同于完整云端聊天迁移。
+- 会话同步面向已适配的桌面本地索引，不等同于完整云端聊天迁移。
 - 后台守卫约每 10 秒检查一次，不能覆盖两次检查之间的全部变化。
 
 当前公开发布源码已通过：
 
-- Core 测试：176 项
-- 控制器隔离检查：147 项
-- release 构建与 ad-hoc 签名验证
+- Core 测试：367 项
+- 控制器隔离检查：608 项
+- Developer ID 发布边界校验：15 项
+- Developer ID 签名、Hardened Runtime、Apple 公证与 Gatekeeper 验证
 
 [查看完整验证范围](docs/VALIDATION.md) · [查看最新云端 CI](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml)
 
