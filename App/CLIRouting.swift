@@ -1,6 +1,11 @@
 import Foundation
 import Darwin
+import OSLog
 import SwitcherCore
+
+private enum CLIRouteLog {
+    static let logger = Logger(subsystem: "dev.claudeswitcher", category: "cli-route")
+}
 
 /// Directory routing: when the desktop account changes, Switcher writes a one-line file naming
 /// the current account's CLI directory. The PATH routing shim (`~/.local/share/claude-switcher-route/bin/claude`)
@@ -25,6 +30,27 @@ import SwitcherCore
     func reloadCLIRoutingPreferences() {
         guard !isDemo else { return }
         let home = FileManager.default.homeDirectoryForCurrentUser
+        do {
+            if try CLIRouteShim.migrateLegacyV1IfNeeded(home: home) {
+                CLIRouteLog.logger.notice("Migrated legacy v1 .zshenv CLAUDE_CONFIG_DIR block to v2 PATH routing shim")
+                if banner == nil {
+                    banner = "检测到旧版 ~/.zshenv 全局 CLAUDE_CONFIG_DIR，已自动迁移为按次路由脚本；请重启 Claude Desktop 使变更生效。"
+                }
+            } else {
+                do {
+                    if try CLIRouteShim.refreshShimIfInstalled(home: home) {
+                        CLIRouteLog.logger.notice("Refreshed installed v2 CLI routing shim to current version")
+                    }
+                } catch {
+                    CLIRouteLog.logger.error("Skipped refreshing CLI routing shim: \(error.localizedDescription, privacy: .private)")
+                }
+            }
+        } catch {
+            CLIRouteLog.logger.error("Failed to migrate legacy v1 .zshenv routing block: \(error.localizedDescription, privacy: .private)")
+            if banner == nil {
+                banner = "检测到旧版 ~/.zshenv 全局 CLAUDE_CONFIG_DIR（会影响 Claude Desktop），自动迁移失败：\(error.localizedDescription)"
+            }
+        }
         cliShimInstalled = CLIRouteShim.isInstalled(home: home)
         cliSharePreferences = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
         presentLegacySymlinksNoticeIfNeeded()
@@ -85,7 +111,7 @@ import SwitcherCore
         }
     }
 
-    func currentCLIRoute() -> CLIRoute.Resolution? {
+    func currentCLIRouteDetailed() -> Result<CLIRoute.DetailedResolution, CLIRoute.ResolutionFailure>? {
         guard protection.desktopScope == .subscription,
               let identity = active?.snapshot?.identity, identity.isComplete else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -110,10 +136,33 @@ import SwitcherCore
         }
         let isolatedMeta = isolatedDirectory.map { CLIRoute.ObservedMetadata.read(from: $0.appendingPathComponent(".claude.json")) } ?? .missing
         let defaultMeta = CLIRoute.ObservedMetadata.read(from: claudeJSON)
-        return CLIRoute.resolve(identity: identity, binding: binding, home: home,
-                                keyedIsolated: keyed, keyedExists: keyedExists,
-                                legacyIsolated: legacy, legacyExists: legacyExists,
-                                isolatedMetadata: isolatedMeta, defaultMetadata: defaultMeta)
+        return CLIRoute.resolveDetailed(identity: identity, binding: binding, home: home,
+                                        keyedIsolated: keyed, keyedExists: keyedExists,
+                                        legacyIsolated: legacy, legacyExists: legacyExists,
+                                        isolatedMetadata: isolatedMeta, defaultMetadata: defaultMeta)
+    }
+
+    func currentCLIRoute() -> CLIRoute.Resolution? {
+        try? currentCLIRouteDetailed()?.get().resolution
+    }
+
+    private func recordCLIRouteStatus(_ status: CLIRoute.RouteStatus) {
+        do {
+            try CLIRoute.writeStatus(status, in: protection.files.directory)
+        } catch {
+            CLIRouteLog.logger.error("Failed to persist CLI route diagnostic status: \(error.localizedDescription, privacy: .private)")
+        }
+        let signature = "\(status.state.rawValue)|\(status.directory ?? "")|\(status.reason ?? "")"
+        guard lastCLIRouteLogSignature != signature else { return }
+        lastCLIRouteLogSignature = signature
+        switch status.state {
+        case .active:
+            CLIRouteLog.logger.notice("CLI route active (pid=\(status.writerPID)): dir=\(status.directory ?? "default", privacy: .private)")
+        case .suspended:
+            CLIRouteLog.logger.notice("CLI route suspended (pid=\(status.writerPID)): reason=\(status.reason ?? "", privacy: .private)")
+        case .invalid:
+            CLIRouteLog.logger.notice("CLI route paused INVALID (pid=\(status.writerPID)): reason=\(status.reason ?? "", privacy: .private)")
+        }
     }
 
     private func writeRouteContents(_ contents: String) throws {
@@ -129,24 +178,63 @@ import SwitcherCore
     /// when `cli-bindings.json` exists (so the shim still fails closed with `rc=78` instead of
     /// seeing both files absent and falling back to default CLI). Returns `true` only when the
     /// stale route is confirmed neutralized.
+    /// Writes `INVALID` to `current-cli-dir` BEFORE recording diagnostic status; if writing fails,
+    /// ensures a fail-closed marker (`cli-bindings.json` or `current-cli-route-status.json`) is on
+    /// disk BEFORE unlinking any stale `current-cli-dir` so the shim still exits `rc=78` instead of
+    /// falling back to `~/.claude`. Returns `true` only when the stale route is confirmed neutralized.
     @discardableResult
-    private func publishInvalidRoute(_ reason: String) -> Bool {
+    private func publishInvalidRoute(_ reason: String,
+                                     state: CLIRoute.RouteStatus.State = .invalid,
+                                     directory: String? = nil,
+                                     expected: CLIIdentity? = nil,
+                                     observed: CLIIdentity? = nil) -> Bool {
         cliRouteError = reason
+        let status = CLIRoute.RouteStatus(state: state, reason: reason, directory: directory,
+                                          expected: expected, observed: observed)
+        let neutralized: Bool
+        var statusWritten = false
         do {
             try writeRouteContents(CLIRoute.invalidRouteSentinel)
-            return true
+            neutralized = true
         } catch {
             let bindingsURL = protection.files.directory.appendingPathComponent("cli-bindings.json")
             var bindingsInfo = stat()
-            guard Darwin.lstat(bindingsURL.path, &bindingsInfo) == 0 else { return false }
-            var info = stat()
-            if Darwin.lstat(cliRouteFile.path, &info) != 0 {
-                return errno == ENOENT
+            var hasFailClosedMarker = (Darwin.lstat(bindingsURL.path, &bindingsInfo) == 0)
+            if !hasFailClosedMarker {
+                // Establish the diagnostic status file as a fail-closed marker before unlinking stale route.
+                if (try? CLIRoute.writeStatus(status, in: protection.files.directory)) != nil {
+                    hasFailClosedMarker = true
+                    statusWritten = true
+                }
             }
-            let kind = info.st_mode & S_IFMT
-            guard kind == S_IFREG || kind == S_IFLNK else { return false }
-            return Darwin.unlink(cliRouteFile.path) == 0 || errno == ENOENT
+            if hasFailClosedMarker {
+                var info = stat()
+                if Darwin.lstat(cliRouteFile.path, &info) != 0 {
+                    neutralized = (errno == ENOENT)
+                } else {
+                    let kind = info.st_mode & S_IFMT
+                    neutralized = (kind == S_IFREG || kind == S_IFLNK)
+                        && (Darwin.unlink(cliRouteFile.path) == 0 || errno == ENOENT)
+                }
+            } else {
+                neutralized = false
+            }
         }
+        if neutralized {
+            if !statusWritten {
+                recordCLIRouteStatus(status)
+            } else {
+                let signature = "\(status.state.rawValue)|\(status.directory ?? "")|\(status.reason ?? "")"
+                if lastCLIRouteLogSignature != signature {
+                    lastCLIRouteLogSignature = signature
+                    CLIRouteLog.logger.notice("CLI route paused via fallback marker (pid=\(status.writerPID))")
+                }
+            }
+        } else {
+            cliRouteError = "无法写入或清除 CLI 路由文件，请检查目录权限：\(reason)"
+            CLIRouteLog.logger.error("Failed to neutralize stale CLI route file while pausing route")
+        }
+        return neutralized
     }
 
     /// Pauses CLI routing at the start of a desktop switch so no new `claude` process launches
@@ -155,11 +243,21 @@ import SwitcherCore
     func suspendCLIRouteForSwitch() -> Bool {
         guard cliRoutingEnabled else { return true }
         cliRouteSuspendedForSwitch = true
-        return publishInvalidRoute("桌面账号正在切换，CLI 路由暂时挂起。")
+        return publishInvalidRoute("桌面账号正在切换，CLI 路由暂时挂起。", state: .suspended)
     }
 
     func resumeCLIRouteAfterSwitch() {
         cliRouteSuspendedForSwitch = false
+    }
+
+    private func publishDefaultFallbackRoute(_ defaultContents: String) {
+        do {
+            try writeRouteContents(defaultContents)
+            cliRouteError = nil
+            recordCLIRouteStatus(CLIRoute.RouteStatus(state: .active, directory: defaultContents))
+        } catch {
+            publishInvalidRoute(error.localizedDescription, directory: defaultContents)
+        }
     }
 
     /// Validates, prepares, and atomically publishes the current account's CLI route.
@@ -177,22 +275,40 @@ import SwitcherCore
         let hasExistingRoute = FileManager.default.fileExists(atPath: cliRouteFile.path)
 
         guard protection.desktopScope == .subscription else {
-            cliRouteError = nil
             if protection.desktopScope == .api {
-                try? writeRouteContents(defaultContents)
+                publishDefaultFallbackRoute(defaultContents)
             } else if hasBindings || hasExistingRoute {
-                publishInvalidRoute("桌面模式尚未确认，已暂停 CLI 路由。")
+                publishInvalidRoute("桌面模式尚未确认（\(protection.desktopScope.rawValue)），已暂停 CLI 路由。")
+            } else {
+                cliRouteError = nil
             }
             return nil
         }
 
-        guard let resolved = currentCLIRoute(), let identity = active?.snapshot?.identity else {
+        let detailed = currentCLIRouteDetailed()
+        guard let identity = active?.snapshot?.identity, identity.isComplete, let detailed else {
             if hasBindings || hasExistingRoute {
-                publishInvalidRoute("当前桌面账号身份未确认或目录账号冲突，已暂停 CLI 路由。")
+                publishInvalidRoute("当前桌面账号身份未确认或绑定记录不可读，已暂停 CLI 路由。",
+                                    expected: active?.snapshot?.identity)
             } else {
-                cliRouteError = nil
-                try? writeRouteContents(defaultContents)
+                publishDefaultFallbackRoute(defaultContents)
             }
+            return nil
+        }
+
+        let resolved: CLIRoute.Resolution
+        let observedIdentity: CLIIdentity?
+        switch detailed {
+        case .success(let value):
+            resolved = value.resolution
+            observedIdentity = value.observedIdentity
+        case .failure(let conflict):
+            // Explicit directory conflict or unreadable metadata ALWAYS fails closed (never falls
+            // back to ~/.claude even on first run before cli-bindings.json exists).
+            publishInvalidRoute(conflict.localizedDescription,
+                                directory: conflict.directory.standardizedFileURL.path,
+                                expected: conflict.expectedIdentity ?? identity,
+                                observed: conflict.observedIdentity)
             return nil
         }
 
@@ -207,9 +323,14 @@ import SwitcherCore
             }
             try writeRouteContents(resolved.fileContents)
             cliRouteError = nil
+            recordCLIRouteStatus(CLIRoute.RouteStatus(state: .active, directory: resolved.fileContents,
+                                                      expected: identity, observed: observedIdentity))
             return resolved
         } catch {
-            publishInvalidRoute(error.localizedDescription)
+            publishInvalidRoute(error.localizedDescription,
+                                directory: resolved.fileContents,
+                                expected: identity,
+                                observed: observedIdentity)
             return nil
         }
     }

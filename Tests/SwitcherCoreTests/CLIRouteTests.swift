@@ -544,4 +544,284 @@ final class CLIRouteTests: XCTestCase {
         XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: dirA.appendingPathComponent("settings.json").path),
                        "../../.claude/settings.json")
     }
+
+    func testResolveDetailedReportsIdentityConflictAndUnreadableMetadata() throws {
+        let home = URL(fileURLWithPath: "/Users/example")
+        let keyedA = try CLIBinding.directory(for: .isolated, identity: a, home: home)
+        let bindingA = CLIBinding(identity: a, choice: .isolated, directory: keyedA)
+
+        // Bound directory polluted with Account B's oauthAccount -> structured identity conflict
+        let conflict = CLIRoute.resolveDetailed(identity: a, binding: bindingA, home: home,
+                                                keyedIsolated: keyedA, keyedExists: true,
+                                                legacyIsolated: nil, legacyExists: false,
+                                                isolatedMetadata: .identity(b), defaultMetadata: .missing)
+        switch conflict {
+        case .failure(.identityConflict(let dir, let expected, let observed)):
+            XCTAssertEqual(dir, keyedA)
+            XCTAssertEqual(expected, a)
+            XCTAssertEqual(observed, b)
+            let desc = CLIRoute.ResolutionFailure.identityConflict(directory: dir, expected: expected, observed: observed).localizedDescription
+            XCTAssertTrue(desc.contains("a@example.test"), desc)
+            XCTAssertTrue(desc.contains("b@example.test"), desc)
+            XCTAssertTrue(desc.contains(keyedA.lastPathComponent), desc)
+        default:
+            XCTFail("Expected identityConflict failure, got \(conflict)")
+        }
+
+        // Same account ID but different organization ID -> reports organization mismatch clearly
+        let sameAccountOtherOrg = CLIIdentity(accountID: a.accountID, organizationID: "org-other", email: a.email)
+        let orgConflict = CLIRoute.resolveDetailed(identity: a, binding: bindingA, home: home,
+                                                   keyedIsolated: keyedA, keyedExists: true,
+                                                   legacyIsolated: nil, legacyExists: false,
+                                                   isolatedMetadata: .identity(sameAccountOtherOrg), defaultMetadata: .missing)
+        if case .failure(let failure) = orgConflict {
+            XCTAssertTrue(failure.localizedDescription.contains("org-other"), failure.localizedDescription)
+            XCTAssertTrue(failure.localizedDescription.contains("org-a"), failure.localizedDescription)
+        } else {
+            XCTFail("Expected org conflict failure, got \(orgConflict)")
+        }
+
+        // Unreadable .claude.json -> structured unreadableMetadata failure
+        let unreadable = CLIRoute.resolveDetailed(identity: a, binding: bindingA, home: home,
+                                                  keyedIsolated: keyedA, keyedExists: true,
+                                                  legacyIsolated: nil, legacyExists: false,
+                                                  isolatedMetadata: .unreadable, defaultMetadata: .missing)
+        XCTAssertEqual(unreadable, .failure(.unreadableMetadata(directory: keyedA)))
+
+        // Missing metadata -> success with observedIdentity == nil (truthful diagnostic)
+        let missingMeta = CLIRoute.resolveDetailed(identity: a, binding: bindingA, home: home,
+                                                   keyedIsolated: keyedA, keyedExists: true,
+                                                   legacyIsolated: nil, legacyExists: false,
+                                                   isolatedMetadata: .missing, defaultMetadata: .missing)
+        XCTAssertEqual(missingMeta, .success(CLIRoute.DetailedResolution(
+            resolution: CLIRoute.Resolution(choice: .isolated, directory: keyedA),
+            observedIdentity: nil
+        )))
+
+        // Matching identity -> success carrying observedIdentity == a
+        let matched = CLIRoute.resolveDetailed(identity: a, binding: bindingA, home: home,
+                                               keyedIsolated: keyedA, keyedExists: true,
+                                               legacyIsolated: nil, legacyExists: false,
+                                               isolatedMetadata: .identity(a), defaultMetadata: .missing)
+        XCTAssertEqual(matched, .success(CLIRoute.DetailedResolution(
+            resolution: CLIRoute.Resolution(choice: .isolated, directory: keyedA),
+            observedIdentity: a
+        )))
+    }
+
+    func testRouteStatusReceiptAndShimReasonReportingAndUninstallCleanup() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("cliroute-diag-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempHome) }
+        let support = tempHome.appendingPathComponent("Library/Application Support/ClaudeSwitcher", isDirectory: true)
+        try fm.createDirectory(at: support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        _ = Darwin.chmod(support.path, 0o700)
+
+        let fakeBin = tempHome.appendingPathComponent(".local/bin", isDirectory: true)
+        try fm.createDirectory(at: fakeBin, withIntermediateDirectories: true)
+        let fakeClaude = fakeBin.appendingPathComponent("claude")
+        try Data("#!/bin/sh\necho OK\n".utf8).write(to: fakeClaude)
+        _ = Darwin.chmod(fakeClaude.path, 0o755)
+
+        try CLIRouteShim.install(home: tempHome, environment: [:])
+        let routeFile = support.appendingPathComponent("current-cli-dir")
+        let statusFile = support.appendingPathComponent(CLIRoute.statusFilename)
+        let reasonFile = support.appendingPathComponent(CLIRoute.reasonFilename)
+        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+
+        // Write invalid diagnostic status with embedded newline, ESC C0, and U+009B C1 control chars (must sanitize all)
+        let invalidStatus = CLIRoute.RouteStatus(
+            state: .invalid,
+            reason: "目录 4f03b275 登录冲突\n\u{001B}[31m\u{009B}请核对账号",
+            directory: "/Users/example/.claude-switcher-cli/4f03b275",
+            expected: a,
+            observed: b,
+            writerPID: 59031,
+            writerApp: "dev.claudeswitcher.candidate"
+        )
+        try CLIRoute.writeStatus(invalidStatus, in: support)
+
+        let statusAttr = try fm.attributesOfItem(atPath: statusFile.path)
+        XCTAssertEqual((statusAttr[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        let decodedInvalid = try JSONDecoder().decode(CLIRoute.RouteStatus.self, from: Data(contentsOf: statusFile))
+        XCTAssertEqual(decodedInvalid.expectedOrganizationID, "org-a")
+        XCTAssertEqual(decodedInvalid.observedOrganizationID, "org-b")
+        let reasonText = try String(contentsOf: reasonFile, encoding: .utf8)
+        XCTAssertFalse(reasonText.contains("\n"))
+        XCTAssertFalse(reasonText.contains("\u{001B}"))
+        XCTAssertFalse(reasonText.contains("\u{009B}"))
+        XCTAssertTrue(reasonText.contains("pid=59031"), reasonText)
+        XCTAssertTrue(reasonText.contains("4f03b275"), reasonText)
+
+        // Idempotent semantic re-write must not replace verified 0600 status file inode
+        var firstStat = stat()
+        XCTAssertEqual(Darwin.lstat(statusFile.path, &firstStat), 0)
+        try CLIRoute.writeStatus(invalidStatus, in: support)
+        var secondStat = stat()
+        XCTAssertEqual(Darwin.lstat(statusFile.path, &secondStat), 0)
+        XCTAssertEqual(firstStat.st_ino, secondStat.st_ino)
+
+        // Loose 0644 status file MUST NOT bypass writeStatus dedup (must be replaced with 0600)
+        _ = Darwin.chmod(statusFile.path, 0o644)
+        try CLIRoute.writeStatus(invalidStatus, in: support)
+        let hardenedAttr = try fm.attributesOfItem(atPath: statusFile.path)
+        XCTAssertEqual((hardenedAttr[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        // FIFO at status file must never block writeStatus (replaced cleanly with 0600 regular file)
+        try fm.removeItem(at: statusFile)
+        XCTAssertEqual(Darwin.mkfifo(statusFile.path, 0o600), 0)
+        try CLIRoute.writeStatus(invalidStatus, in: support)
+        var fifoAfter = stat()
+        XCTAssertEqual(Darwin.lstat(statusFile.path, &fifoAfter), 0)
+        XCTAssertEqual(fifoAfter.st_mode & S_IFMT, S_IFREG)
+
+        func runShim(locale: String) throws -> (Int32, String) {
+            let p = Process()
+            p.executableURL = CLIRouteShim.shimURL(home: tempHome)
+            p.environment = [
+                "HOME": tempHome.path,
+                "PATH": "/usr/bin:/bin",
+                "LC_ALL": locale,
+                "CLAUDE_SWITCHER_SUPPORT_DIR": support.path,
+                "CLAUDE_SWITCHER_REAL_BIN": fakeClaude.path,
+            ]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            try p.run()
+            p.waitUntilExit()
+            return (p.terminationStatus, String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }
+
+        // Shim must surface exact reason, writer PID, and status JSON path on rc=78, stripping C1 bytes too
+        try Data("中文\u{001B}[31m\u{009B}pid=59031\n".utf8).write(to: reasonFile)
+        _ = Darwin.chmod(reasonFile.path, 0o600)
+        for loc in ["C", "en_US.UTF-8", "zh_CN.UTF-8"] {
+            let (rc, out) = try runShim(locale: loc)
+            XCTAssertEqual(rc, 78, "locale=\(loc) out=\(out)")
+            XCTAssertTrue(out.contains("pid=59031"), "locale=\(loc) out=\(out)")
+            XCTAssertFalse(out.contains("\u{001B}"), "locale=\(loc) out=\(out)")
+            XCTAssertFalse(out.contains("\u{009B}"), "locale=\(loc) out=\(out)")
+            XCTAssertTrue(out.contains(CLIRoute.statusFilename), "locale=\(loc) out=\(out)")
+        }
+
+        // Missing route file while status file exists (even without cli-bindings.json) MUST fail closed (rc=78)
+        try fm.removeItem(at: routeFile)
+        let (rcMissingWithStatus, outMissingWithStatus) = try runShim(locale: "en_US.UTF-8")
+        XCTAssertEqual(rcMissingWithStatus, 78, outMissingWithStatus)
+        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+
+        // Loose-permission (0644) reason file must be ignored by shim (falls back to generic message)
+        _ = Darwin.chmod(reasonFile.path, 0o644)
+        let (rcLoose, outLoose) = try runShim(locale: "en_US.UTF-8")
+        XCTAssertEqual(rcLoose, 78)
+        XCTAssertFalse(outLoose.contains("pid=59031"), outLoose)
+        XCTAssertTrue(outLoose.contains("当前 CLI 路由准备未完成或已失效"), outLoose)
+
+        // Symlinked reason file pointing to a unique first-line secret must be ignored safely
+        let secretTarget = tempHome.appendingPathComponent("secret-first-line.txt")
+        try Data("UNIQUE_SYMLINK_SECRET_LINE\n".utf8).write(to: secretTarget)
+        _ = Darwin.chmod(secretTarget.path, 0o600)
+        try fm.removeItem(at: reasonFile)
+        try fm.createSymbolicLink(atPath: reasonFile.path, withDestinationPath: secretTarget.path)
+        let (rcSym, outSym) = try runShim(locale: "en_US.UTF-8")
+        XCTAssertEqual(rcSym, 78)
+        XCTAssertFalse(outSym.contains("UNIQUE_SYMLINK_SECRET_LINE"), outSym)
+        XCTAssertTrue(outSym.contains("当前 CLI 路由准备未完成或已失效"), outSym)
+        try fm.removeItem(at: reasonFile)
+
+        // Transitioning back to active removes reason file and records active status
+        try CLIRoute.writeStatus(invalidStatus, in: support)
+        XCTAssertTrue(fm.fileExists(atPath: reasonFile.path))
+        let activeStatus = CLIRoute.RouteStatus(state: .active, directory: "/Users/example/.claude", writerPID: 59031)
+        try CLIRoute.writeStatus(activeStatus, in: support)
+        XCTAssertFalse(fm.fileExists(atPath: reasonFile.path))
+        let decoded = try JSONDecoder().decode(CLIRoute.RouteStatus.self, from: Data(contentsOf: statusFile))
+        XCTAssertEqual(decoded.state, .active)
+
+        // Uninstall removes route file + both diagnostic files
+        try CLIRoute.writeStatus(invalidStatus, in: support)
+        try CLIRouteShim.uninstall(home: tempHome, supportDirectory: support, environment: [:])
+        XCTAssertFalse(fm.fileExists(atPath: routeFile.path))
+        XCTAssertFalse(fm.fileExists(atPath: reasonFile.path))
+        XCTAssertFalse(fm.fileExists(atPath: statusFile.path))
+
+        // Core uninstall must still succeed cleanly even if auxiliary reason path is an unexpected directory
+        try CLIRouteShim.install(home: tempHome, environment: [:])
+        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+        try fm.createDirectory(at: reasonFile, withIntermediateDirectories: true)
+        try CLIRouteShim.uninstall(home: tempHome, supportDirectory: support, environment: [:])
+        XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
+        XCTAssertFalse(fm.fileExists(atPath: routeFile.path))
+        XCTAssertTrue(fm.fileExists(atPath: reasonFile.path))
+    }
+
+    func testLegacyV1ZshenvAutoMigrationAndShimRefreshSafety() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("clishim-migrate-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempHome) }
+        try fm.createDirectory(at: tempHome, withIntermediateDirectories: true)
+
+        let zshenv = tempHome.appendingPathComponent(".zshenv")
+
+        // Non-UTF-8 .zshenv must throw during migration instead of silently returning false
+        try Data([0xFF, 0xFE, 0x61]).write(to: zshenv)
+        XCTAssertThrowsError(try CLIRouteShim.migrateLegacyV1IfNeeded(home: tempHome, environment: [:]))
+
+        let legacyV1 = """
+        export MY_CUSTOM_VAR=keep_me
+        # >>> Claude Switcher CLI routing (delete this block to undo) >>>
+        if [[ -z "${CLAUDE_CONFIG_DIR-}" && -r "$HOME/Library/Application Support/ClaudeSwitcher/current-cli-dir" ]]; then
+          export CLAUDE_CONFIG_DIR="/tmp/old"
+        fi
+        # <<< Claude Switcher CLI routing <<<
+        """
+        try Data(legacyV1.utf8).write(to: zshenv)
+
+        // Detects v1 legacy block before migration
+        XCTAssertTrue(CLIRouteShim.hasLegacyV1Block(home: tempHome, environment: [:]))
+        XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
+
+        // Auto-migration replaces v1 with v2 PATH shim and preserves user lines
+        XCTAssertTrue(try CLIRouteShim.migrateLegacyV1IfNeeded(home: tempHome, environment: [:]))
+        XCTAssertFalse(CLIRouteShim.hasLegacyV1Block(home: tempHome, environment: [:]))
+        XCTAssertTrue(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
+        XCTAssertFalse(try CLIRouteShim.migrateLegacyV1IfNeeded(home: tempHome, environment: [:]))
+
+        let migratedZsh = try String(contentsOf: zshenv, encoding: .utf8)
+        XCTAssertTrue(migratedZsh.contains("export MY_CUSTOM_VAR=keep_me"), migratedZsh)
+        XCTAssertFalse(migratedZsh.contains("export CLAUDE_CONFIG_DIR="), migratedZsh)
+        XCTAssertTrue(migratedZsh.contains(CLIRouteShim.v2StartMarker), migratedZsh)
+
+        // Existing v2 shim refresh updates older Switcher shim atomically and is idempotent
+        let shim = CLIRouteShim.shimURL(home: tempHome)
+        try Data("#!/bin/sh\n\(CLIRouteShim.shimSignatureHeader)\necho old-shim\n".utf8).write(to: shim)
+        _ = Darwin.chmod(shim.path, 0o755)
+        XCTAssertTrue(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+        XCTAssertEqual(try Data(contentsOf: shim), Data(CLIRouteShim.scriptSource.utf8))
+        XCTAssertFalse(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+
+        // Foreign (non-Switcher) binary must be rejected by isInstalled, refresh, install, and uninstall
+        let foreignBinary = Data("#!/bin/sh\necho native-claude\n".utf8)
+        try foreignBinary.write(to: shim)
+        _ = Darwin.chmod(shim.path, 0o755)
+        XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
+        XCTAssertThrowsError(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+        XCTAssertThrowsError(try CLIRouteShim.install(home: tempHome, environment: [:]))
+        XCTAssertThrowsError(try CLIRouteShim.uninstall(home: tempHome, environment: [:]))
+        XCTAssertEqual(try Data(contentsOf: shim), foreignBinary)
+
+        // Refresh and isInstalled must REFUSE a symlinked bin directory pointing at a real bin dir
+        let realNativeDir = tempHome.appendingPathComponent("real-bin", isDirectory: true)
+        try fm.createDirectory(at: realNativeDir, withIntermediateDirectories: true)
+        let nativeClaude = realNativeDir.appendingPathComponent("claude")
+        try foreignBinary.write(to: nativeClaude)
+        _ = Darwin.chmod(nativeClaude.path, 0o755)
+        let binDir = CLIRouteShim.binDirectory(home: tempHome)
+        try fm.removeItem(at: binDir)
+        try fm.createSymbolicLink(atPath: binDir.path, withDestinationPath: realNativeDir.path)
+        XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
+        XCTAssertThrowsError(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+        XCTAssertEqual(try Data(contentsOf: nativeClaude), foreignBinary)
+    }
 }

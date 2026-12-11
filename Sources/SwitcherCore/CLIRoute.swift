@@ -9,8 +9,212 @@ public enum CLIRoute {
     /// Sentinel written to `current-cli-dir` when route validation or preparation fails so the
     /// PATH shim rejects launches (`rc=78`) instead of falling back to a stale or default directory.
     public static let invalidRouteSentinel = "INVALID"
+    public static let statusFilename = "current-cli-route-status.json"
+    public static let reasonFilename = "current-cli-dir-reason"
     static let managedSettingsMarkerName = ".claude-switcher-managed-settings.sha256"
     static let managedLinksMarkerName = ".claude-switcher-managed-links.json"
+
+    /// Structured diagnostic receipt written alongside `current-cli-dir` so operators and the
+    /// PATH routing shim can immediately see WHO paused routing and WHY (non-secret metadata only).
+    public struct RouteStatus: Codable, Equatable, Sendable {
+        public enum State: String, Codable, Equatable, Sendable {
+            case active
+            case invalid
+            case suspended
+        }
+
+        public let state: State
+        public let reason: String?
+        public let directory: String?
+        public let expectedAccountID: String?
+        public let expectedOrganizationID: String?
+        public let expectedEmail: String?
+        public let observedAccountID: String?
+        public let observedOrganizationID: String?
+        public let observedEmail: String?
+        public let writerPID: Int32
+        public let writerApp: String?
+        public let updatedAt: String
+
+        public init(state: State, reason: String? = nil, directory: String? = nil,
+                    expected: CLIIdentity? = nil, observed: CLIIdentity? = nil,
+                    writerPID: Int32 = ProcessInfo.processInfo.processIdentifier,
+                    writerApp: String? = Bundle.main.bundleIdentifier,
+                    updatedAt: Date = Date()) {
+            self.state = state
+            self.reason = reason
+            self.directory = directory
+            self.expectedAccountID = expected?.accountID
+            self.expectedOrganizationID = expected?.organizationID
+            self.expectedEmail = expected?.email
+            self.observedAccountID = observed?.accountID
+            self.observedOrganizationID = observed?.organizationID
+            self.observedEmail = observed?.email
+            self.writerPID = writerPID
+            self.writerApp = writerApp
+            self.updatedAt = ISO8601DateFormatter().string(from: updatedAt)
+        }
+
+        public func semanticallyEqual(to other: RouteStatus) -> Bool {
+            state == other.state
+                && reason == other.reason
+                && directory == other.directory
+                && expectedAccountID == other.expectedAccountID
+                && expectedOrganizationID == other.expectedOrganizationID
+                && expectedEmail == other.expectedEmail
+                && observedAccountID == other.observedAccountID
+                && observedOrganizationID == other.observedOrganizationID
+                && observedEmail == other.observedEmail
+                && writerPID == other.writerPID
+                && writerApp == other.writerApp
+        }
+
+        /// Single sanitized plain-text line read by the POSIX `/bin/sh` shim on `rc=78`.
+        /// Strips all ASCII C0 (`0x00...0x1F`, `0x7F`) and Unicode C1 (`U+0080...U+009F`) control characters.
+        public static func singleLineReason(for status: RouteStatus) -> String? {
+            guard status.state != .active else { return nil }
+            let raw = status.reason ?? "当前 CLI 路由已暂停"
+            let sanitizedScalars = raw.unicodeScalars.map { scalar -> UnicodeScalar in
+                if scalar.value < 0x20 || scalar.value == 0x7F || (scalar.value >= 0x80 && scalar.value <= 0x9F) {
+                    return UnicodeScalar(0x20)!
+                }
+                return scalar
+            }
+            let sanitized = String(String.UnicodeScalarView(sanitizedScalars))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let bounded = sanitized.count > 240 ? String(sanitized.prefix(240)) + "…" : sanitized
+            let appLabel = (status.writerApp ?? "ClaudeSwitcher").unicodeScalars
+                .filter { $0.value >= 0x20 && $0.value != 0x7F && !($0.value >= 0x80 && $0.value <= 0x9F) }
+                .map(Character.init)
+            let safeApp = String(appLabel).isEmpty ? "ClaudeSwitcher" : String(appLabel)
+            return "\(bounded) [writer=\(safeApp) pid=\(status.writerPID)]"
+        }
+    }
+
+    /// Detailed conflict reason when `resolveDetailed(...)` refuses to publish a route.
+    public enum ResolutionFailure: Error, LocalizedError, Equatable, Sendable {
+        case identityConflict(directory: URL, expected: CLIIdentity, observed: CLIIdentity)
+        case unreadableMetadata(directory: URL)
+
+        public var directory: URL {
+            switch self {
+            case .identityConflict(let directory, _, _), .unreadableMetadata(let directory):
+                return directory
+            }
+        }
+
+        public var expectedIdentity: CLIIdentity? {
+            if case .identityConflict(_, let expected, _) = self { return expected }
+            return nil
+        }
+
+        public var observedIdentity: CLIIdentity? {
+            if case .identityConflict(_, _, let observed) = self { return observed }
+            return nil
+        }
+
+        public var errorDescription: String? {
+            switch self {
+            case .identityConflict(let directory, let expected, let observed):
+                let dirLabel = directory.lastPathComponent == ".claude" ? "~/.claude" : directory.lastPathComponent
+                let sameAccountDiffOrg = expected.accountID != nil
+                    && expected.accountID == observed.accountID
+                    && expected.organizationID != observed.organizationID
+                if sameAccountDiffOrg {
+                    let expectedOrg = expected.organizationID ?? "unknown"
+                    let observedOrg = observed.organizationID ?? "unknown"
+                    return "目录 \(dirLabel) 内的 .claude.json 组织为 \(observedOrg)，与当前桌面组织 \(expectedOrg) 不一致，已暂停 CLI 路由。"
+                }
+                let expectedLabel = expected.email ?? expected.accountID ?? "unknown"
+                let observedLabel = observed.email ?? observed.accountID ?? "unknown"
+                return "目录 \(dirLabel) 内的 .claude.json 登录为 \(observedLabel)，与当前桌面账号 \(expectedLabel) 不一致，已暂停 CLI 路由。"
+            case .unreadableMetadata(let directory):
+                let dirLabel = directory.lastPathComponent == ".claude" ? "~/.claude" : directory.lastPathComponent
+                return "目录 \(dirLabel) 内的 .claude.json 无法解析，已暂停 CLI 路由。"
+            }
+        }
+    }
+
+    /// Detailed resolution outcome carrying the locally observed identity (if present) alongside
+    /// the resolved route so diagnostic receipts stay truthful when metadata is absent.
+    public struct DetailedResolution: Equatable, Sendable {
+        public let resolution: Resolution
+        public let observedIdentity: CLIIdentity?
+        public init(resolution: Resolution, observedIdentity: CLIIdentity?) {
+            self.resolution = resolution
+            self.observedIdentity = observedIdentity
+        }
+    }
+
+    /// Reads an existing `0600` user-owned regular file via `openat(O_NOFOLLOW | O_NONBLOCK)` with a strict size cap.
+    /// Returns `nil` if absent, symlinked, FIFO/special, wrong mode/owner, or oversized so dedup never blocks or preserves unsafe files.
+    private static func readVerifiedPrivateFileAt(dirFD: Int32, name: String, maxBytes: Int) -> Data? {
+        let fd = Darwin.openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              (info.st_mode & 0o777) == 0o600,
+              info.st_size >= 0,
+              info.st_size <= off_t(maxBytes) else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        return try? handle.read(upToCount: maxBytes + 1).flatMap { $0.count <= maxBytes ? $0 : nil }
+    }
+
+    /// Writes `current-cli-route-status.json` (0600) and maintains `current-cli-dir-reason` (0600
+    /// single-line summary while paused/invalid, removed when active). Uses a pinned directory fd
+    /// and verifies type/owner/0600/size before skipping rewrites so dedup never preserves symlinks
+    /// or loose-permission files.
+    public static func writeStatus(_ status: RouteStatus, in supportDirectory: URL) throws {
+        let dirFD = try openOrCreatePrivateDirectory(path: supportDirectory.standardizedFileURL.path,
+                                                     label: "Switcher 数据目录")
+        defer { Darwin.close(dirFD) }
+
+        let existing: RouteStatus? = readVerifiedPrivateFileAt(dirFD: dirFD, name: statusFilename, maxBytes: 16_384)
+            .flatMap { try? JSONDecoder().decode(RouteStatus.self, from: $0) }
+        let expectedReason = RouteStatus.singleLineReason(for: status)
+        let currentReason = readVerifiedPrivateFileAt(dirFD: dirFD, name: reasonFilename, maxBytes: 4_096)
+            .flatMap { String(data: $0, encoding: .utf8) }
+
+        if let existing, existing.semanticallyEqual(to: status) {
+            if let expectedReason {
+                if currentReason != expectedReason {
+                    try writePrivateFileAt(dirFD: dirFD, name: reasonFilename, data: Data(expectedReason.utf8))
+                }
+            } else {
+                try unlinkRegularOrSymlinkAt(dirFD: dirFD, name: reasonFilename, label: "CLI 路由原因文件")
+            }
+            return
+        }
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(status)
+        try writePrivateFileAt(dirFD: dirFD, name: statusFilename, data: data)
+
+        if let expectedReason {
+            try writePrivateFileAt(dirFD: dirFD, name: reasonFilename, data: Data(expectedReason.utf8))
+        } else {
+            try unlinkRegularOrSymlinkAt(dirFD: dirFD, name: reasonFilename, label: "CLI 路由原因文件")
+        }
+    }
+
+    private static func unlinkRegularOrSymlinkAt(dirFD: Int32, name: String, label: String) throws {
+        var info = stat()
+        if Darwin.fstatat(dirFD, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return }
+            throw SafetyError("无法检查\(label)状态。")
+        }
+        let kind = info.st_mode & S_IFMT
+        guard kind == S_IFREG || kind == S_IFLNK else {
+            throw SafetyError("\(label)不是普通文件，无法清理。")
+        }
+        if Darwin.unlinkat(dirFD, name, 0) != 0 && errno != ENOENT {
+            throw SafetyError("无法清理\(label)。")
+        }
+    }
 
     public struct Resolution: Equatable, Sendable {
         public let choice: CLIBindingChoice
@@ -626,53 +830,75 @@ public enum CLIRoute {
         }
     }
 
-    /// Pure resolution from local, non-secret observations.
-    /// Returns `nil` (fail closed) on identity conflict or unreadable metadata in a bound/keyed directory.
-    public static func resolve(identity: CLIIdentity, binding: CLIBinding?, home: URL,
-                               keyedIsolated: URL, keyedExists: Bool,
-                               legacyIsolated: URL?, legacyExists: Bool,
-                               isolatedMetadata: ObservedMetadata, defaultMetadata: ObservedMetadata) -> Resolution? {
+    /// Pure resolution from local, non-secret observations, returning both the resolved route and
+    /// any locally observed identity (or a structured conflict reason when validation fails closed).
+    public static func resolveDetailed(identity: CLIIdentity, binding: CLIBinding?, home: URL,
+                                       keyedIsolated: URL, keyedExists: Bool,
+                                       legacyIsolated: URL?, legacyExists: Bool,
+                                       isolatedMetadata: ObservedMetadata,
+                                       defaultMetadata: ObservedMetadata) -> Result<DetailedResolution, ResolutionFailure> {
         let defaultDirectory = home.appendingPathComponent(".claude", isDirectory: true)
         if let binding, binding.identity.samePrincipal(as: identity) {
+            let targetDir = binding.choice == .defaultLogin ? defaultDirectory : binding.directory
             let observed = binding.choice == .defaultLogin ? defaultMetadata : isolatedMetadata
             switch observed {
             case .missing:
-                return Resolution(choice: binding.choice,
-                                  directory: binding.choice == .defaultLogin ? defaultDirectory : binding.directory)
+                return .success(DetailedResolution(resolution: Resolution(choice: binding.choice, directory: targetDir),
+                                                   observedIdentity: nil))
             case .identity(let current) where current.samePrincipal(as: identity):
-                return Resolution(choice: binding.choice,
-                                  directory: binding.choice == .defaultLogin ? defaultDirectory : binding.directory)
-            case .identity, .unreadable:
-                return nil
+                return .success(DetailedResolution(resolution: Resolution(choice: binding.choice, directory: targetDir),
+                                                   observedIdentity: current))
+            case .identity(let current):
+                return .failure(.identityConflict(directory: targetDir, expected: identity, observed: current))
+            case .unreadable:
+                return .failure(.unreadableMetadata(directory: targetDir))
             }
         }
 
         if keyedExists {
             switch isolatedMetadata {
             case .identity(let current) where current.samePrincipal(as: identity):
-                return Resolution(choice: .isolated, directory: keyedIsolated)
-            case .identity, .unreadable:
-                return nil
+                return .success(DetailedResolution(resolution: Resolution(choice: .isolated, directory: keyedIsolated),
+                                                   observedIdentity: current))
+            case .identity(let current):
+                return .failure(.identityConflict(directory: keyedIsolated, expected: identity, observed: current))
+            case .unreadable:
+                return .failure(.unreadableMetadata(directory: keyedIsolated))
             case .missing:
                 break
             }
         } else if legacyExists, let legacyIsolated {
             if case .identity(let current) = isolatedMetadata, current.samePrincipal(as: identity) {
-                return Resolution(choice: .isolated, directory: legacyIsolated)
+                return .success(DetailedResolution(resolution: Resolution(choice: .isolated, directory: legacyIsolated),
+                                                   observedIdentity: current))
             }
         }
 
         switch defaultMetadata {
         case .identity(let current) where current.samePrincipal(as: identity):
-            return Resolution(choice: .defaultLogin, directory: defaultDirectory)
+            return .success(DetailedResolution(resolution: Resolution(choice: .defaultLogin, directory: defaultDirectory),
+                                               observedIdentity: current))
         case .unreadable:
-            return nil
+            return .failure(.unreadableMetadata(directory: defaultDirectory))
         case .missing, .identity:
             break
         }
 
         let reusableLegacy: URL? = (!keyedExists && legacyExists && isolatedMetadata == .missing) ? legacyIsolated : nil
-        return Resolution(choice: .isolated, directory: reusableLegacy ?? keyedIsolated)
+        return .success(DetailedResolution(resolution: Resolution(choice: .isolated, directory: reusableLegacy ?? keyedIsolated),
+                                           observedIdentity: nil))
+    }
+
+    /// Pure resolution from local, non-secret observations.
+    /// Returns `nil` (fail closed) on identity conflict or unreadable metadata in a bound/keyed directory.
+    public static func resolve(identity: CLIIdentity, binding: CLIBinding?, home: URL,
+                               keyedIsolated: URL, keyedExists: Bool,
+                               legacyIsolated: URL?, legacyExists: Bool,
+                               isolatedMetadata: ObservedMetadata, defaultMetadata: ObservedMetadata) -> Resolution? {
+        try? resolveDetailed(identity: identity, binding: binding, home: home,
+                             keyedIsolated: keyedIsolated, keyedExists: keyedExists,
+                             legacyIsolated: legacyIsolated, legacyExists: legacyExists,
+                             isolatedMetadata: isolatedMetadata, defaultMetadata: defaultMetadata).get().resolution
     }
 
     /// Backward-compatible overload for callers passing optional `CLIIdentity?`.

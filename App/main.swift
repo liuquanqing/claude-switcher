@@ -248,6 +248,8 @@ final class Store: ObservableObject {
     @Published var cliRouteError: String?
     /// True while a desktop profile switch is in flight so concurrent actions cannot republish the outgoing route.
     var cliRouteSuspendedForSwitch = false
+    /// Deduplicates OSLog notices across periodic 60s route checks so only real transitions log.
+    var lastCLIRouteLogSignature: String?
     /// Whether the PATH routing shim (`~/.local/share/claude-switcher-route/bin/claude`) is installed.
     @Published var cliShimInstalled = false
     /// Opt-in same-person multi-account sharing preferences (default: disabled / zero sharing).
