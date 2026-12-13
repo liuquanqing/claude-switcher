@@ -225,7 +225,7 @@ struct Header: View {
     //
     // One control carries both the process state and the action. The action always goes through
     // `openClaude` (Store.openProtectedClaude → network gate first); the running label is never a
-    // shortcut around the gate or around the takeover confirmation.
+    // shortcut around the gate or around the explicit desktop protection action.
 
     private var running: Bool { store.claudeRunning }
     private var controlLocked: Bool { store.busy != nil || store.statusRefreshInProgress || protection.working }

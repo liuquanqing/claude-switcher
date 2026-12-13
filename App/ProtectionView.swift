@@ -47,7 +47,6 @@ struct TerminalProtectionCard: View {
     @ObservedObject var controller: ProtectionController
     @Environment(\.appLanguage) private var language
     let busy: Bool
-    @State private var confirmProtectCurrentDesktop = false
     @State private var showSettings = false
     @State private var settingsHover = false
     @State private var guardRowHover = false
@@ -608,20 +607,6 @@ struct TerminalProtectionCard: View {
                 resultsExpanded = true
             }
         }
-        .onChange(of: store.updating) { updating in
-            if updating { confirmProtectCurrentDesktop = false }
-        }
-        .confirmationDialog(t("protection.takeoverTitle"), isPresented: $confirmProtectCurrentDesktop,
-                            titleVisibility: .visible) {
-            Button(t("protection.takeoverAction")) {
-                // Re-validate at confirm time; the desktop, network or guard may have changed meanwhile.
-                guard offerDesktopProtection, !operationLocked else { return }
-                Task { await controller.protectCurrentDesktop() }
-            }
-            Button(t("common.cancel"), role: .cancel) {}
-        } message: {
-            Text(t("protection.takeoverBody"))
-        }
     }
 
     /// V5: one line shared by desktop and terminal. Normal states are quiet; a problem tints the
@@ -639,7 +624,9 @@ struct TerminalProtectionCard: View {
                             .lineLimit(1).fixedSize()
                         if statusColor != .good, !guardReason.isEmpty {
                             Text(guardReason).font(.system(size: 11)).foregroundColor(.sub)
-                                .lineLimit(1).truncationMode(.tail).layoutPriority(-1)
+                                .lineLimit(offerDesktopProtection ? 2 : 1)
+                                .fixedSize(horizontal: false, vertical: offerDesktopProtection)
+                                .truncationMode(.tail).layoutPriority(-1)
                                 .padding(.leading, 2)
                         }
                         if statusColor == .good, let exit {
@@ -670,11 +657,12 @@ struct TerminalProtectionCard: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(operationLocked || controller.working)
-                    .opacity(operationLocked || controller.working ? 0.5 : 1)
+                    .disabled(operationLocked || controller.working || (offerDesktopProtection && controller.checking))
+                    .opacity(operationLocked || controller.working || (offerDesktopProtection && controller.checking) ? 0.5 : 1)
                     .onHover { guardActionHover = $0 }
                     .help(action.help)
                     .accessibilityLabel(action.title)
+                    .accessibilityHint(action.help)
                 }
                 settingsToggleButton
             }
@@ -748,7 +736,14 @@ struct TerminalProtectionCard: View {
     private var guardAction: (title: String, help: String, run: () -> Void)? {
         guard controller.desktopScope == .subscription, !controller.working else { return nil }
         if needsRetry { return (t("protection.retry"), t("protection.retryHelp"), { runProtectionAction() }) }
-        if offerDesktopProtection { return (t("guard.takeover"), t("protection.takeoverHelp"), { confirmProtectCurrentDesktop = true }) }
+        if offerDesktopProtection {
+            return (t("guard.takeover"), t("protection.takeoverHelp"), {
+                Task { @MainActor in
+                    guard offerDesktopProtection, !diagnosticLocked, store.busy == nil, !store.statusRefreshInProgress else { return }
+                    await controller.protectCurrentDesktop()
+                }
+            })
+        }
         if !controller.enabled { return (t("guard.resume"), t("protection.primaryHelp"), { runProtectionAction() }) }
         if !controller.lastDecision.allowed, !(showSettings && showsDiagnosticStrip) {
             return (t("guard.recheck"), t("protection.checkOnlyHelp"), { runDiagnostic() })

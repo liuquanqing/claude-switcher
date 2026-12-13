@@ -118,7 +118,7 @@ final class ProtectionController: ObservableObject {
                 desktopScopeDetail = "演示：API 桌面不纳入订阅守护；CLI 同步与核验单独检查默认订阅配置。"
             }
             if CommandLine.arguments.contains("--demo-unmanaged") || Bundle.main.object(forInfoDictionaryKey: "CSPreviewUnmanaged") as? Bool == true {
-                desktopManaged = false; desktopScopeDetail = "演示：当前桌面未保护，确认纳入前不接管。"
+                desktopManaged = false; desktopScopeDetail = "演示：当前桌面未保护。点“保护此桌面”后生效。"
             }
             if CommandLine.arguments.contains("--demo-unprotected") {
                 enabled = false; guardOnline = false; lastDecision = SafetyDecision(.disabled)
@@ -141,24 +141,31 @@ final class ProtectionController: ObservableObject {
         activeProxyMode = config?.proxyMode
     }
 
-    /// Called only after the UI's explicit subscription-mode confirmation.
+    static func canProtectDesktop(receipt: GuardReceipt?, config: SafetyConfig, now: Date = Date()) -> Bool {
+        guard config.enabled, let receipt, receipt.isFresh(for: config, now: now) else { return false }
+        return receipt.desktopScope == .subscription && receipt.decision.allowed && receipt.termination != "failed"
+    }
+
+    /// Only the explicit Protect This Desktop action can enroll an already running app.
     func protectCurrentDesktop() async {
-        guard !working else { return }
+        guard !working, !checking, !desktopManaged, enabled, guardOnline,
+              desktopScope == .subscription, lastDecision.allowed else { return }
         operationError = nil
         if demo {
-            guard enabled, guardOnline, desktopScope == .subscription else {
-                operationError = "演示：保护服务或订阅配置未就绪。"; return
-            }
             desktopManaged = true; desktopScopeDetail = "演示：当前订阅桌面已由用户确认纳入保护。"; return
         }
-        guard let config = try? files.loadConfig(), config.enabled,
-              await worker.registered(), files.loadReceipt()?.isFresh(for: config) == true else {
-            operationError = "保护服务或配置尚未就绪，未改变当前桌面的保护范围。"; return
-        }
-        guard !working, (try? files.loadConfig()) == config else { return }
         working = true; defer { working = false }
         do {
             let record = try currentSubscriptionDesktopRecord()
+            guard let config = try? files.loadConfig(), config.enabled,
+                  await worker.registered(), enabled, guardOnline, !desktopManaged, !checking,
+                  desktopScope == .subscription, lastDecision.allowed, (try? files.loadConfig()) == config,
+                  Self.canProtectDesktop(receipt: files.loadReceipt(), config: config) else {
+                operationError = "保护服务或配置尚未就绪，未改变当前桌面的保护范围。"; return
+            }
+            guard try currentSubscriptionDesktopRecord() == record else {
+                throw SafetyError("桌面进程或配置已变化，尚未确认保护范围，请重试。")
+            }
             try files.save(record, to: files.managedDesktopURL)
             guard files.loadManagedDesktop() == record, managedDesktopApplication(files) != nil else {
                 throw SafetyError("桌面进程或配置已变化，尚未确认保护范围，请重试。")
@@ -177,7 +184,7 @@ final class ProtectionController: ObservableObject {
         case .api: desktopScopeDetail = "API 配置不纳入订阅桌面守护；从原工具启动的进程不会被接管。"
         case .unknown: desktopScopeDetail = "无法确认订阅配置，桌面入口暂停；不会按进程名关闭现有客户端。"
         case .subscription:
-            desktopScopeDetail = desktopManaged ? "只管理本候选入口记录的订阅桌面进程。" : "订阅配置已识别；当前桌面未保护，确认纳入前不接管。"
+            desktopScopeDetail = desktopManaged ? "只管理本候选入口记录的订阅桌面进程。" : "订阅配置已识别；当前桌面未保护。点“保护此桌面”后生效。"
         }
     }
 

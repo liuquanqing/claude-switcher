@@ -543,34 +543,67 @@ public enum CLIRoute {
         }
     }
 
-    /// Pure read-only check: returns `true` when any existing isolated directory under
-    /// `~/.claude-switcher-cli` contains pre-upgrade symlinks pointing to `~/.claude/<entry>`
-    /// that are not recorded in `.claude-switcher-managed-links.json`. Never mutates disk or
-    /// widens sharing across accounts.
-    public static func hasPreexistingSharedSymlinks(home: URL) -> Bool {
+    /// A point-in-time inventory of links, separate from the policy for future directories.
+    /// Only report allowlisted filenames and counts, never account paths or file contents.
+    public struct SharedLinks: Equatable, Sendable {
+        public var existing: [String: Int] = [:]
+        public var managed: [String: Int] = [:]
+        public var incomplete = false
+        public init() {}
+    }
+
+    public static func sharedLinks(home: URL) -> SharedLinks {
+        var result = SharedLinks()
         let root = home.appendingPathComponent(".claude-switcher-cli", isDirectory: true).standardizedFileURL
-        let defaultDirectory = home.appendingPathComponent(".claude", isDirectory: true).standardizedFileURL
-        guard let rootFD = try? openExistingPrivateDirectory(path: root.path, label: "CLI 根目录") else { return false }
-        defer { Darwin.close(rootFD) }
-        guard let dirNames = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return false }
-        let allFilenames = SharedEntry.allCases.flatMap(\.filenames)
-        for dirName in dirNames where !dirName.isEmpty && dirName != "." && dirName != ".." && !dirName.hasPrefix(".") {
-            guard let childFD = try? openExistingPrivateChild(parentFD: rootFD, name: dirName, label: "CLI 隔离目录") else {
-                continue
-            }
-            defer { Darwin.close(childFD) }
-            let managed = loadManagedLinks(dirFD: childFD)
-            for filename in allFilenames where !managed.contains(filename) {
-                let expected = defaultDirectory.appendingPathComponent(filename).path
+        let source = home.appendingPathComponent(".claude", isDirectory: true).standardizedFileURL
+        do {
+            guard let rootFD = try openExistingPrivateDirectory(path: root.path, label: "CLI 根目录") else { return result }
+            defer { Darwin.close(rootFD) }
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            let files = SharedEntry.allCases.flatMap(\.filenames)
+            for name in names where !name.hasPrefix(".") {
                 var info = stat()
-                if Darwin.fstatat(childFD, filename, &info, AT_SYMLINK_NOFOLLOW) == 0,
-                   (info.st_mode & S_IFMT) == S_IFLNK,
-                   readlinkAt(dirFD: childFD, name: filename) == expected {
-                    return true
+                guard Darwin.fstatat(rootFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    result.incomplete = true
+                    continue
+                }
+                guard (info.st_mode & S_IFMT) == S_IFDIR else { continue }
+                guard let fd = try? openExistingPrivateChild(parentFD: rootFD, name: name, label: "CLI 隔离目录") else {
+                    result.incomplete = true
+                    continue
+                }
+                defer { Darwin.close(fd) }
+                let managed = loadManagedLinks(dirFD: fd)
+                for file in files {
+                    guard Darwin.fstatat(fd, file, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        if errno != ENOENT { result.incomplete = true }
+                        continue
+                    }
+                    guard (info.st_mode & S_IFMT) == S_IFLNK else { continue }
+                    guard let dest = readlinkAt(dirFD: fd, name: file) else {
+                        result.incomplete = true
+                        continue
+                    }
+                    let expected = source.appendingPathComponent(file).path
+                    // Count direct links only. Do not traverse arbitrary user-supplied targets.
+                    guard dest == expected || dest == "../../.claude/" + file else { continue }
+                    guard FileManager.default.fileExists(atPath: expected) else {
+                        result.incomplete = true
+                        continue
+                    }
+                    if managed.contains(file) && dest == expected {
+                        result.managed[file, default: 0] += 1
+                    } else {
+                        result.existing[file, default: 0] += 1
+                    }
                 }
             }
-        }
-        return false
+        } catch { result.incomplete = true }
+        return result
+    }
+
+    public static func hasPreexistingSharedSymlinks(home: URL) -> Bool {
+        !sharedLinks(home: home).existing.isEmpty
     }
 
     /// Atomically writes a `0600` regular file inside `dirFD` using `O_CREAT | O_EXCL | O_NOFOLLOW` + `renameat`.

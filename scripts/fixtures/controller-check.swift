@@ -243,6 +243,23 @@ actor FixtureGuardWorker: GuardWorking {
   require(CLIStatusPresentation.localReport(signedOut, expectedDirectory: reportDir, configuration: normalAuth).presentation.status == .needsLogin, "only explicit CLI signed-out report indicates signed out")
   let files = SafetyFiles(directory: root.appendingPathComponent("state"))
   let config = SafetyConfig(enabled: true)
+  let takeoverTime = Date()
+  var takeoverReceipt = GuardReceipt(checkedAt: takeoverTime, config: config, decision: SafetyDecision(.allowed))
+  func canEnroll() -> Bool {
+    ProtectionController.canProtectDesktop(receipt: takeoverReceipt, config: config, now: takeoverTime)
+  }
+  require(canEnroll(), "a fresh allowed subscription check permits explicit desktop protection")
+  takeoverReceipt.desktopScope = .api
+  require(!canEnroll(), "API desktop cannot be enrolled")
+  takeoverReceipt.desktopScope = .subscription
+  takeoverReceipt.termination = "failed"
+  require(!canEnroll(), "failed protection action blocks enrollment")
+  takeoverReceipt.termination = "not_needed"
+  takeoverReceipt.decision = SafetyDecision(.countryMismatch)
+  require(!canEnroll(), "a new blocked network decision invalidates the visible action")
+  takeoverReceipt.decision = SafetyDecision(.allowed)
+  takeoverReceipt.checkedAt = .distantPast
+  require(!canEnroll(), "an expired check cannot authorize desktop protection")
   try files.save(config, to: files.configURL)
   try files.save(GuardReceipt(config: config, decision: SafetyDecision(.allowed)), to: files.receiptURL)
   let worker = FixtureGuardWorker(files: files, holdLookup: true)

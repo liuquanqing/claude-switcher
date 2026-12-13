@@ -519,6 +519,12 @@ final class CLIRouteTests: XCTestCase {
         // 1. Read-only detector reports preexisting symlinks without mutating disk
         XCTAssertTrue(CLIRoute.hasPreexistingSharedSymlinks(home: tempHome))
 
+        let baseline = CLIRoute.sharedLinks(home: tempHome)
+        XCTAssertEqual(baseline.existing, Dictionary(uniqueKeysWithValues: legacyNames.map { ($0, 1) }))
+        XCTAssertTrue(baseline.managed.isEmpty)
+        XCTAssertFalse(baseline.incomplete)
+        XCTAssertNil(baseline.existing["paste-cache"], "a history link alone must not imply shared paste data")
+
         // 2. Automatic prepareIsolatedDirectory under default .disabled MUST preserve ALL of A's symlinks
         //    (including safe settings.json) AND create ZERO symlinks in B (no widening!)
         try CLIRoute.prepareIsolatedDirectory(dirA, home: tempHome, sharing: .disabled)
@@ -532,6 +538,34 @@ final class CLIRouteTests: XCTestCase {
                       "Upgrade must never widen A's pre-existing symlinks into B")
         XCTAssertNil(try? fm.attributesOfItem(atPath: dirA.appendingPathComponent("paste-cache").path),
                      "Upgrade must not create paste-cache in A when not previously linked")
+        XCTAssertEqual(CLIRoute.sharedLinks(home: tempHome), baseline)
+        try CLIRoute.syncAllIsolatedDirectories(home: tempHome, sharing: .init(enabled: true, entries: [.projects]))
+        let mixed = CLIRoute.sharedLinks(home: tempHome)
+        XCTAssertEqual(mixed.existing, baseline.existing)
+        XCTAssertEqual(mixed.managed, ["projects": 1], "only B's new link belongs to Switcher")
+        try CLIRoute.syncAllIsolatedDirectories(home: tempHome, sharing: .disabled)
+        XCTAssertEqual(CLIRoute.sharedLinks(home: tempHome), baseline)
+    }
+
+    func testSharedLinksInspectOnlyKnownLinksWithoutFollowingForeignDirectories() throws {
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: temp) }
+        XCTAssertEqual(CLIRoute.sharedLinks(home: temp), .init())
+        XCTAssertFalse(fm.fileExists(atPath: temp.path))
+        let source = temp.appendingPathComponent(".claude/skills")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        let dir = try CLIBinding.directory(for: .isolated, identity: a, home: temp)
+        try CLIRoute.prepareIsolatedDirectory(dir, home: temp)
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("skills").path, withDestinationPath: "../../.claude/skills")
+        try fm.createSymbolicLink(at: dir.appendingPathComponent("plugins"), withDestinationURL: source)
+        try fm.createSymbolicLink(at: dir.appendingPathComponent(".claude.json"), withDestinationURL: source)
+        try fm.createSymbolicLink(at: dir.deletingLastPathComponent().appendingPathComponent("foreign"), withDestinationURL: dir)
+        XCTAssertEqual(CLIRoute.sharedLinks(home: temp).existing, ["skills": 1])
+        try fm.removeItem(at: source)
+        let missing = CLIRoute.sharedLinks(home: temp)
+        XCTAssertTrue(missing.incomplete)
+        XCTAssertTrue(missing.existing.isEmpty)
     }
 
     func testPreexistingPoisonedSettingsSymlinkBlocksRouteWithoutDeletingUserLink() throws {
