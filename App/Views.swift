@@ -17,6 +17,9 @@ extension Color {
     static let hairlineStrong = Color.white.opacity(0.14)
     static let txt = Color(hex: 0xF2EFE8)
     static let sub = Color(hex: 0x9B958B)
+    // Opaque text tokens keep small labels readable on both account surfaces.
+    static let panelSecondary = Color(hex: 0xB8B2A9)
+    static let panelAccent = Color(hex: 0xF39977)
     static let claude = Color(hex: 0xD97757)
     static let good = Color(hex: 0x6EC287)
     static let warn = Color(hex: 0xE5B454)
@@ -58,14 +61,48 @@ func weeklyReset(_ d: Date?, language: String, now: Date = Date()) -> String {
                    arguments: ["date": weekdayTime(d, language: language, now: now)])
 }
 
-func recordedReset(_ date: Date?, language: String, now: Date) -> String {
+/// A past reset does not prove a new allowance. Only a new reading can do that.
+func recordedReset(_ date: Date?, language: String, now: Date, abbreviated: Bool = false) -> String {
     guard let date else { return appText("format.resetUnknown", language: language) }
+    guard date > now else { return appText("format.resetDue", language: language) }
     let formatter = DateFormatter()
     formatter.locale = AppLocalization.locale(for: language)
     formatter.timeZone = .current
-    formatter.dateFormat = Calendar.current.isDate(date, inSameDayAs: now) ? "HH:mm" : "M/d HH:mm"
-    return appText(date <= now ? "usage.lastRecordedReset" : "format.weeklyReset", language: language,
+    let today = Calendar.current.isDate(date, inSameDayAs: now)
+    formatter.dateFormat = today ? "HH:mm" : "M/d HH:mm"
+    if abbreviated { return formatter.string(from: date) }
+    return appText(today ? "usage.resetToday" : "format.weeklyReset", language: language,
                    arguments: ["date": formatter.string(from: date)])
+}
+
+struct QuotaPresentation {
+    let windows: [(String, Window)]
+    let historical: Bool
+    let caption: String?
+
+    func titleForWindow(_ key: String, expired: Bool, language: String) -> String {
+        appText(historical || expired ? key + "Period" : key, language: language)
+    }
+
+    init(snapshot: Snapshot, state: ProfileUsageState, language: String, now: Date) {
+        let available: [(String, Window?)] = [
+            ("usage.fiveHours", snapshot.session), ("usage.weekly", snapshot.weekly),
+            ("usage.fableWeekly", snapshot.weeklyFable), ("usage.sonnetWeekly", snapshot.weeklySonnet),
+            ("usage.opusWeekly", snapshot.weeklyOpus)
+        ]
+        let shown = available.compactMap { key, window in window.map { (key, $0) } }.prefix(2)
+        windows = Array(shown)
+        let timeKnown = snapshot.fetchedAt != .distantPast && snapshot.fetchedAt <= now
+        let allExpired = !shown.isEmpty && shown.allSatisfy { $0.1.resetsAt.map { $0 <= now } ?? false }
+        historical = allExpired || !timeKnown || now.timeIntervalSince(snapshot.fetchedAt) >= 600
+            || [.failed, .blocked, .loginRequired].contains(state)
+        if historical {
+            caption = timeKnown
+                ? appText("usage.oldSample", language: language,
+                          arguments: ["age": ago(snapshot.fetchedAt, language: language, now: now)])
+                : appText("usage.oldUnknown", language: language)
+        } else { caption = nil }
+    }
 }
 
 func fullDateTime(_ d: Date?, language: String) -> String {
@@ -124,15 +161,19 @@ private struct CopyableAccountLine: View {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Text(email)
-                        .font(.system(size: fontSize))
-                        .foregroundColor(copied ? .good : (hover ? .txt : .sub))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    ViewThatFits(in: .horizontal) {
+                        Text(email).fixedSize()
+                        if let at = email.lastIndex(of: "@"), email[..<at].count > 5 {
+                            Text(String(email.prefix(5)) + "…" + String(email[at...])).fixedSize()
+                        }
+                        Text(email).lineLimit(1).truncationMode(.middle)
+                    }
+                    .font(.system(size: fontSize))
+                    .foregroundColor(copied ? .good : (hover ? .txt : .panelSecondary))
                     if copied || hover {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.system(size: max(8.5, fontSize - 1.5), weight: .semibold))
-                            .foregroundColor(copied ? .good : .sub.opacity(0.85))
+                            .foregroundColor(copied ? .good : .panelSecondary)
                             .accessibilityHidden(true)
                     }
                 }
@@ -149,7 +190,7 @@ private struct CopyableAccountLine: View {
         } else {
             Text(accountLine(profile, language: language) ?? "")
                 .font(.system(size: fontSize))
-                .foregroundColor(.sub)
+                .foregroundColor(.panelSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
@@ -182,6 +223,16 @@ struct Bar: View {
             }
             .animation(.easeOut(duration: 0.25), value: value)
         }.frame(height: height)
+    }
+}
+
+private struct PlanLabel: View {
+    let plan: String
+    var body: some View {
+        Text(plan).font(.system(size: 10, weight: .medium)).fixedSize()
+            .foregroundColor(.panelSecondary)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.06)))
     }
 }
 
@@ -415,7 +466,7 @@ struct Header: View {
         }
         if statusAppliesToTerminal {
             switch store.cliStatus {
-            case .needsLogin: return (appText("cli.signInShort", language: language), .warn)
+            case .needsLogin: return (appText("cli.headerSignIn", language: language), .warn)
             case .different: return (appText("cli.badgeDifferent", language: language), .warn)
             case .refreshNeeded: return (appText("cli.badgeRefreshNeeded", language: language), .warn)
             case .otherAuthentication: return (appText("cli.badgeOtherAuth", language: language), .sub)
@@ -433,10 +484,10 @@ struct Header: View {
             return (appText("cli.upgradeCaption", language: language), .warn)
         }
         if terminalConfirmedMatched && store.cliShimInstalled {
-            return (appText("cli.linked", language: language), .txt)
+            return (appText(compact ? "cli.compactOpen" : "cli.linked", language: language), .txt)
         }
         if terminalConfirmedMatched && store.cliRoutingEnabled {
-            return (appText("cli.openTerminal", language: language), .txt)
+            return (appText(compact ? "cli.compactOpen" : "cli.openTerminal", language: language), .txt)
         }
         if store.followsInPanel { return nil }
         if let choice = effectiveTerminalChoice {
@@ -478,7 +529,7 @@ struct Header: View {
                     .foregroundColor(terminalIconColor)
                 if let terminalCaption, !compact || store.followsInPanel {
                     Text(terminalCaption.text)
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(terminalHover && terminalVisualState != .attention && terminalVisualState != .failed ? .txt : terminalCaption.color)
                         .lineLimit(1).fixedSize()
                         .accessibilityHidden(true)
@@ -533,7 +584,7 @@ struct Header: View {
         }
         if protection.desktopScope != .subscription { lines.append(appText("desktop.unsupportedHelp", language: language)) }
         lines.append((store.isDemo ? appText("desktop.demo", language: language) : "")
-            + appText("desktop.runningMeaning", language: language))
+            + appText(running ? "desktop.runningMeaning" : "desktop.stopped", language: language))
         return lines.joined(separator: "\n")
     }
 
@@ -545,34 +596,27 @@ struct Header: View {
                         .font(.system(size: 11, weight: .semibold)).foregroundColor(.sub).lineLimit(1).fixedSize()
                         .padding(.horizontal, 12)
                 } else if running {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 7) {
                         Circle().fill(Color.good).frame(width: 6, height: 6)
                             .overlay(Circle().stroke(Color.good.opacity(0.18), lineWidth: 3))
-                        if !compact {
-                            Text(appText("desktop.runningTiny", language: language))
-                                .font(.system(size: 11, weight: .medium)).foregroundColor(.txt)
-                                .lineLimit(1).fixedSize()
-                        }
+                        Text(actionTitle).font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.txt).lineLimit(1).fixedSize()
                     }
-                    .padding(.leading, compact ? 10 : 11).padding(.trailing, compact ? 7 : 9)
-                    Rectangle().fill(Color.claude.opacity(0.28)).frame(width: 1, height: 14)
-                    Text(actionTitle).font(.system(size: 11.5, weight: .semibold)).foregroundColor(.claude)
-                        .lineLimit(1).fixedSize()
-                        .padding(.leading, compact ? 7 : 9).padding(.trailing, compact ? 10 : 12)
+                    .padding(.horizontal, compact ? 9 : 12)
                 } else {
                     HStack(spacing: 6) {
                         Image(systemName: actionIcon).font(.system(size: 8.5, weight: .bold))
                         Text(actionTitle).font(.system(size: 12, weight: .semibold)).lineLimit(1).fixedSize()
                     }
-                    .foregroundColor(.claude)
+                    .foregroundColor(.panelAccent)
                     .padding(.horizontal, 13)
                 }
             }
             .frame(height: 32)
             .background(RoundedRectangle(cornerRadius: 9)
-                .fill(launchBlocked ? Color.white.opacity(0.04) : Color.claude.opacity(openHover ? 0.22 : 0.13)))
+                .fill(launchBlocked ? Color.white.opacity(0.04) : running ? Color.white.opacity(openHover ? 0.10 : 0.05) : Color.claude.opacity(openHover ? 0.19 : 0.12)))
             .overlay(RoundedRectangle(cornerRadius: 9)
-                .stroke(launchBlocked ? Color.stroke : Color.claude.opacity(0.4), lineWidth: 1))
+                .stroke(launchBlocked ? Color.stroke : running ? (openHover ? Color.hairlineStrong : Color.hairline) : Color.claude.opacity(0.4), lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(.plain)
@@ -674,12 +718,12 @@ struct Header: View {
                 }
             }
         }
-        .frame(width: 38, height: 38)
+        .frame(width: compact ? 32 : 38, height: compact ? 32 : 38)
     }
 
     var body: some View {
         let a = store.active, s = a?.snapshot
-        HStack(spacing: 12) {
+        HStack(spacing: compact ? 7 : 10) {
             // The product name lives on the icon (hover / click), so the account is the only title.
             Button { showAbout.toggle() } label: { iconView.contentShape(Rectangle()) }
                 .buttonStyle(.plain)
@@ -697,18 +741,16 @@ struct Header: View {
                 }
             VStack(alignment: .leading, spacing: 3) {
                 if subscriptionDesktop {
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(store.current).font(.system(size: 19, weight: .bold)).foregroundColor(.txt)
-                            .lineLimit(1).truncationMode(.tail).help(store.current).layoutPriority(-1)
-                        if let plan = s?.plan {
-                            Text(plan).font(.system(size: 9.5, weight: .semibold))
-                                .padding(.horizontal, 6).padding(.vertical, 2).fixedSize()
-                                .foregroundColor(.sub)
-                                .background(RoundedRectangle(cornerRadius: 4.5).fill(Color.white.opacity(0.06)))
-                                .overlay(RoundedRectangle(cornerRadius: 4.5).stroke(Color.hairline, lineWidth: 0.75))
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Text(store.current).fixedSize()
+                            if let plan = s?.plan { PlanLabel(plan: plan) }
                         }
+                        Text(store.current).lineLimit(1).truncationMode(.tail)
                     }
-                    CopyableAccountLine(profile: a, fontSize: 10.5)
+                    .font(.system(size: 18, weight: .bold)).foregroundColor(.txt)
+                    .help([store.current, s?.plan].compactMap { $0 }.joined(separator: " · "))
+                    CopyableAccountLine(profile: a, fontSize: 11.5)
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(modeTitle).font(.system(size: 19, weight: .bold)).foregroundColor(.txt).lineLimit(1)
@@ -724,7 +766,7 @@ struct Header: View {
                     }
                 }
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: 0)
             if subscriptionDesktop {
                 HStack(spacing: 6) {
                     terminalControl
@@ -1789,15 +1831,15 @@ struct TerminalStrip: View {
 struct UsageMetric: View {
     let title: String
     let value: Double?
-    let reset: String
+    let reset: String?
+    let shortReset: String?
     let resetHelp: String
     var stale = false
     var prominent = false
     @Environment(\.appLanguage) private var language
 
     private var quotaColor: Color {
-        guard let value else { return .sub }
-        if stale { return .sub }
+        guard let value, !stale else { return .panelSecondary }
         let remaining = value.rounded()
         if remaining <= 20 { return .bad }
         if remaining <= 50 { return .warn }
@@ -1806,50 +1848,55 @@ struct UsageMetric: View {
 
     var body: some View {
         let color = quotaColor
-        let numberColor = stale ? Color.sub.opacity(0.85) : color
-        let percentColor = stale ? Color.sub.opacity(0.6) : color.opacity(0.76)
-        let barColor = stale ? Color.sub.opacity(0.36) : color
+        let low = !stale && (value?.rounded() ?? 100) <= 20
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 3.5) {
-                Text(title)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.sub)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                if stale {
-                    Text(appText("usage.staleBadge", language: language))
-                        .font(.system(size: 8, weight: .medium))
-                        .foregroundColor(.sub.opacity(0.9))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 3.5)
-                        .padding(.vertical, 1)
-                        .background(RoundedRectangle(cornerRadius: 3.5).fill(Color.white.opacity(0.06)))
-                        .overlay(RoundedRectangle(cornerRadius: 3.5).stroke(Color.hairline, lineWidth: 0.5))
-                        .help(resetHelp)
-                }
-            }
-            .frame(height: 14, alignment: .leading)
-            HStack(alignment: .firstTextBaseline, spacing: 1.5) {
-                Text(pct(value))
-                    .font(.system(size: prominent ? 26 : 23, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundColor(numberColor)
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.panelSecondary)
+                .lineLimit(1).minimumScaleFactor(0.90)
+                .frame(height: 14, alignment: .leading)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value == nil ? "—" : pct(value))
+                    .font(.system(size: stale ? 20 : (prominent ? 26 : 23), weight: .bold, design: .rounded).monospacedDigit())
                 if value != nil {
-                    Text("%")
-                        .font(.system(size: prominent ? 11.5 : 10.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(percentColor)
+                    Text("%").font(.system(size: 13, weight: .semibold, design: .rounded))
+                }
+                if low {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 10, weight: .semibold)).padding(.leading, 2)
                 }
             }
+            .foregroundColor(color)
             .frame(height: 30, alignment: .bottomLeading)
-            Bar(value: value, color: barColor, track: stale ? Color.white.opacity(0.06) : Color.white.opacity(0.09), height: 3.5)
-            Text(reset)
-                .font(.system(size: 10).monospacedDigit())
-                .foregroundColor(.sub.opacity(stale ? 0.72 : 0.85))
-                .lineLimit(1).minimumScaleFactor(0.72)
-                .help(resetHelp)
-                .accessibilityHint(resetHelp)
+            if !stale {
+                Bar(value: value, color: color, track: Color.white.opacity(0.13), height: 4)
+            } else if reset != nil {
+                Color.clear.frame(height: 4)
+            }
+            if let reset {
+                ViewThatFits(in: .horizontal) {
+                    Text(reset).fixedSize()
+                    if let shortReset {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 9, weight: .medium))
+                            Text(shortReset).lineLimit(1).minimumScaleFactor(0.92)
+                        }
+                    } else {
+                        Text(reset).lineLimit(2)
+                    }
+                }
+                .font(.system(size: 10.5).monospacedDigit())
+                .foregroundColor(.panelSecondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .help(resetHelp)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([title, value.map { pct($0) + "%" },
+                             low ? appText("usage.lowRemaining", language: language) : nil,
+                             stale && value != nil ? appText("usage.staleBadge", language: language) : nil, reset]
+            .compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint(resetHelp)
     }
 }
 
@@ -1877,12 +1924,12 @@ struct ProfileCard: View {
         let icon: String
         let title: String
         var detail: String?
-        var color: Color = .sub
+        var color: Color = .panelSecondary
         var spinner = false
     }
 
     private var placeholder: Placeholder {
-        if !p.signedIn { return Placeholder(icon: "person.crop.circle.badge.plus", title: t("usage.signInAfterSwitch")) }
+        if !p.signedIn { return Placeholder(icon: "person.crop.circle.badge.plus", title: t(active ? "usage.activeSignIn" : "usage.signInAfterSwitch")) }
         switch p.usageState {
         case .loading: return Placeholder(icon: "", title: t("usage.loading"), spinner: true)
         case .blocked:
@@ -1901,31 +1948,28 @@ struct ProfileCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(p.name).font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(active || cardHover ? .txt : p.signedIn ? .txt.opacity(0.84) : .txt.opacity(0.68)).lineLimit(1)
-                    HStack(spacing: 5) {
-                        if let plan = s?.plan {
-                            Text(plan).font(.system(size: 9, weight: .semibold))
-                                .padding(.horizontal, 5).padding(.vertical, 2).fixedSize()
-                                .foregroundColor(.sub)
-                                .background(RoundedRectangle(cornerRadius: 4.5).fill(Color.white.opacity(0.06)))
-                                .overlay(RoundedRectangle(cornerRadius: 4.5).stroke(Color.hairline, lineWidth: 0.75))
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Text(p.name).fixedSize()
+                            if let plan = s?.plan { PlanLabel(plan: plan) }
                         }
-                        CopyableAccountLine(profile: p, fontSize: 10)
+                        Text(p.name).lineLimit(1)
                     }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.txt)
+                    .help([p.name, s?.plan].compactMap { $0 }.joined(separator: " · "))
+                    CopyableAccountLine(profile: p, fontSize: 11)
                 }
                 Spacer(minLength: 0)
                 // The top-right slot is shared: other cards put a switch action here, the current card
                 // a plain status mark so it never reads as a second, selectable control.
                 if active {
                     HStack(spacing: 4) {
-                        Circle().fill(Color.claude).frame(width: 5, height: 5)
-                        Text(t("common.current")).font(.system(size: 10, weight: .semibold))
+                        Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                        Text(t("common.current")).font(.system(size: 11, weight: .semibold))
                     }
-                    .foregroundColor(.claude)
-                    .padding(.horizontal, 7).frame(height: 22)
-                    .background(Capsule().fill(Color.claude.opacity(0.12)))
-                    .overlay(Capsule().stroke(Color.claude.opacity(0.24), lineWidth: 0.75))
+                    .foregroundColor(.panelAccent)
+                    .fixedSize().frame(height: 22)
                     .help(t("account.currentHelp"))
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel(t("account.current"))
@@ -1938,13 +1982,13 @@ struct ProfileCard: View {
                         .accessibilityLabel(t("account.savedAccessibility"))
                 } else {
                     Button(action: onSwitch) {
-                        Text(t("common.switch"))
-                            .font(.system(size: 11, weight: .semibold))
+                        Text(t(p.signedIn ? "common.switch" : "usage.switchSignIn"))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(hover ? .txt : .txt.opacity(0.9))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 10)
-                            .frame(height: 24)
+                            .frame(height: 26)
                             .background(RoundedRectangle(cornerRadius: 6.5)
                                 .fill(Color.white.opacity(hover ? 0.13 : 0.06)))
                             .overlay(RoundedRectangle(cornerRadius: 6.5)
@@ -1952,7 +1996,8 @@ struct ProfileCard: View {
                             .contentShape(RoundedRectangle(cornerRadius: 6.5))
                     }
                     .buttonStyle(.plain).disabled(busy).opacity(busy ? 0.45 : 1)
-                    .help(t("account.switchHelp"))
+                    .help(t(p.signedIn ? "account.switchHelp" : "usage.switchSignInHelp"))
+                    .accessibilityLabel(t(p.signedIn ? "common.switch" : "usage.switchSignIn") + " " + p.name)
                     .onHover { hover = $0 }
                     .animation(.easeOut(duration: 0.12), value: hover)
                 }
@@ -1962,31 +2007,39 @@ struct ProfileCard: View {
                [snapshot.session, snapshot.weekly, snapshot.weeklyFable, snapshot.weeklySonnet, snapshot.weeklyOpus].contains(where: { $0 != nil }) {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
                     let sampled = fullDateTime(snapshot.fetchedAt, language: language)
-                    let weeklyMetrics: [(String, Window?)] = [
-                        ("usage.weekly", snapshot.weekly), ("usage.fableWeekly", snapshot.weeklyFable),
-                        ("usage.sonnetWeekly", snapshot.weeklySonnet), ("usage.opusWeekly", snapshot.weeklyOpus)
-                    ].filter { $0.1 != nil }
-                    let metrics = snapshot.session == nil ? weeklyMetrics : [("usage.fiveHours", snapshot.session)] + weeklyMetrics
-                    let shown = Array(metrics.prefix(2))
+                    let quota = QuotaPresentation(snapshot: snapshot, state: p.usageState,
+                                                  language: language, now: context.date)
+                    let shown = quota.windows
                     VStack(alignment: .leading, spacing: 0) {
                         Spacer(minLength: 0)
+                        if let caption = quota.caption {
+                            Label(caption, systemImage: "clock.arrow.circlepath")
+                                .font(.system(size: 10.5, weight: .medium)).foregroundColor(.panelSecondary)
+                                .lineLimit(1).padding(.bottom, 7)
+                                .help(t("usage.resetDueCachedHelp") + "\n" + sampled)
+                        }
                         HStack(alignment: .top, spacing: 9) {
                             ForEach(shown, id: \.0) { key, window in
                                 let shortWindow = key == "usage.fiveHours"
-                                let expired = window?.resetsAt.map { $0 <= context.date } ?? false
+                                let expired = window.resetsAt.map { $0 <= context.date } ?? false
                                 if key != shown.first?.0 {
                                     Rectangle()
                                         .fill(Color.hairline)
                                         .frame(width: 1)
                                         .padding(.vertical, 2)
                                 }
-                                UsageMetric(title: t(key), value: left(window),
-                                            reset: recordedReset(window?.resetsAt, language: language, now: context.date),
+                                UsageMetric(title: quota.titleForWindow(key, expired: expired, language: language),
+                                            value: expired && !quota.historical ? nil : left(window),
+                                            reset: quota.historical ? nil : recordedReset(window.resetsAt, language: language, now: context.date),
+                                            shortReset: window.resetsAt.flatMap { date in
+                                                guard date > context.date else { return nil }
+                                                return recordedReset(date, language: language, now: context.date, abbreviated: true)
+                                            },
                                             resetHelp: t(shortWindow ? "usage.fiveHoursResetHelp" : key == "usage.weekly"
                                                 ? "usage.weeklyResetHelp" : "usage.modelWeeklyResetHelp", arguments: [
-                                                    "reset": fullDateTime(window?.resetsAt, language: language), "sampled": sampled
-                                                ]) + (expired ? "\n" + t("usage.resetDueCachedHelp") : ""),
-                                            stale: expired,
+                                                    "reset": fullDateTime(window.resetsAt, language: language), "sampled": sampled
+                                                ]) + (quota.historical || expired ? "\n" + t("usage.resetDueCachedHelp") : ""),
+                                            stale: quota.historical || expired,
                                             prominent: shown.count == 1)
                             }
                         }
@@ -2003,7 +2056,8 @@ struct ProfileCard: View {
                     } else {
                         Image(systemName: ph.icon).font(.system(size: 16, weight: .light)).foregroundColor(ph.color.opacity(0.85))
                     }
-                    Text(ph.title).font(.system(size: 10.5, weight: .regular)).foregroundColor(ph.color)
+                    Text(ph.title).font(.system(size: 11.5, weight: .regular)).foregroundColor(ph.color)
+                        .multilineTextAlignment(.center).lineLimit(2)
                     if let detail = ph.detail {
                         Text(detail).font(.system(size: 9.5)).foregroundColor(.sub)
                             .multilineTextAlignment(.center).lineLimit(2).help(detail)
@@ -2077,9 +2131,9 @@ struct AddAccountEntry: View {
                     .font(.system(size: 14, weight: .medium))
                     .frame(width: 28, height: 28)
                     .background(Circle().fill(Color.white.opacity(hover ? 0.08 : 0.04)))
-                Text(t("account.add")).font(.system(size: 11, weight: .medium))
+                Text(t("account.add")).font(.system(size: 12, weight: .medium))
             }
-            .foregroundColor(hover ? .txt : .sub.opacity(0.85))
+            .foregroundColor(hover ? .txt : .panelSecondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
         }
@@ -2142,7 +2196,7 @@ struct FooterIcon: View {
     let hover: Bool
     var preservesMenuColor = false
 
-    private var color: Color { hover ? .txt : .sub }
+    private var color: Color { hover ? .txt : .panelSecondary }
 
     private var menuImage: NSImage? {
         guard preservesMenuColor else { return nil }
@@ -2292,7 +2346,7 @@ struct Panel: View {
             if let detail = store.usageNotice ?? store.linkedUsageDetails { help += "\n" + generated(detail) }
             if store.usageNotice != nil { return (t("refresh.usingSavedQuota"), .warn, help) }
             if store.linkedUsageDetails != nil { return (t("refresh.partialQuota"), .warn, help) }
-            return (ago(last, language: language, now: now), .sub, help)
+            return (t("refresh.sampleAge", arguments: ["age": ago(last, language: language, now: now)]), .panelSecondary, help)
         }
         let detail = store.usageNotice ?? store.linkedUsageDetails
         return (t("refresh.never"), .sub, detail.map(generated) ?? t("refresh.neverHelp"))
@@ -2481,7 +2535,7 @@ struct Panel: View {
                         Text(t("footer.quit")).font(.system(size: 11, weight: .medium))
                     }
                     .fixedSize()
-                    .foregroundColor(quitHover && !quitLocked ? .bad : .sub)
+                    .foregroundColor(quitHover && !quitLocked ? .bad : .panelSecondary)
                     .padding(.horizontal, 8).frame(height: 28)
                     .background(RoundedRectangle(cornerRadius: 7)
                         .fill(quitHover && !quitLocked ? Color.bad.opacity(0.12) : .clear))

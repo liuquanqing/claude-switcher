@@ -699,14 +699,14 @@ struct TerminalProtectionCard: View {
                 .foregroundColor(.sub.opacity(0.5))
             Text("TUN")
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .foregroundColor(.txt.opacity(0.66))
+                .foregroundColor(.panelSecondary)
                 .lineLimit(1)
         }
         .padding(.horizontal, 8).frame(height: 20)
         .background(Capsule().fill(Color.white.opacity(0.045)))
-        .overlay(Capsule().stroke(Color.hairline, lineWidth: 1))
-        .help(t("protection.observedExit", arguments: ["country": country]))
-        .accessibilityLabel(t("protection.observedExit", arguments: ["country": country]))
+        .overlay(Capsule().strokeBorder(Color.hairline, lineWidth: 1))
+        .help(t("protection.exitTagHelp", arguments: ["country": country]))
+        .accessibilityLabel(t("protection.exitTagHelp", arguments: ["country": country]))
     }
 
     private var guardTitle: String {

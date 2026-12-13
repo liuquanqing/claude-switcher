@@ -295,10 +295,30 @@ final class Store: ObservableObject {
             Profile(name: "Business", snapshot: snap("ada@analytical.co", "Team", 86, 1.2, 74, 98), signedIn: true),
             Profile(name: "Side Project", snapshot: nil, signedIn: false),
         ]
+        // Reproduce weekly-only, signed-out and expired cards together without real accounts.
+        let mixedUsage = CommandLine.arguments.contains("--demo-mixed-usage")
+        if mixedUsage {
+            var weekly = snap("studio.personal@example.invalid", "Max 20x", 0, 1, 39, 110)
+            weekly.session = nil
+            weekly.fetchedAt = now.addingTimeInterval(-120)
+            var old = snap("design.studio@example.invalid", "Max 20x", 30, -101, 10, -30)
+            old.fetchedAt = now.addingTimeInterval(-104 * 3600)
+            profiles = [
+                Profile(name: "Personal", snapshot: weekly, signedIn: true),
+                Profile(name: "Business", snapshot: nil, signedIn: false),
+                Profile(name: "Design", snapshot: old, signedIn: true)
+            ]
+            cliEmail = weekly.email
+            lastRefresh = now.addingTimeInterval(-120)
+        }
         for index in profiles.indices {
             profiles[index].usageState = profiles[index].snapshot == nil ? .notRequested : .loaded
             profiles[index].snapshot?.accountID = "demo-account-" + profiles[index].name
             profiles[index].snapshot?.organizationID = "demo-org-" + profiles[index].name
+        }
+        if mixedUsage { profiles[2].usageState = .cached }
+        if CommandLine.arguments.contains("--demo-partial-reset") {
+            profiles[0].snapshot?.session?.resetsAt = now.addingTimeInterval(-90)
         }
         if Bundle.main.object(forInfoDictionaryKey: "CSPreviewUsageExpired") as? Bool == true {
             for index in profiles.indices where profiles[index].snapshot != nil {

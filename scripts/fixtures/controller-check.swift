@@ -929,6 +929,40 @@ actor FixtureGuardWorker: GuardWorking {
   let languageStore = Store(demo: true)
   let usageClock = Date(timeIntervalSince1970: 1_700_000_000)
   let futureReset = usageClock.addingTimeInterval(3660)
+  do {
+   var quotaSample = languageStore.profiles[0].snapshot!
+   quotaSample.fetchedAt = usageClock
+   quotaSample.session = nil
+   quotaSample.weekly = Window(used: 39, resetsAt: futureReset)
+   let weeklyOnly = QuotaPresentation(snapshot: quotaSample, state: .loaded, language: "zh", now: usageClock)
+   require(weeklyOnly.windows.count == 1 && weeklyOnly.windows.first?.0 == "usage.weekly"
+           && left(weeklyOnly.windows.first?.1) == 61 && weeklyOnly.caption == nil,
+           "weekly-only allowance shows remaining percent without a fabricated five-hour reading")
+   quotaSample.session = Window(used: 30, resetsAt: usageClock)
+   let partial = QuotaPresentation(snapshot: quotaSample, state: .loaded, language: "zh", now: usageClock)
+   require(!partial.historical && recordedReset(usageClock, language: "zh", now: usageClock) == "待刷新",
+           "a single expired window does not invalidate another current allowance")
+   quotaSample.weekly?.resetsAt = usageClock
+   let past = QuotaPresentation(snapshot: quotaSample, state: .cached, language: "zh", now: usageClock)
+   require(past.historical && past.caption?.contains("剩余额度") == true && past.windows.count == 2,
+           "two past windows keep the last percentages with one historical caption")
+   require(past.titleForWindow("usage.weekly", expired: true, language: "zh") == "每周"
+           && partial.titleForWindow("usage.weekly", expired: false, language: "zh") == "本周剩余",
+           "only current quota carries a current-week label")
+   quotaSample.weekly?.resetsAt = futureReset
+   quotaSample.fetchedAt = usageClock.addingTimeInterval(-600)
+   let old = QuotaPresentation(snapshot: quotaSample, state: .cached, language: "en", now: usageClock)
+   require(old.historical && old.caption?.contains("10m ago") == true,
+           "the data age uses this account's own sampling time independent of a future reset")
+   quotaSample.fetchedAt = .distantPast
+   require(QuotaPresentation(snapshot: quotaSample, state: .cached, language: "zh", now: usageClock).caption
+           == appText("usage.oldUnknown", language: "zh"), "placeholder dates cannot appear as real data ages")
+   quotaSample.fetchedAt = usageClock
+   for unavailable in [ProfileUsageState.failed, .blocked, .loginRequired] {
+    require(QuotaPresentation(snapshot: quotaSample, state: unavailable, language: "en", now: usageClock).historical,
+            "a failed or blocked refresh cannot imply a live reading")
+   }
+  }
   require(countdown(futureReset, language: "zh", now: usageClock)
           != countdown(futureReset, language: "zh", now: usageClock.addingTimeInterval(60)),
           "a minute display tick changes a future reset countdown without fetching another usage sample")
