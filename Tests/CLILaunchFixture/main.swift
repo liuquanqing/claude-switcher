@@ -1,0 +1,12 @@
+import Foundation
+@_spi(LaunchFixture) import SwitcherCore
+
+// The fixture never queries Launch Services, running applications or system policy files.
+let env = ProcessInfo.processInfo.environment
+guard CommandLine.arguments.dropFirst().first == "--switcher-cli-route",
+      let home = env["HOME"], env["FIXTURE_HOME"] == home,
+      CommandLine.arguments.dropFirst(2).first == home + "/.local/bin/claude" else { exit(78) }
+CLILaunchRoute.run(version: {
+    if env["FIXTURE_WINDOWS"] == "2" { throw SafetyError("桌面实例冲突") }
+    return env["FIXTURE_VERSION"] ?? "19.9903.1"
+}, settings: URL(fileURLWithPath: home).appendingPathComponent("policy.json"))

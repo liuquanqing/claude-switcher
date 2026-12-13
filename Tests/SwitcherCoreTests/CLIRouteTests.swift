@@ -301,6 +301,10 @@ final class CLIRouteTests: XCTestCase {
         let fakeScript = """
         #!/bin/sh
         cfg="${CLAUDE_CONFIG_DIR-<unset>}"
+        if [ "$*" = "auth status" ]; then
+          printf '{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"%s","accountId":"22222222-2222-2222-2222-222222222222","orgId":"org-b"}' "$cfg"
+          exit 0
+        fi
         has_proj="no"; [ -e "${cfg}/projects/secret/a.jsonl" ] && has_proj="yes"
         has_settings="no"; [ -e "${cfg}/settings.json" ] && has_settings="yes"
         printf 'CFG=%s PROJ=%s SETTINGS=%s ARGS=%s\\n' "${cfg}" "${has_proj}" "${has_settings}" "$*"
@@ -314,8 +318,8 @@ final class CLIRouteTests: XCTestCase {
         try Data(v1Content.utf8).write(to: zshenv)
         _ = Darwin.chmod(zshenv.path, 0o600)
 
-        try CLIRouteShim.install(home: tempHome)
-        XCTAssertTrue(CLIRouteShim.isInstalled(home: tempHome))
+        try CLIRouteShim.install(home: tempHome, environment: [:], source: launchFixtureScript)
+        XCTAssertTrue(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
         let zshenvAfter = try String(contentsOf: zshenv, encoding: .utf8)
         XCTAssertTrue(zshenvAfter.contains("export USER_CUSTOM=1"))
         XCTAssertFalse(zshenvAfter.contains("export CLAUDE_CONFIG_DIR=/old"))
@@ -337,11 +341,26 @@ final class CLIRouteTests: XCTestCase {
         let bindingsFile = support.appendingPathComponent("cli-bindings.json")
         try Data("{}".utf8).write(to: bindingsFile)
 
+        let desktop = support.deletingLastPathComponent().appendingPathComponent("Claude")
+        let profiles = support.deletingLastPathComponent().appendingPathComponent("Claude-Profiles")
+        try fm.createDirectory(at: desktop, withIntermediateDirectories: true)
+        try fm.createDirectory(at: profiles, withIntermediateDirectories: true)
+        try Data("B".utf8).write(to: profiles.appendingPathComponent(".current"))
+        let config = try CLIJSON.encode(["lastKnownAccountUuid": b.accountID!, "oauth:tokenCacheV2": "fiction"])
+        try config.write(to: desktop.appendingPathComponent("config.json"))
+        let mode = desktop.appendingPathComponent("claude_desktop_config.json")
+        let binding = CLIBinding(identity: b, choice: .isolated, directory: dirB)
+        func publish() throws {
+            let text = try CLILaunchRoute.contents(binding: binding, profile: "B", home: tempHome, version: { "19.9903.1" })
+            try CLIPrivateFile.write(Data(text.utf8), to: routeFile)
+        }
+
         func runShim(locale: String?, extraEnv: [String: String] = [:], args: [String] = []) throws -> (Int32, String) {
             let process = Process()
             process.executableURL = CLIRouteShim.shimURL(home: tempHome)
             process.arguments = args
-            var env: [String: String] = ["HOME": tempHome.path, "PATH": "/usr/bin:/bin"]
+            process.currentDirectoryURL = tempHome
+            var env: [String: String] = ["HOME": tempHome.path, "PATH": "/usr/bin:/bin", "FIXTURE_HOME": tempHome.path]
             if let locale { env["LC_ALL"] = locale }
             for (k, v) in extraEnv { env[k] = v }
             process.environment = env
@@ -355,7 +374,7 @@ final class CLIRouteTests: XCTestCase {
         }
 
         // E2E Gate 1: Preparation failure sentinel (`INVALID`) blocks launch (rc=78), never falls back to default or old account
-        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+        try CLIPrivateFile.write(Data(CLIRoute.invalidRouteSentinel.utf8), to: routeFile)
         for loc in [Optional("C"), nil, "en_US.UTF-8", "zh_CN.UTF-8"] {
             let (rc, out) = try runShim(locale: loc)
             XCTAssertEqual(rc, 78, "locale=\(loc ?? "<empty>") out=\(out)")
@@ -363,7 +382,7 @@ final class CLIRouteTests: XCTestCase {
         }
 
         // Legacy rc.14 shell carrying CLAUDE_CONFIG_DIR == CLAUDE_SWITCHER_ROUTE MUST hit INVALID -> rc=78
-        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+        try CLIPrivateFile.write(Data(CLIRoute.invalidRouteSentinel.utf8), to: routeFile)
         let (rcLegacyInv, _) = try runShim(locale: "en_US.UTF-8",
                                            extraEnv: ["CLAUDE_CONFIG_DIR": dirB.path, "CLAUDE_SWITCHER_ROUTE": dirB.path])
         XCTAssertEqual(rcLegacyInv, 78)
@@ -375,7 +394,7 @@ final class CLIRouteTests: XCTestCase {
         XCTAssertTrue(outMissing.contains("claude-switcher-route"))
 
         // E2E Gate 2: Route to Account B -> B cannot read A's unauthorized projects or auth settings
-        try Data(dirB.path.utf8).write(to: routeFile)
+        try publish()
         let (rcB, outB) = try runShim(locale: "zh_CN.UTF-8", args: ["-p", "hi"])
         XCTAssertEqual(rcB, 0, outB)
         XCTAssertTrue(outB.contains("CFG=\(dirB.path)"), outB)
@@ -399,11 +418,13 @@ final class CLIRouteTests: XCTestCase {
         XCTAssertTrue(outExplicit.contains("CFG=/tmp/custom"), outExplicit)
 
         // API mode default route (~/.claude) MUST NOT be blocked by ANTHROPIC_API_KEY
-        try Data(defaultClaude.path.utf8).write(to: routeFile)
+        try CLIJSON.encode(["deploymentMode": "3p"]).write(to: mode)
+        try CLIPrivateFile.write(Data(CLILaunchRoute.apiContents(home: tempHome).utf8), to: routeFile)
         let (rcAPI, outAPI) = try runShim(locale: "en_US.UTF-8", extraEnv: ["ANTHROPIC_API_KEY": "sk-api"])
         XCTAssertEqual(rcAPI, 0, outAPI)
         XCTAssertTrue(outAPI.contains("CFG=<unset>"), outAPI)
-        try Data(dirB.path.utf8).write(to: routeFile)
+        try fm.removeItem(at: mode)
+        try publish()
 
         // Loose permission (755) must exit 78 (NOT unbound variable rc=1) in UTF-8 locales too!
         _ = Darwin.chmod(dirB.path, 0o755)
@@ -415,8 +436,8 @@ final class CLIRouteTests: XCTestCase {
         _ = Darwin.chmod(dirB.path, 0o700)
 
         // Uninstall removes shim, shell blocks, and current-cli-dir while preserving user's .zshenv line
-        try CLIRouteShim.uninstall(home: tempHome, supportDirectory: support)
-        XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome))
+        try CLIRouteShim.uninstall(home: tempHome, supportDirectory: support, environment: [:])
+        XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
         XCTAssertFalse(fm.fileExists(atPath: routeFile.path))
         let zshenvUninstalled = try String(contentsOf: zshenv, encoding: .utf8)
         XCTAssertTrue(zshenvUninstalled.contains("export USER_CUSTOM=1"))
@@ -433,9 +454,9 @@ final class CLIRouteTests: XCTestCase {
         let zshenv = tempHome.appendingPathComponent(".zshenv")
         let nonUTF8 = Data([0xFF, 0xFE, 0x61, 0x62])
         try nonUTF8.write(to: zshenv)
-        XCTAssertThrowsError(try CLIRouteShim.install(home: tempHome))
+        XCTAssertThrowsError(try CLIRouteShim.install(home: tempHome, environment: [:]))
         XCTAssertEqual(try Data(contentsOf: zshenv), nonUTF8)
-        XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome))
+        XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
         XCTAssertFalse(fm.fileExists(atPath: CLIRouteShim.shimURL(home: tempHome).path))
 
         // Uninstall must refuse to delete an unexpected directory at shim or current-cli-dir
@@ -443,7 +464,7 @@ final class CLIRouteTests: XCTestCase {
         let shimDir = CLIRouteShim.shimURL(home: tempHome)
         try fm.createDirectory(at: shimDir.appendingPathComponent("nested"), withIntermediateDirectories: true)
         try Data("precious".utf8).write(to: shimDir.appendingPathComponent("nested/data.txt"))
-        XCTAssertThrowsError(try CLIRouteShim.uninstall(home: tempHome))
+        XCTAssertThrowsError(try CLIRouteShim.uninstall(home: tempHome, environment: [:]))
         XCTAssertTrue(fm.fileExists(atPath: shimDir.appendingPathComponent("nested/data.txt").path))
         try fm.removeItem(at: shimDir)
 
@@ -451,13 +472,13 @@ final class CLIRouteTests: XCTestCase {
         let routeAsDir = support.appendingPathComponent("current-cli-dir")
         try fm.createDirectory(at: routeAsDir, withIntermediateDirectories: true)
         try Data("precious2".utf8).write(to: routeAsDir.appendingPathComponent("keep.txt"))
-        XCTAssertThrowsError(try CLIRouteShim.uninstall(home: tempHome, supportDirectory: support))
+        XCTAssertThrowsError(try CLIRouteShim.uninstall(home: tempHome, supportDirectory: support, environment: [:]))
         XCTAssertTrue(fm.fileExists(atPath: routeAsDir.appendingPathComponent("keep.txt").path))
 
         // Unclosed start marker followed by user config and a closed block must NEVER eat user lines
         let malformedZsh = "\(CLIRouteShim.v2StartMarker)\nexport USER_MUST_SURVIVE=1\n\(CLIRouteShim.v2StartMarker)\n_cs_route_path\n\(CLIRouteShim.v2EndMarker)\n"
         try Data(malformedZsh.utf8).write(to: zshenv)
-        try CLIRouteShim.install(home: tempHome)
+        try CLIRouteShim.install(home: tempHome, environment: [:])
         let afterReinstall = try String(contentsOf: zshenv, encoding: .utf8)
         XCTAssertTrue(afterReinstall.contains("export USER_MUST_SURVIVE=1"), afterReinstall)
     }
@@ -623,11 +644,11 @@ final class CLIRouteTests: XCTestCase {
         try Data("#!/bin/sh\necho OK\n".utf8).write(to: fakeClaude)
         _ = Darwin.chmod(fakeClaude.path, 0o755)
 
-        try CLIRouteShim.install(home: tempHome, environment: [:])
+        try CLIRouteShim.install(home: tempHome, environment: [:], source: launchFixtureScript)
         let routeFile = support.appendingPathComponent("current-cli-dir")
         let statusFile = support.appendingPathComponent(CLIRoute.statusFilename)
         let reasonFile = support.appendingPathComponent(CLIRoute.reasonFilename)
-        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+        try CLIPrivateFile.write(Data(CLIRoute.invalidRouteSentinel.utf8), to: routeFile)
 
         // Write invalid diagnostic status with embedded newline, ESC C0, and U+009B C1 control chars (must sanitize all)
         let invalidStatus = CLIRoute.RouteStatus(
@@ -678,7 +699,9 @@ final class CLIRouteTests: XCTestCase {
         func runShim(locale: String) throws -> (Int32, String) {
             let p = Process()
             p.executableURL = CLIRouteShim.shimURL(home: tempHome)
+            p.currentDirectoryURL = tempHome
             p.environment = [
+                "FIXTURE_HOME": tempHome.path,
                 "HOME": tempHome.path,
                 "PATH": "/usr/bin:/bin",
                 "LC_ALL": locale,
@@ -709,7 +732,7 @@ final class CLIRouteTests: XCTestCase {
         try fm.removeItem(at: routeFile)
         let (rcMissingWithStatus, outMissingWithStatus) = try runShim(locale: "en_US.UTF-8")
         XCTAssertEqual(rcMissingWithStatus, 78, outMissingWithStatus)
-        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+        try CLIPrivateFile.write(Data(CLIRoute.invalidRouteSentinel.utf8), to: routeFile)
 
         // Loose-permission (0644) reason file must be ignored by shim (falls back to generic message)
         _ = Darwin.chmod(reasonFile.path, 0o644)
@@ -748,7 +771,7 @@ final class CLIRouteTests: XCTestCase {
 
         // Core uninstall must still succeed cleanly even if auxiliary reason path is an unexpected directory
         try CLIRouteShim.install(home: tempHome, environment: [:])
-        try Data(CLIRoute.invalidRouteSentinel.utf8).write(to: routeFile)
+        try CLIPrivateFile.write(Data(CLIRoute.invalidRouteSentinel.utf8), to: routeFile)
         try fm.createDirectory(at: reasonFile, withIntermediateDirectories: true)
         try CLIRouteShim.uninstall(home: tempHome, supportDirectory: support, environment: [:])
         XCTAssertFalse(CLIRouteShim.isInstalled(home: tempHome, environment: [:]))
@@ -793,13 +816,33 @@ final class CLIRouteTests: XCTestCase {
         XCTAssertFalse(migratedZsh.contains("export CLAUDE_CONFIG_DIR="), migratedZsh)
         XCTAssertTrue(migratedZsh.contains(CLIRouteShim.v2StartMarker), migratedZsh)
 
-        // Existing v2 shim refresh updates older Switcher shim atomically and is idempotent
+        // The v2 compatibility entry point never silently replaces an installed script.
         let shim = CLIRouteShim.shimURL(home: tempHome)
-        try Data("#!/bin/sh\n\(CLIRouteShim.shimSignatureHeader)\necho old-shim\n".utf8).write(to: shim)
+        XCTAssertFalse(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+        let previous = Data(CLIRouteShim.scriptSource(executable: tempHome.appendingPathComponent("Old App's Path")).utf8)
+        try previous.write(to: shim)
         _ = Darwin.chmod(shim.path, 0o755)
-        XCTAssertTrue(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+        XCTAssertTrue(CLIRouteShim.needsUpgrade(home: tempHome))
+        try Data((legacyV1 + "\n" + migratedZsh).utf8).write(to: zshenv)
+        let before = try fm.attributesOfItem(atPath: shim.path)[.systemFileNumber] as? NSNumber
+        XCTAssertTrue(try CLIRouteShim.migrateLegacyV1IfNeeded(home: tempHome, environment: [:]))
+        XCTAssertFalse(CLIRouteShim.hasLegacyV1Block(home: tempHome, environment: [:]))
+        XCTAssertEqual(try fm.attributesOfItem(atPath: shim.path)[.systemFileNumber] as? NSNumber, before)
+        XCTAssertEqual(try Data(contentsOf: shim), previous)
+        XCTAssertFalse(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+        XCTAssertThrowsError(try CLIRouteShim.install(home: tempHome, environment: [:]))
+        XCTAssertEqual(try Data(contentsOf: shim), previous)
+        try CLIRouteShim.install(home: tempHome, environment: [:], confirmUpgrade: true)
         XCTAssertEqual(try Data(contentsOf: shim), Data(CLIRouteShim.scriptSource.utf8))
         XCTAssertFalse(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+
+        // A copied header is insufficient for refresh, confirmed upgrade or uninstall.
+        let edited = Data("#!/bin/sh\n\(CLIRouteShim.shimSignatureHeader)\necho old-shim\n".utf8)
+        try edited.write(to: shim)
+        XCTAssertThrowsError(try CLIRouteShim.refreshShimIfInstalled(home: tempHome, environment: [:]))
+        XCTAssertThrowsError(try CLIRouteShim.install(home: tempHome, environment: [:], confirmUpgrade: true))
+        XCTAssertThrowsError(try CLIRouteShim.uninstall(home: tempHome, environment: [:]))
+        XCTAssertEqual(try Data(contentsOf: shim), edited)
 
         // Foreign (non-Switcher) binary must be rejected by isInstalled, refresh, install, and uninstall
         let foreignBinary = Data("#!/bin/sh\necho native-claude\n".utf8)

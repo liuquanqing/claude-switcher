@@ -37,12 +37,13 @@ public enum CLIRouteShim {
     /// Opens the owned directory chain `home/.local/share/claude-switcher-route/bin` step-by-step
     /// using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` so no intermediate symlink can redirect shim
     /// inspection or refresh onto a native `claude` binary.
-    private static func openVerifiedBinDirectory(home: URL) throws -> Int32? {
+    private static func openVerifiedBinDirectory(home: URL, allowEmptyRepair: Bool = false) throws -> Int32? {
         let anchorPath = home.resolvingSymlinksInPath().standardizedFileURL.path
         let homeFD = Darwin.open(anchorPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard homeFD >= 0 else { return nil }
         defer { Darwin.close(homeFD) }
 
+        var needsRepair = false
         func step(parentFD: Int32, name: String, requirePrivate700: Bool, label: String) throws -> Int32? {
             let fd = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             if fd < 0 {
@@ -56,7 +57,11 @@ public enum CLIRouteShim {
                 Darwin.close(fd)
                 throw SafetyError("\(label)属主或目录类型校验未通过。")
             }
-            if requirePrivate700 && (info.st_mode & 0o777) != 0o700 {
+            if requirePrivate700 && (info.st_mode & 0o7777) != 0o700 {
+                if allowEmptyRepair {
+                    needsRepair = true
+                    return fd
+                }
                 Darwin.close(fd)
                 throw SafetyError("\(label)权限不是 700。")
             }
@@ -69,7 +74,18 @@ public enum CLIRouteShim {
         defer { Darwin.close(shareFD) }
         guard let rootFD = try step(parentFD: shareFD, name: "claude-switcher-route", requirePrivate700: true, label: "CLI 路由根目录") else { return nil }
         defer { Darwin.close(rootFD) }
-        return try step(parentFD: rootFD, name: "bin", requirePrivate700: true, label: "CLI 路由脚本目录")
+        guard let binFD = try step(parentFD: rootFD, name: "bin", requirePrivate700: true, label: "CLI 路由脚本目录") else { return nil }
+        // RC1 may repair the mode of leftover directories on first install. Never
+        // treat an existing script in a loose directory as an upgrade candidate.
+        if needsRepair {
+            defer { Darwin.close(binFD) }
+            var info = stat()
+            guard Darwin.fstatat(binFD, "claude", &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+                throw SafetyError("CLI 路由目录权限不是 700，未修改现有脚本。")
+            }
+            return nil
+        }
+        return binFD
     }
 
     /// Reads and validates an existing regular Switcher shim script from an already-opened fd
@@ -93,6 +109,9 @@ public enum CLIRouteShim {
               text.contains(shimSignatureHeader) else {
             throw SafetyError("现有 claude 文件不是 Switcher 路由脚本，已拒绝操作。")
         }
+        guard isManagedScript(data) else {
+            throw SafetyError("终端路由脚本已被修改，保留原件，请先检查。")
+        }
         guard let gen = FileGeneration.fromFD(fd, data: data) else {
             throw SafetyError("无法校验路由脚本代次。")
         }
@@ -103,12 +122,7 @@ public enum CLIRouteShim {
     /// user-owned `0700` directories, the shim is a user-owned executable regular Switcher script
     /// (verified via signature header using `O_NONBLOCK`), AND `.zshenv` contains the v2 marker.
     public static func isInstalled(home: URL, environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        guard let binFD = try? openVerifiedBinDirectory(home: home) else { return false }
-        defer { Darwin.close(binFD) }
-        let shimFD = Darwin.openat(binFD, "claude", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard shimFD >= 0 else { return false }
-        defer { Darwin.close(shimFD) }
-        guard (try? readVerifiedSwitcherShim(fd: shimFD, requireExecutable: true)) != nil else { return false }
+        guard (try? existingShim(home: home, requireExecutable: true)) != nil else { return false }
         let zshenv = zshConfigDirectory(home: home, environment: environment).appendingPathComponent(".zshenv")
         guard let resolved = try? resolveStartupTarget(for: zshenv, defaultMode: 0o600),
               let data = resolved.data,
@@ -164,83 +178,49 @@ public enum CLIRouteShim {
         guard let data = resolved.data,
               let text = String(data: data, encoding: .utf8),
               containsLegacyV1Block(in: text) else { return false }
-        try install(home: home, environment: environment,
+        try install(home: home, environment: environment, source: scriptSource,
                     expectedZshenvTarget: resolved.target.standardizedFileURL,
                     expectedZshenvGeneration: resolved.generation)
         return true
     }
 
-    /// Atomically refreshes an already-installed v2 shim script pinned to verified `openat` directory
-    /// descriptors, and ONLY replaces files whose existing content carries the Switcher shim header
-    /// (preventing any possibility of overwriting a native `claude` binary).
+    /// Compatibility entry point. Startup may validate v2, but only Settings may replace it.
     @discardableResult
     public static func refreshShimIfInstalled(home: URL,
                                               environment: [String: String] = ProcessInfo.processInfo.environment) throws -> Bool {
         let zshenv = zshConfigDirectory(home: home, environment: environment).appendingPathComponent(".zshenv")
-        guard let resolvedZsh = try? resolveStartupTarget(for: zshenv, defaultMode: 0o600),
-              let zshData = resolvedZsh.data,
-              let zshText = String(data: zshData, encoding: .utf8),
-              zshText.contains(v2StartMarker), zshText.contains(v2EndMarker) else { return false }
-        guard let binFD = try openVerifiedBinDirectory(home: home) else { return false }
-        defer { Darwin.close(binFD) }
-
-        let shimFD = Darwin.openat(binFD, "claude", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        if shimFD < 0 {
-            if errno == ENOENT { return false }
-            throw SafetyError("CLI 路由脚本不是普通文件，已拒绝自动刷新。")
-        }
-        defer { Darwin.close(shimFD) }
-        let (existingData, expectedGen) = try readVerifiedSwitcherShim(fd: shimFD, requireExecutable: true)
-        let desired = Data(scriptSource.utf8)
-        guard existingData != desired else { return false }
-
-        // Write temp file and atomically renameat inside the SAME verified `binFD`.
-        let tempName = ".claude.tmp.\(UUID().uuidString)"
-        let tmpFD = Darwin.openat(binFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o755)
-        guard tmpFD >= 0 else { throw SafetyError("无法创建路由脚本临时文件。") }
-        var writeFailed = false
-        if Darwin.fchmod(tmpFD, 0o755) != 0 { writeFailed = true }
-        if !writeFailed {
-            desired.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < raw.count {
-                    let n = Darwin.write(tmpFD, base.advanced(by: written), raw.count - written)
-                    if n <= 0 { writeFailed = true; break }
-                    written += n
-                }
-            }
-        }
-        Darwin.close(tmpFD)
-        if writeFailed {
-            _ = Darwin.unlinkat(binFD, tempName, 0)
-            throw SafetyError("无法写入更新后的路由脚本。")
-        }
-        let recheckFD = Darwin.openat(binFD, "claude", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard recheckFD >= 0 else {
-            _ = Darwin.unlinkat(binFD, tempName, 0)
-            throw SafetyError("路由脚本在刷新期间被外部修改，已拒绝覆盖。")
-        }
-        defer { Darwin.close(recheckFD) }
-        guard let (_, recheckGen) = try? readVerifiedSwitcherShim(fd: recheckFD, requireExecutable: true),
-              recheckGen == expectedGen else {
-            _ = Darwin.unlinkat(binFD, tempName, 0)
-            throw SafetyError("路由脚本在刷新期间被外部修改，已拒绝覆盖。")
-        }
-        if Darwin.renameat(binFD, tempName, binFD, "claude") != 0 {
-            _ = Darwin.unlinkat(binFD, tempName, 0)
-            throw SafetyError("无法原子更新路由脚本。")
-        }
-        return true
+        guard let data = try resolveStartupTarget(for: zshenv, defaultMode: 0o600).data,
+              let text = String(data: data, encoding: .utf8),
+              text.contains(v2StartMarker), text.contains(v2EndMarker) else { return false }
+        _ = try existingShim(home: home, requireExecutable: true)
+        return false
     }
 
-    /// Hardened POSIX `/bin/sh` shim (r2+):
-    /// - All variables are braced (`${var}`) to prevent macOS `/bin/sh` UTF-8 identifier parsing bugs under `set -u`.
-    /// - Probes official `claude` locations in order (`~/.local/bin/claude`, `/opt/homebrew/bin/claude`, `/usr/local/bin/claude`).
-    /// - Validates both `~/.claude-switcher-cli` root and target directory (non-symlink, dir, owner, 700).
-    /// - Rejects inherited auth/provider override env vars when routing to a managed subscription directory.
-    /// - Fails closed (`rc=78`) on invalid/sentinel/symlink/missing-while-managed routes with an uninstall recovery hint.
-    public static let scriptSource: String = #"""
+    private static func existingShim(home: URL, requireExecutable: Bool, allowEmptyRepair: Bool = false) throws -> (data: Data, generation: FileGeneration)? {
+        guard let binFD = try openVerifiedBinDirectory(home: home, allowEmptyRepair: allowEmptyRepair) else { return nil }
+        defer { Darwin.close(binFD) }
+        let fd = Darwin.openat(binFD, "claude", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw SafetyError("CLI 路由脚本不是普通文件，未修改。")
+        }
+        defer { Darwin.close(fd) }
+        return try readVerifiedSwitcherShim(fd: fd, requireExecutable: requireExecutable)
+    }
+
+    public static func needsUpgrade(home: URL) -> Bool {
+        guard let snapshot = try? existingShim(home: home, requireExecutable: false) else { return false }
+        return snapshot.data != Data(scriptSource.utf8)
+    }
+
+    /// Pin the executable selected at installation. No additional helper or service is installed.
+    public static var scriptSource: String {
+        scriptSource(executable: Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0]))
+    }
+
+    static func scriptSource(executable: URL) -> String {
+        let quoted = "'" + executable.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let body = #"""
 #!/bin/sh
 # Claude Switcher CLI 路由脚本（自动生成；卸载请用 Switcher 或删除 ~/.local/share/claude-switcher-route）
 set -u
@@ -263,103 +243,29 @@ resolve_real() {
   die "找不到真正的 claude（已检查 ~/.local/bin/claude、/opt/homebrew/bin/claude、/usr/local/bin/claude）"
 }
 
-check_private_dir() {
-  [ -L "${1}" ] && die "${2}不能是软链：${1}"
-  [ -d "${1}" ] || die "${2}不存在：${1}"
-  [ -O "${1}" ] || die "${2}不归当前用户：${1}"
-  cs_mode=$(stat -f '%Lp' "${1}" 2>/dev/null) || die "读不到${2}权限：${1}"
-  [ "${cs_mode}" = 700 ] || die "${2}权限是 ${cs_mode}，要求 700：${1}"
-}
-
-check_auth_env_overrides() {
-  # Block any non-empty ANTHROPIC_* variable (matches AuthenticationConfiguration.envAuthPrefixes)
-  anth_hit=$(/usr/bin/env | /usr/bin/awk -F= '/^ANTHROPIC_[A-Za-z0-9_]+=.+/ { print $1; exit }')
-  if [ -n "${anth_hit}" ]; then
-    die "当前环境包含 ${anth_hit}，会覆盖 Switcher 订阅账号，已拒绝启动（如需使用 API/第三方，请显式设置 CLAUDE_CONFIG_DIR 或取消该变量）"
-  fi
-  for key in CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_SCOPES \
-             CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR \
-             CLAUDE_ENV_FILE CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST AWS_BEARER_TOKEN_BEDROCK \
-             CLAUDE_CODE_CLIENT_CERT CLAUDE_CODE_CLIENT_KEY CLAUDE_CODE_CLIENT_KEY_PASSPHRASE; do
-    eval "val=\${${key}-}"
-    if [ -n "${val}" ]; then
-      die "当前环境包含 ${key}，会覆盖 Switcher 订阅账号，已拒绝启动（如需使用 API/第三方，请显式设置 CLAUDE_CONFIG_DIR 或取消该变量）"
-    fi
-  done
-  for sw in CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE \
-            CLAUDE_CODE_USE_ANTHROPIC_AWS \
-            CLAUDE_CODE_SKIP_BEDROCK_AUTH CLAUDE_CODE_SKIP_VERTEX_AUTH CLAUDE_CODE_SKIP_FOUNDRY_AUTH; do
-    eval "val=\${${sw}-}"
-    case "${val}" in
-      ""|0|false|FALSE|False|no|NO|No) ;;
-      *) die "当前环境启用了 ${sw}，会覆盖 Switcher 订阅账号，已拒绝启动（如需使用第三方，请显式设置 CLAUDE_CONFIG_DIR 或取消该变量）" ;;
-    esac
-  done
-}
-
 REAL=$(resolve_real) || exit 78
-CS_SUPPORT="${CLAUDE_SWITCHER_SUPPORT_DIR:-${HOME}/Library/Application Support/ClaudeSwitcher}"
-ROUTE_FILE="${CS_SUPPORT}/current-cli-dir"
-REASON_FILE="${CS_SUPPORT}/current-cli-dir-reason"
-STATUS_FILE="${CS_SUPPORT}/current-cli-route-status.json"
-BINDINGS="${CS_SUPPORT}/cli-bindings.json"
-ROOT="${HOME}/.claude-switcher-cli"
-
-if [ -n "${CLAUDE_CONFIG_DIR-}" ]; then
-  if [ "${CLAUDE_SWITCHER_ROUTE-}" != "${CLAUDE_CONFIG_DIR}" ]; then
-    exec "${REAL}" "$@"
-  fi
-fi
-unset CLAUDE_CONFIG_DIR CLAUDE_SWITCHER_ROUTE
-
-[ -L "${ROUTE_FILE}" ] && die "路由文件不能是软链：${ROUTE_FILE}"
-if [ ! -e "${ROUTE_FILE}" ]; then
-  if [ -e "${BINDINGS}" ] || [ -L "${BINDINGS}" ] || [ -e "${STATUS_FILE}" ] || [ -L "${STATUS_FILE}" ] || [ -e "${REASON_FILE}" ] || [ -L "${REASON_FILE}" ]; then
-    die "Switcher 在管但路由文件缺失：${ROUTE_FILE}（请在 Switcher 重选账号；如已卸载，删除 ~/.local/share/claude-switcher-route 即可恢复）"
-  fi
-  exec "${REAL}" "$@"
-fi
-[ -f "${ROUTE_FILE}" ] || die "路由文件不是普通文件：${ROUTE_FILE}"
-[ -r "${ROUTE_FILE}" ] || die "路由文件不可读：${ROUTE_FILE}"
-
-dir=$(head -n 1 "${ROUTE_FILE}")
-dir=${dir%/}
-[ -n "${dir}" ] || die "路由文件为空：${ROUTE_FILE}"
-if [ "${dir}" = "INVALID" ]; then
-  reason=""
-  if [ ! -L "${REASON_FILE}" ] && [ -f "${REASON_FILE}" ] && [ -O "${REASON_FILE}" ] && [ -r "${REASON_FILE}" ]; then
-    reason_mode=$(stat -f '%Lp' "${REASON_FILE}" 2>/dev/null || true)
-    if [ "${reason_mode}" = 600 ]; then
-      reason=$(LC_ALL=C /usr/bin/tr -d '\000' < "${REASON_FILE}" 2>/dev/null | LC_ALL=C /usr/bin/awk '{ gsub(/[\001-\037\177]/, " "); gsub(/\302[\200-\237]/, " "); print substr($0, 1, 512); exit }' || true)
-    fi
-  fi
-  if [ -n "${reason}" ]; then
-    die "当前 CLI 路由已暂停：${reason}（详情：${STATUS_FILE}；如已卸载，删除 ~/.local/share/claude-switcher-route 即可恢复）"
-  fi
-  die "当前 CLI 路由准备未完成或已失效，请在 Switcher 中检查账号状态（如已卸载，删除 ~/.local/share/claude-switcher-route 即可恢复）"
-fi
-
-if [ "${dir}" = "${HOME}/.claude" ]; then
-  exec "${REAL}" "$@"
-fi
-
-check_auth_env_overrides
-
-case "${dir}" in
-  "${ROOT}"/*) ;;
-  *) die "路由目录不在 ${ROOT} 下：${dir}" ;;
-esac
-name=${dir#"${ROOT}"/}
-case "${name}" in
-  */*|''|.|..) die "路由目录必须是 ${ROOT} 下的具名子目录：${dir}" ;;
-esac
-
-check_private_dir "${ROOT}" "账号根目录"
-check_private_dir "${dir}" "路由目录"
-
-export CLAUDE_CONFIG_DIR="${dir}"
-exec "${REAL}" "$@"
+SWITCHER=\#(quoted)
+[ -x "${SWITCHER}" ] || die "找不到 Claude Switcher，请确认应用位置并重新设置终端跟随。"
+exec "${SWITCHER}" --switcher-cli-route "${REAL}" "$@"
 """# + "\n"
+        return body + "# Claude Switcher SHA256 " + CLILaunchRoute.digest(Data(body.utf8)) + "\n"
+    }
+
+    private static func isManagedScript(_ data: Data) -> Bool {
+        switch CLILaunchRoute.digest(data) {
+        case "480def6e46374b9523ac50275c11b6aef8447f6a7d3d47e453538a51fc4e9deb", // 1.3.8
+             "70ab888e4e42e894bfa3ea54127c3019ef2c3c7db2d847d7b066e3d0ee7356ff": // 1.3.9-rc.1
+            return true
+        default:
+            // Regenerate the entire script, allowing only the original quoted app path to vary.
+            guard let text = String(data: data, encoding: .utf8),
+                  let start = text.range(of: "\nSWITCHER='"),
+                  let end = text.range(of: "'\n[ -x ", range: start.upperBound..<text.endIndex) else { return false }
+            let path = text[start.upperBound..<end.lowerBound].replacingOccurrences(of: "'\\''", with: "'")
+            guard path.hasPrefix("/") else { return false }
+            return data == Data(scriptSource(executable: URL(fileURLWithPath: path, isDirectory: false)).utf8)
+        }
+    }
 
     public static let zshenvBlock: String = """
 \(v2StartMarker)
@@ -525,7 +431,7 @@ _cs_route_path
             guard (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
                 throw SafetyError("\(label)不是当前用户的普通目录，未安装。")
             }
-            if (info.st_mode & 0o777) != 0o700 {
+            if (info.st_mode & 0o7777) != 0o700 {
                 guard Darwin.chmod(url.path, 0o700) == 0 else {
                     throw SafetyError("无法将\(label)权限设为 700。")
                 }
@@ -538,11 +444,17 @@ _cs_route_path
         }
     }
 
-    public static func install(home: URL, environment: [String: String] = ProcessInfo.processInfo.environment) throws {
-        try install(home: home, environment: environment, expectedZshenvTarget: nil, expectedZshenvGeneration: nil)
+    public static func install(home: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+                               confirmUpgrade: Bool = false) throws {
+        try install(home: home, environment: environment, confirmUpgrade: confirmUpgrade, source: scriptSource)
     }
 
-    private static func install(home: URL, environment: [String: String],
+    static func install(home: URL, environment: [String: String], confirmUpgrade: Bool = false, source: String) throws {
+        try install(home: home, environment: environment, confirmUpgrade: confirmUpgrade, source: source,
+                    expectedZshenvTarget: nil, expectedZshenvGeneration: nil)
+    }
+
+    private static func install(home: URL, environment: [String: String], confirmUpgrade: Bool = false, source: String,
                                 expectedZshenvTarget: URL?, expectedZshenvGeneration: FileGeneration?) throws {
         let binDir = binDirectory(home: home)
         let routeRoot = binDir.deletingLastPathComponent()
@@ -550,14 +462,11 @@ _cs_route_path
         let zshDir = zshConfigDirectory(home: home, environment: environment)
 
         // Preflight ALL targets BEFORE any write (capturing data + generation from the same fd).
-        let shimSnapshot = try FileGeneration.readAndCapture(at: shim)
-        if let existingShimData = shimSnapshot?.data {
-            guard let existingText = String(data: existingShimData, encoding: .utf8),
-                  existingText.contains(shimSignatureHeader) else {
-                throw SafetyError("目标位置已存在非 Switcher 的 claude 文件，已拒绝覆盖。")
-            }
+        let migrating = expectedZshenvTarget != nil
+        let shimSnapshot = try existingShim(home: home, requireExecutable: migrating, allowEmptyRepair: true)
+        if let shimSnapshot, shimSnapshot.data != Data(source.utf8), !confirmUpgrade, !migrating {
+            throw SafetyError("已有终端路由脚本，请在设置中确认升级。")
         }
-        let shimExistedBefore = shimSnapshot != nil
         let previousShimData = shimSnapshot?.data
         let shimExpectedBefore = shimSnapshot?.generation
 
@@ -593,8 +502,18 @@ _cs_route_path
         // Apply with generation-checked writes and explicit rollback error reporting on failure.
         try ensurePrivateDir(routeRoot, label: "CLI 路由根目录")
         try ensurePrivateDir(binDir, label: "CLI 路由脚本目录")
-        let writtenShimGen = try writeFileStrictly(Data(scriptSource.utf8), to: shim, mode: 0o755,
+        let writtenShimGen: FileGeneration?
+        if migrating, let shimExpectedBefore {
+            // Remove the legacy export even in mixed installations. Keep v2 untouched
+            // until the user explicitly upgrades it in Settings.
+            guard try existingShim(home: home, requireExecutable: true)?.generation == shimExpectedBefore else {
+                throw SafetyError("CLI 路由脚本在迁移期间被外部修改，已中止迁移。")
+            }
+            writtenShimGen = nil
+        } else {
+            writtenShimGen = try writeFileStrictly(Data(source.utf8), to: shim, mode: 0o755,
                                                    expectedGeneration: .some(shimExpectedBefore))
+        }
 
         var applied: [PreparedFileWrite] = []
         do {
@@ -631,10 +550,10 @@ _cs_route_path
                 }
             }
             do {
-                if shimExistedBefore, let prevShim = previousShimData {
+                if let writtenShimGen, let prevShim = previousShimData {
                     _ = try writeFileStrictly(prevShim, to: shim, mode: 0o755,
                                               expectedGeneration: .some(writtenShimGen))
-                } else {
+                } else if let writtenShimGen {
                     let current = try FileGeneration.capture(at: shim)
                     guard current == writtenShimGen else {
                         throw SafetyError("路由脚本已被外部修改，跳过回滚删除。")
@@ -661,6 +580,9 @@ _cs_route_path
         let binDir = binDirectory(home: home)
         let routeRoot = binDir.deletingLastPathComponent()
         let zshDir = zshConfigDirectory(home: home, environment: environment)
+
+        // Check intermediate .local/share components too, before touching any hooks.
+        _ = try existingShim(home: home, requireExecutable: false)
 
         func openOwnedDirIfPresent(_ url: URL, label: String) throws -> Int32? {
             let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)

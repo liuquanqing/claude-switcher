@@ -14,6 +14,7 @@ let package = Package(
         .executableTarget(name: "ClaudeGuard", dependencies: ["SwitcherCore"]),
         .executableTarget(name: "ClaudeUpdater", dependencies: ["SwitcherCore"]),
         .executableTarget(name: "ClaudeSessionTransfer", dependencies: ["SwitcherCore"]),
-        .testTarget(name: "SwitcherCoreTests", dependencies: ["SwitcherCore"])
+        .executableTarget(name: "CLILaunchFixture", dependencies: ["SwitcherCore"], path: "Tests/CLILaunchFixture"),
+        .testTarget(name: "SwitcherCoreTests", dependencies: ["SwitcherCore", "CLILaunchFixture"])
     ]
 )
