@@ -80,10 +80,9 @@ enum CLITerminalLaunch {
             if let attempt {
                 signInParts.append("--debug-file " + quote(attempt.rawLog.standardizedFileURL.path))
             }
+            // Keep the intended identity in the local prompt. Let the user select the
+            // browser account, then verify the CLI identity before accepting the binding.
             signInParts.append("auth login --claudeai")
-            if let email = CLILoginDiagnostics.sanitizedEmailHint(binding.identity.email) {
-                signInParts.append("--email " + quote(email))
-            }
         }
         let arguments = signInParts.isEmpty ? "" : " " + signInParts.joined(separator: " ")
         let instructions = intent == .signIn && !authorizationInstructions.isEmpty

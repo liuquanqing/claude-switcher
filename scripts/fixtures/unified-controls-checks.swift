@@ -379,6 +379,14 @@ private extension CLIConnectionOperations {
         didVerifyLogin: { _, candidate in verifiedLogins.append(candidate) },
         localRecord: { _, candidate in candidate?.choice == .isolated ? .notPrepared : .differentAccount },
         restoreLegacyBackup: { _ in preconditionFailure("opening and changing directories never restore a backup") })
+    let staleOpen = CLIConnectionController(operations: multiAccountOperations)
+    await staleOpen.choose(.isolated, allowSignIn: false)
+    require(staleOpen.phase == .unconfirmed && terminalIntents.isEmpty && heldBinding == separateBinding,
+            "an Open action does not start browser sign-in when the last probe reports signed out")
+    routeStatus = .matched
+    await staleOpen.choose(.isolated, allowSignIn: false)
+    require(terminalIntents == [.open], "Open reuses a verified login with no authorization prompt")
+    preparations = 0; inspections = []; terminalIntents = []; verifiedLogins = []; routeStatus = .notLoggedIn
     let multiAccount = CLIConnectionController(operations: multiAccountOperations)
     await multiAccount.open()
     require(multiAccount.expectedProfile == arbitraryProfile.profile && multiAccount.preferredChoice == .isolated
@@ -526,8 +534,8 @@ private extension CLIConnectionOperations {
     [ "$HTTPS_PROXY" = 'http://127.0.0.1:9876' ] || exit 12
     [ "$NO_PROXY" = 'localhost,127.0.0.1,::1' ] || exit 13
     [ -z "${ALL_PROXY-}${all_proxy-}" ] || exit 16
-    [ "$#" = 7 ] && [ "$1" = '--setting-sources' ] && [ -z "$2" ] &&
-        [ "$3 $4 $5 $6 $7" = 'auth login --claudeai --email a@example.invalid' ] || exit 14
+    [ "$#" = 5 ] && [ "$1" = '--setting-sources' ] && [ -z "$2" ] &&
+        [ "$3 $4 $5" = 'auth login --claudeai' ] || exit 14
     IFS= read -r code
     [ "$code" = 'fictional-code' ] || exit 15
     printf official-login-fixture
@@ -542,13 +550,26 @@ private extension CLIConnectionOperations {
             "ALL_PROXY": "http://127.0.0.1:1082"],
         timeoutSeconds: 5, graceSeconds: 1, input: Data("fictional-code\n".utf8))
     require(signInFixture.status == 0 && signInFixture.text == directions + "\n\nofficial-login-fixture",
-            "the launcher shows directions, passes --email, unsets ALL_PROXY, and passes standard input directly to native auth")
+            "the launcher shows directions, omits the email hint, unsets ALL_PROXY, and passes standard input directly to native auth")
+    for (language, web, longCode) in [("zh", "6 位验证码只填在最初请求邮件的网页", "长授权码"),
+                                     ("en", "6-digit verification code only on the page", "longer authorization code")] {
+        let guide = appText("cli.authorizationTerminalInstructions", language: language, arguments: ["account": "Demo"])
+        try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy,
+                                     intent: .signIn, authorizationInstructions: guide)
+            .write(to: launcher, atomically: true, encoding: .utf8)
+        let output = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
+            arguments: [launcher.path], inherited: ["HOME": quotedHome.path, "EXPECTED_CLI_DIR": separate.directory.path],
+            timeoutSeconds: 5, graceSeconds: 1, input: Data("fictional-code\n".utf8))
+        require(output.status == 0 && output.text.contains(web) && output.text.contains(longCode)
+                && output.text.hasSuffix("official-login-fixture"), "browser verification and terminal authorization stay distinct")
+    }
     let attemptDiagDir = root.appendingPathComponent("Diagnostics", isDirectory: true)
     let attemptFail = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-fail")
     let failLauncher = root.appendingPathComponent("launch-fail.command")
     try """
     #!/bin/sh
     [ "$1" = '--setting-sources' ] && [ -z "$2" ] && [ "$3" = '--debug-file' ] || exit 21
+    [ "$#" = 7 ] && [ "$5 $6 $7" = 'auth login --claudeai' ] || exit 22
     printf '2026-12-08 [ERROR] oauth_callback_authorize_error\\n' > "$4"
     exit 1
     """.write(to: fakeCLI, atomically: true, encoding: .utf8)

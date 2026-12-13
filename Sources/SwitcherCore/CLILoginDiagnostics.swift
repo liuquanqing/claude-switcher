@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 /// Secret-free helpers for official `claude auth login` invocations:
-/// - validates email hints before passing `--email` to prevent option injection,
+/// - validates email labels for the local account prompt,
 /// - exclusively creates a per-attempt `0700` directory via `mkdir` + `O_DIRECTORY | O_NOFOLLOW`
 ///   so concurrent attempts cannot collide and pre-existing files/hardlinks/symlinks cannot be truncated,
 /// - reads only fixed enum failure codes via `O_NOFOLLOW | O_NONBLOCK` with `0600`/owner/nlink checks.
@@ -39,11 +39,11 @@ public enum CLILoginDiagnostics {
                 case .staleAuthorizationTab:
                     return "A stale authorization tab conflicted (state mismatch). Close old claude.ai tabs and retry from Claude Switcher."
                 case .browserAuthorizationCanceled:
-                    return "Browser authorization was canceled or refused. If your default browser is signed into another account, open the fallback link in a private window and paste the code."
+                    return "Browser authorization was canceled or refused. If your default browser is signed into another account, open the fallback link in a private window and authorize the intended account."
                 case .codeRefused:
                     return "The authorization code was expired, incomplete, or already used. Retry from Claude Switcher for a new link."
                 case .localCallbackUnavailable:
-                    return "Could not start the local callback listener. Use the fallback link in Terminal and paste the code."
+                    return "Could not start the local callback listener. Open the fallback link in a browser. Only paste a longer authorization code into Terminal if prompted after approval."
                 case .keychainSaveFailed:
                     return "Browser sign-in succeeded, but saving to macOS Keychain failed. Check Keychain access and retry."
                 case .networkOrProxyInterrupted:
@@ -60,7 +60,7 @@ public enum CLILoginDiagnostics {
             case .codeRefused:
                 return "授权码已过期、不完整或已使用，请回到 Switcher 重试获取新链接。"
             case .localCallbackUnavailable:
-                return "无法启动本机回调端口，请直接使用终端里的备用链接并粘贴授权码。"
+                return "无法自动返回。请在浏览器打开备用链接，只有授权后网页另给的长授权码才粘回终端。"
             case .keychainSaveFailed:
                 return "浏览器已授权，但未能写入 macOS 钥匙串，请检查钥匙串权限后重试。"
             case .networkOrProxyInterrupted:
@@ -69,7 +69,7 @@ public enum CLILoginDiagnostics {
         }
     }
 
-    /// Returns a safe `--email` hint or `nil` when empty, malformed, or potentially option-injecting.
+    /// Returns a safe local account label or `nil` when empty, malformed, or potentially option-injecting.
     public static func sanitizedEmailHint(_ email: String?) -> String? {
         guard let raw = email?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty, raw.count <= 254, !raw.hasPrefix("-") else { return nil }

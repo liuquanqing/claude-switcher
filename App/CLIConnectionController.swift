@@ -236,7 +236,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
 
     private func inspectAndOpen(_ candidate: CLIBinding, access: CLIConnectionAccess,
                                 context: CLIConnectionContext, generation: Int,
-                                offerRestoreIfSignedOut: Bool) async throws {
+                                offerRestoreIfSignedOut: Bool, allowSignIn: Bool = true) async throws {
         let status = try await access.status(candidate)
         guard stillCurrent(context, generation: generation) else { return }
         if candidate.choice == .defaultLogin, status == .notLoggedIn || status == .different {
@@ -264,6 +264,13 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 localRecord = .differentAccount
                 detail = operations.mismatchDetail(candidate, context)
             }
+            return
+        }
+        if status == .notLoggedIn && !allowSignIn {
+            // Never turn an Open click into a sign-in if the last status probe changed.
+            checkedAt = Date()
+            phase = .unconfirmed
+            detail = "当前账号的终端未登录。"
             return
         }
         try await select(candidate, status: status, access: access, context: context, generation: generation)
@@ -310,7 +317,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
             }
         }
     }
-    func choose(_ selected: CLIBindingChoice) async {
+    func choose(_ selected: CLIBindingChoice, allowSignIn: Bool = true) async {
         contextDidChange()
         guard !isBusy else { return }
         guard let context, context.identity.isComplete else {
@@ -329,7 +336,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 ?? operations.make(selected, context.identity)
             let access = try await operations.access()
             guard stillCurrent(context, generation: generation) else { return }
-            try await inspectAndOpen(chosen, access: access, context: context, generation: generation, offerRestoreIfSignedOut: false)
+            try await inspectAndOpen(chosen, access: access, context: context, generation: generation, offerRestoreIfSignedOut: false, allowSignIn: allowSignIn)
         } catch {
             guard stillCurrent(context, generation: generation) else { return }
             recordFailure(error)
@@ -391,7 +398,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 phase = .waitingForLogin
                 lastFailureReason = operations.lastLoginDiagnostic() ?? previousFailure
                 detail = lastFailureReason == nil
-                    ? "Claude Code 尚未确认登录完成。请在浏览器和终端完成授权后再核对。"
+                    ? "终端还在等待授权。6 位验证码请填在最初请求邮件的网页，完成授权后再检查。"
                     : nil
             case .different:
                 let failure = operations.lastLoginDiagnostic() ?? previousFailure

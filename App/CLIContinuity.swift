@@ -156,7 +156,8 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
             }
             await cliConnection.reSignInIsolated(for: .init(profile: current, identity: identity))
         case .upgrade: upgradeCLIRouteShim()
-        case .login, .expiry: await openTerminalFromHeader()
+        case .login: await openTerminalFromHeader(allowSignIn: true)
+        case .expiry: await openTerminalFromHeader()
         }
     }
 }

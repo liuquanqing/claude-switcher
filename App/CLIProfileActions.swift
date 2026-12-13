@@ -42,7 +42,7 @@ import SwitcherCore
     }
 
     /// The header opens the checked account or starts its official login.
-    func openTerminalFromHeader() async {
+    func openTerminalFromHeader(allowSignIn: Bool = false) async {
         guard protection.desktopScope == .subscription, !terminalSelectionBusy else { return }
         banner = nil
         if cliConnection.phase == .waitingForLogin {
@@ -71,7 +71,7 @@ import SwitcherCore
             }
             guard desktopMatchesCLI(expected) else { return }
             guard let route = updateCLIRoute() else {
-                if cliConnection.localRecord == .differentAccount,
+                if allowSignIn, cliConnection.localRecord == .differentAccount,
                    cliConnection.currentBinding?.choice == .isolated {
                     await cliConnection.reSignInIsolated(for: .init(profile: current, identity: expected))
                 } else { banner = cliRouteError }
@@ -81,7 +81,9 @@ import SwitcherCore
                 banner = cliStatusDetail ?? "登录状态暂未确认，请稍后重试。"
                 return
             }
-            await cliConnection.choose(route.choice)
+            guard allowSignIn || cliStatus != .needsLogin else { return }
+            await cliConnection.choose(route.choice, allowSignIn: allowSignIn)
+            if !allowSignIn && cliConnection.phase == .unconfirmed { await refreshCLI() }
             return
         }
         let usesDefault = (active?.snapshot?.identity).map { cliObservedIdentity?.samePrincipal(as: $0) == true } ?? false
