@@ -58,7 +58,8 @@ cat SHA256SUMS
 
 ## 4. 开启保护与终端自动路由（可选）
 
-- **终端自动切换路由（PATH 路由脚本）**：如需普通终端中的 `claude` 自动跟随当前账号，在菜单中点击「安装终端自动切换路由」（写入 `~/.local/share/claude-switcher-route/bin/claude` 及 shell PATH 钩子，不导出全局 `CLAUDE_CONFIG_DIR`，不影响 Claude Desktop 原生 `~/.claude`）。不需要时在菜单一键卸载即可原子清理脚本与钩子。
+- **1.3.9** 已启用旧版终端路由的用户，请在设置选择「更新终端跟随」。更新前旧脚本不具备新版的逐次检查。遇到未登录，在右上角选择登录当前账号。状态不明时先重新检查，详见[终端跟随说明](design/cli-directory-link/README.md)。
+- **终端自动切换路由（PATH 路由脚本）**：如需普通终端中的 `claude` 自动跟随当前账号，在菜单中点击「启用终端跟随桌面」（写入 `~/.local/share/claude-switcher-route/bin/claude` 及 shell PATH 钩子，不导出全局 `CLAUDE_CONFIG_DIR`，不影响 Claude Desktop 原生 `~/.claude`）。不需要时在菜单一键卸载即可原子清理脚本与钩子。
 - **后台网络保护**：在设置中填写目标出口国家（两位国家代码，例如 `SG`），选择代理检测方式（Shadowrocket 或自动/TUN），然后启用保护。启用后：
 
 - 会在 `~/Library/LaunchAgents/` 下注册用户级任务 `dev.claudeswitcher.guard`，大约每 10 秒复查一次。
