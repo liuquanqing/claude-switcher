@@ -8,6 +8,18 @@ final class CLIReportedStatusTests: XCTestCase {
         extras.forEach { value[$0.key] = $0.value }
         return try CLIReportedStatus(data: CLIJSON.encode(value))
     }
+    func testDeadlineIsOnlyAnOptionalNativeVersionedHint() throws {
+        let text = "2027-01-01T00:00:00.000Z"
+        let iso = try report(["loginExpiresAt": text])
+        XCTAssertEqual(iso.expectedEnd(version: "2.1.318"), Date(timeIntervalSince1970: 1798761600))
+        XCTAssertNil(iso.expectedEnd(version: "2.1.317"))
+        XCTAssertNil(iso.expectedEnd(version: nil))
+        XCTAssertNil(try report(["loginExpiresAt": NSNull()]).expectedEnd(version: "2.1.337"))
+        XCTAssertNil(try report(["loginExpiresAt": "bad"]).expectedEnd(version: "2.1.337"))
+        XCTAssertNil(try report(["loginExpiresAt": text, "authMethod":"api_key"]).expectedEnd(version: "2.1.337"))
+        XCTAssertTrue(try report(["loginExpiresAt":"2001-01-01T00:00:00Z"]).loggedIn)
+    }
+
     func testLocalReportCanBeReadWithoutCredentialValues() throws {
         let value = try report()
         XCTAssertTrue(value.loggedIn); XCTAssertEqual(value.authMethod, "claude.ai")

@@ -13,7 +13,7 @@ enum BoundedCLICommand {
     private static func untrack(_ pid: Int32) { ownLock.lock(); own.remove(pid); ownLock.unlock() }
     static func run(home: URL, executable: URL, arguments: [String], inherited: [String: String],
                                 timeoutSeconds: TimeInterval, graceSeconds: TimeInterval, combineStderr: Bool = true,
-                                input: Data? = nil, workingDirectory: URL? = nil) async throws -> Output {
+                                input: Data? = nil, workingDirectory: URL? = nil, observeStatus: Bool = false) async throws -> Output {
         try await Task.detached(priority: .utility) {
             let temporaryDirectory: URL?
             let directory: URL
@@ -73,8 +73,14 @@ enum BoundedCLICommand {
                     try process.run()
                     track(process.processIdentifier)
                     try? output.fileHandleForWriting.close()
-                    DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: terminate)
-                    DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds + graceSeconds, execute: forceStop)
+                    // auth status may itself be finishing an official login refresh. CLIStatusReader
+                    // times out its observer separately. Never interrupt that write for a UI deadline.
+                    let statusProbe = arguments == ["auth", "status"] && observeStatus
+                    // A hung helper must not occupy its per-directory slot forever. This
+                    // infrastructure watchdog only owns our noninteractive status child.
+                    let watchdog = statusProbe ? max(180, timeoutSeconds) : timeoutSeconds
+                    DispatchQueue.global().asyncAfter(deadline: .now() + watchdog, execute: terminate)
+                    DispatchQueue.global().asyncAfter(deadline: .now() + watchdog + graceSeconds, execute: forceStop)
                 } catch {
                     process.terminationHandler = nil
                     terminate.cancel(); forceStop.cancel()

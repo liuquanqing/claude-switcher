@@ -15,9 +15,7 @@ struct DesktopOnlySwitchOffer: Equatable {
         await switchDesktopOnly(from: offer.source, to: offer.target, announce: true)
     }
 
-    /// The desktop moves first; the default CLI login then follows the account through
-    /// `CLIDefaultMirror`. A CLI preparation problem never blocks the desktop and never
-    /// signs the terminal out; the mismatch is reported instead.
+    /// Desktop and CLI outcomes are independent. Never publish an unchecked login.
     func switchDesktopOnly(from source: String, to target: String, announce: Bool = false) async {
         banner = nil; busy = "检查网络与桌面档案…"
         defer { busy = nil }
@@ -61,14 +59,19 @@ struct DesktopOnlySwitchOffer: Equatable {
                 // New `claude` processes follow the desktop through the route file; no credential moves.
                 setCLIFollowPending(nil)
                 resumeCLIRouteAfterSwitch()
-                let route = updateCLIRoute()
                 cliConnection.contextDidChange()
                 await refreshCLI(verify: false)
-                if route == nil, let routeError = cliRouteError {
-                    banner = "桌面已切换；CLI 路由未就绪：\(routeError)"
-                } else if announce {
-                    banner = "桌面已切换。"
-                }
+                guard current == target else { return }
+                if cliShimInstalled {
+                    if followPrompt != nil {
+                        // One persistent, actionable row. Do not stack a second notification.
+                        banner = nil
+                    } else if cliStatus == .otherAuthentication || cliStatus == .unsupportedStorage {
+                        banner = "桌面已切换，终端由其他配置管理。"
+                    } else if verifiedRoute == nil || cliRouteError != nil {
+                        banner = "桌面已切换，终端跟随待确认。"
+                    } else if announce { banner = "桌面和终端已对齐。" }
+                } else if announce { banner = "桌面已切换。" }
                 return
             }
             let follow = await followDefaultCLI(to: target, terminalsBefore: terminalsBefore)

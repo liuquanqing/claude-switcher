@@ -54,14 +54,29 @@ public struct CLIBindingRepository {
         do { return try JSONDecoder().decode([String: CLIBinding].self, from: Data(contentsOf: file)) }
         catch let e as CocoaError where e.code == .fileNoSuchFile || e.code == .fileReadNoSuchFile { return [:] }
     }
+    /// A directory already assigned to another account stays unavailable, even if the
+    /// browser just signed this account into that directory. Never adopt a foreign hash.
+    public func permits(_ binding: CLIBinding) throws -> Bool {
+        try binding.validate(home: home)
+        let path = binding.directory.standardizedFileURL.path
+        let key = try CLIBinding.key(binding.identity)
+        if binding.choice == .isolated {
+            let name = binding.directory.lastPathComponent
+            if name.count == 64 && name.allSatisfy({ $0.isHexDigit }) && name != key { return false }
+        }
+        return try !read().contains { otherKey, other in
+            otherKey != key && other.directory.standardizedFileURL.path.caseInsensitiveCompare(path) == .orderedSame
+        }
+    }
+
     public func load(_ identity: CLIIdentity) throws -> CLIBinding? {
         guard let result = try read()[CLIBinding.key(identity)] else { return nil }
         guard result.identity.samePrincipal(as: identity) else { throw SafetyError("CLI 关联身份不一致，未打开。") }
-        try result.validate(home: home)
+        guard try permits(result) else { throw SafetyError("该终端目录已关联其他账号，请检查账号归属。") }
         return result
     }
     public func save(_ binding: CLIBinding) throws {
-        try binding.validate(home: home)
+        guard try permits(binding) else { throw SafetyError("该终端目录已关联其他账号，请检查账号归属。") }
         var bindings = try read()
         bindings[try CLIBinding.key(binding.identity)] = binding
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,

@@ -54,9 +54,13 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     var isBusy: Bool { phase == .checking || phase == .opening }
     private let operations: CLIConnectionOperations
     private var binding: CLIBinding?
-    /// An isolated directory currently undergoing sign-in before being persisted/published to routes.
-    private var pendingIsolatedBinding: CLIBinding?
+    /// The exact directory awaiting sign-in. A previous verified binding may still be in use.
+    private var pendingLoginBinding: CLIBinding?
     var currentBinding: CLIBinding? { binding }
+    var authorizationChoice: CLIBindingChoice? {
+        guard phase == .waitingForLogin else { return nil }
+        return (pendingLoginBinding ?? binding)?.choice
+    }
     var preferredChoice: CLIBindingChoice? {
         if let context, operations.usesDefaultLogin(context.identity) { return .defaultLogin }
         if let binding { return binding.choice }
@@ -82,7 +86,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         let observed = operations.context()
         guard observed != context else { return }
         operations.clearSignInAttempt()
-        pendingIsolatedBinding = nil
+        pendingLoginBinding = nil
         generation += 1; context = observed
         legacyBackupAvailable = false
         expectedProfile = observed?.profile ?? ""; clearFeedback(); defaultMatches = false; defaultLoginAvailable = false
@@ -94,6 +98,19 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         phase = binding == nil ? .unlinked : .unconfirmed
         lastObservedPreferredChoice = preferredChoice
     }
+    func adoptVerifiedBinding(_ candidate: CLIBinding) {
+        guard !isBusy, phase != .waitingForLogin, let context,
+              candidate.identity.samePrincipal(as: context.identity), operations.context() == context else { return }
+        generation += 1
+        pendingLoginBinding = nil
+        binding = candidate
+        choice = candidate.choice
+        localRecord = .sameAccount(candidate.choice)
+        checkedAt = Date()
+        phase = .matched
+        clearFeedback()
+    }
+
     func refreshLocalRecord() {
         guard let context else {
             localRecord = .unconfirmed
@@ -143,7 +160,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         let generation = self.generation
         let needsPicker = showLoginChoices || binding == nil
         phase = .checking; clearFeedback()
-        pendingIsolatedBinding = nil
+        pendingLoginBinding = nil
         legacyBackupAvailable = false
         defaultLoginAvailable = false
         defaultMatches = false
@@ -254,7 +271,10 @@ enum CLITerminalIntent: Equatable { case open, signIn }
 
     private func select(_ candidate: CLIBinding, status: CLIBindingStatus, access: CLIConnectionAccess,
                         context: CLIConnectionContext, generation: Int) async throws {
-        if binding != candidate {
+        if status == .notLoggedIn && binding != candidate {
+            // Only commit a new selection after an official identity match.
+            pendingLoginBinding = candidate
+        } else if binding != candidate {
             try operations.save(candidate)
             binding = candidate; choice = candidate.choice
             refreshLocalRecord()
@@ -302,7 +322,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
             return
         }
         phase = .checking; clearFeedback()
-        pendingIsolatedBinding = nil
+        pendingLoginBinding = nil
         legacyBackupAvailable = false
         do {
             let chosen = try binding.flatMap { $0.choice == selected ? $0 : nil }
@@ -342,7 +362,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     }
     func confirmLogin() async {
         contextDidChange()
-        guard !isBusy, let context, let targetBinding = pendingIsolatedBinding ?? binding else { return }
+        guard !isBusy, let context, let targetBinding = pendingLoginBinding ?? binding else { return }
         let generation = self.generation
         let previousFailure = lastFailureReason
         phase = .checking; clearFeedback()
@@ -359,7 +379,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                     try operations.save(targetBinding)
                     binding = targetBinding; choice = targetBinding.choice
                 }
-                pendingIsolatedBinding = nil
+                pendingLoginBinding = nil
                 if targetBinding.choice == .defaultLogin { restoreBlockedFor.remove(context.profile) }
                 if targetBinding.choice == .defaultLogin {
                     await backupDefaultLogin(context, generation: generation)
@@ -389,7 +409,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     }
     func returnToAuthorizationTerminal() {
         contextDidChange()
-        guard phase == .waitingForLogin, (binding != nil || pendingIsolatedBinding != nil) else { return }
+        guard phase == .waitingForLogin, (binding != nil || pendingLoginBinding != nil) else { return }
         if !operations.focusAuthorizationTerminal() {
             detail = "未能切回授权终端。如果已关闭，请从终端选项重新开始。"
         }
@@ -400,12 +420,27 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     /// `access.status` (so API / other authentication is never bypassed), never saves or publishes
     /// a binding while the directory still reports a different account, and never touches `~/.claude`.
     func reSignInIsolated(for expected: CLIConnectionContext) async {
+        await startIsolatedSignIn(for: expected, retry: nil)
+    }
+
+    func retryWaitingSignIn() async {
+        contextDidChange()
+        guard phase == .waitingForLogin, let context, let target = pendingLoginBinding ?? binding,
+              target.identity.samePrincipal(as: context.identity) else { return }
+        if target.choice == .isolated {
+            await startIsolatedSignIn(for: context, retry: target)
+        } else {
+            await choose(.defaultLogin)
+        }
+    }
+
+    private func startIsolatedSignIn(for expected: CLIConnectionContext, retry: CLIBinding?) async {
         contextDidChange()
         guard !isBusy, let context, context == expected, context.identity.isComplete else { return }
         let generation = self.generation
         phase = .checking; clearFeedback()
         do {
-            let candidate = try (binding?.choice == .isolated ? binding : nil)
+            let candidate = try retry ?? (binding?.choice == .isolated ? binding : nil)
                 ?? operations.make(.isolated, context.identity)
             let access = try await operations.access()
             guard stillCurrent(context, generation: generation) else { return }
@@ -422,15 +457,15 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                     binding = candidate; choice = candidate.choice
                     refreshLocalRecord()
                 }
-                pendingIsolatedBinding = nil
+                pendingLoginBinding = nil
                 try await complete(.matched, binding: candidate, access: access, context: context, generation: generation)
                 return
             }
             if binding != candidate {
                 // Defer saving/publishing any new isolated binding until `confirmLogin()` verifies `.matched`.
-                pendingIsolatedBinding = candidate
+                pendingLoginBinding = candidate
             } else {
-                pendingIsolatedBinding = nil
+                pendingLoginBinding = nil
             }
             try await complete(.notLoggedIn, binding: candidate, access: access, context: context, generation: generation)
         } catch {
@@ -442,13 +477,13 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     func resetChoice() {
         guard !isBusy else { return }
         operations.clearSignInAttempt()
-        pendingIsolatedBinding = nil
+        pendingLoginBinding = nil
         generation += 1; phase = .choosing; clearFeedback()
     }
     func cancelWaiting() {
         guard phase == .waitingForLogin else { return }
         operations.clearSignInAttempt()
-        pendingIsolatedBinding = nil
+        pendingLoginBinding = nil
         generation += 1; phase = .unconfirmed; checkedAt = nil; clearFeedback()
         refreshLocalRecord()
     }
@@ -457,10 +492,23 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         generation += 1; phase = .unconfirmed; clearFeedback()
         refreshLocalRecord()
     }
+    /// Commit only the exact directory awaiting authorization. A status for the old
+    /// default account cannot close another directory's browser flow.
+    func confirmObservedLogin(_ verified: CLIBinding) throws {
+        guard phase == .waitingForLogin, let context, operations.context() == context,
+              let pending = pendingLoginBinding ?? binding,
+              pending.directory.path == verified.directory.path, pending.choice == verified.choice,
+              verified.identity.samePrincipal(as: context.identity) else { return }
+        if binding != pending { try operations.save(pending) }
+        binding = pending
+        choice = pending.choice
+        markDefaultLoginVerified()
+    }
+
     func markDefaultLoginVerified() {
         guard phase == .waitingForLogin, binding != nil else { return }
         operations.clearSignInAttempt()
-        pendingIsolatedBinding = nil
+        pendingLoginBinding = nil
         checkedAt = Date()
         phase = .matched
         if let binding { localRecord = .sameAccount(binding.choice) }

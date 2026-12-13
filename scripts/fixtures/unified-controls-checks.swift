@@ -25,6 +25,44 @@ private extension CLIConnectionOperations {
     var defaultStatus: CLIBindingStatus = .matched, isolatedStatus: CLIBindingStatus = .notLoggedIn
     var failure = false, statusReads = 0
     let fakeHome = URL(fileURLWithPath: "/fixture-home")
+    // R4/R5: fake binding store and CLI. The authenticated directory wins, never a stale label.
+    let continuityHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: continuityHome, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: continuityHome) }
+    let repo = CLIBindingRepository(file: continuityHome.appendingPathComponent("bindings.json"), home: continuityHome)
+    let primary = CLIBinding(identity: identity, choice: .isolated,
+                             directory: try CLIBinding.directory(for: .isolated, identity: identity, home: continuityHome))
+    try repo.save(primary)
+    let native = continuityHome.appendingPathComponent(".claude.json")
+    try CLIJSON.encode(["oauthAccount": ["accountUuid":"fixture-a", "organizationUuid":"fixture-org",
+                                         "emailAddress":"a@example.invalid"]]).write(to: native)
+    var probes: [CLIBindingChoice] = []
+    func inspect(_ first: CLILoginStatus, _ second: CLILoginStatus,
+                 _ secondIdentity: CLIIdentity?, _ allow: Bool = true) async throws -> CLIStatusPresentation {
+        probes = []
+        return try await CLIContinuity.inspect(primary: primary, repository: repo, mayRecover: allow) { candidate in
+            probes.append(candidate.choice)
+            let status = candidate.choice == .isolated ? first : second
+            return CLIStatusPresentation(status: status, identity: candidate.choice == .isolated ? identity : secondIdentity)
+        }
+    }
+    let original = try await inspect(.reported, .reported, identity)
+    require(original.checkedBinding == primary && probes == [.isolated], "R5 valid binding wins even when two logins exist")
+    let recovered = try await inspect(.needsLogin, .reported, identity)
+    require(recovered.checkedBinding?.choice == .defaultLogin && probes == [.isolated,.defaultLogin],
+            "R5 reuse only a confirmed same-principal alternative")
+    let waiting = try await inspect(.needsLogin, .reported, identity, false)
+    require(waiting.checkedBinding == nil && probes == [.isolated], "pending authorizations stay pinned")
+    let signedOutBoth = try await inspect(.needsLogin, .needsLogin, nil)
+    require(signedOutBoth.status == .needsLogin && signedOutBoth.checkedBinding == nil, "R4 authorize original only")
+    let uncertain = try await inspect(.needsLogin, .unverified, nil)
+    require(uncertain.status == .unverified && uncertain.checkedBinding == nil, "unknown status never forces login")
+    let mismatch = try await inspect(.needsLogin, .reported, other)
+    require(mismatch.checkedBinding == nil && mismatch.status == .unverified, "ignore a conflicting alternative")
+    let ambiguous = try await inspect(.unverified, .reported, identity)
+    require(ambiguous.checkedBinding == nil && probes == [.isolated], "an unreadable primary must not change binding")
+    let stillOriginal = try repo.load(identity)
+    require(stillOriginal == primary, "an observation cannot write before the caller checks its generation")
     let operations = CLIConnectionOperations(context: { context }, load: { bindings[try CLIBinding.key($0)] }, save: {
         bindings[try CLIBinding.key($0.identity)] = $0
     }, make: { mode, id in
@@ -68,7 +106,11 @@ private extension CLIConnectionOperations {
     await controller.choose(.isolated)
     require(controller.phase == .waitingForLogin && launched.last?.choice == .isolated,
             "opening an isolated directory does not mean official login has completed")
+    require(bindings.values.first?.choice == .defaultLogin && controller.authorizationChoice == .isolated,
+            "R4 a retry targets the pending isolated account, not the previously saved default")
     isolatedStatus = .matched; await controller.confirmLogin()
+    require(bindings.values.first?.choice == .isolated,
+            "R4 a confirmed same-account login commits the new choice")
     require(controller.phase == .matched && controller.checkedAt != nil, "the official identity report completes linking")
     var nativeFollowOperations = operations
     nativeFollowOperations.usesDefaultLogin = { $0.samePrincipal(as: identity) }
@@ -294,9 +336,9 @@ private extension CLIConnectionOperations {
     require(uncertainDefault.phase == .unconfirmed && uncertainSaves.isEmpty && uncertainLaunches.isEmpty,
             "an unconfirmed default is never saved or opened as the desktop account")
     await uncertainDefault.choose(.isolated)
-    require(uncertainDefault.phase == .waitingForLogin && uncertainSaves.last?.choice == .isolated
+    require(uncertainDefault.phase == .waitingForLogin && uncertainSaves.isEmpty
                 && uncertainLaunches.last?.choice == .isolated,
-            "separate official login remains available when the default cannot be reused")
+            "separate official login starts without saving an unverified binding")
 
     var freshLaunch: CLIBinding?
     var defaultRecord: CLILocalRecord = .notPrepared
@@ -381,10 +423,47 @@ private extension CLIConnectionOperations {
     require(newAccount.phase == .choosing && !newAccount.defaultLoginAvailable && inspections == [.defaultLogin] && heldBinding == nil,
             "an unbound account with a different default owner must choose before any launch")
     await newAccount.choose(.isolated)
-    require(newAccount.phase == .waitingForLogin && inspections == [.defaultLogin, .isolated] && heldBinding == separateBinding,
-            "the explicit choice starts sign-in only in the selected account directory")
+    require(newAccount.phase == .waitingForLogin && inspections == [.defaultLogin, .isolated] &&
+                heldBinding == nil && terminalIntents.last == .signIn,
+            "the explicit choice starts sign-in only in the selected account directory without claiming it")
+    routeStatus = .matched
+    try newAccount.confirmObservedLogin(primary)
+    require(newAccount.phase == .waitingForLogin && heldBinding == nil, "another account cannot complete pending sign-in")
+    try newAccount.confirmObservedLogin(separateBinding)
+    require(heldBinding == separateBinding && newAccount.phase == .matched,
+            "the explicit choice commits after the selected account has been verified")
     require(AppLocalization.text("cli.openNamedIsolated", language: "zh", arguments: ["account": arbitraryProfile.profile])
             .contains(arbitraryProfile.profile), "terminal action labels use the current account name")
+    for prior in [nil, try operations.make(.defaultLogin, other)] as [CLIBinding?] {
+        heldBinding = prior
+        routeStatus = .notLoggedIn
+        inspections.removeAll()
+        terminalIntents.removeAll()
+        var retryOps = multiAccountOperations
+        retryOps.lastLoginDiagnostic = { .browserAuthorizationCanceled }
+        let retry = CLIConnectionController(operations: retryOps)
+        await retry.reSignInIsolated(for: arbitraryProfile)
+        await retry.confirmLogin()
+        require(retry.lastFailureReason == .browserAuthorizationCanceled && retry.authorizationChoice == .isolated,
+                "cancelled isolated authorization preserves its exact pending target")
+        await retry.retryWaitingSignIn()
+        require(inspections == [.isolated, .isolated, .isolated] && heldBinding == prior &&
+                terminalIntents == [.signIn, .signIn], "retry never uses an old default binding or creates a new one")
+    }
+    let gated = Store(demo: true)
+    gated.cliRecoveryChecking = true
+    let originalProfile = gated.current
+    let installed = gated.cliShimInstalled
+    await gated.switchTo("Business")
+    gated.toggleCLIRouteShim()
+    require(gated.current == originalProfile && gated.terminalChangeLocked && gated.cliShimInstalled == installed,
+            "desktop switch and routing toggle reject an in-flight check")
+    gated.cliRecoveryChecking = false
+    gated.cliStatusRefreshing = true
+    gated.toggleCLIRouteShim()
+    require(gated.cliShimInstalled == installed && gated.terminalChangeLocked, "status check disables settings and one-shot open")
+    gated.cliStatusRefreshing = false
+    require(!gated.terminalChangeLocked, "controls unlock after the status check")
     let env = CLITerminalLaunch.environment(home: fakeHome, directory: fakeHome.appendingPathComponent(".claude"), inherited: ["CLAUDE_CONFIG_DIR": "/other", "ANTHROPIC_API_KEY": "fictional", "CLAUDE_ENV_FILE": "/fixture/previous-session-env", "HTTPS_PROXY": "http://fixture.invalid:1234"])
     require(env["CLAUDE_CONFIG_DIR"] == nil && env["ANTHROPIC_API_KEY"] == nil && env["CLAUDE_ENV_FILE"] == nil && env["HTTPS_PROXY"] != nil,
             "the explicit subscription launcher selects the probed directory and retains proxy routing")

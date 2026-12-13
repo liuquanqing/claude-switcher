@@ -7,6 +7,9 @@ import Combine
 import OSLog
 import SwitcherCore
 
+// Top-level initialization runs before desktop setup, while declaration-only test builds stay lazy.
+private let cliRouteEntry: Void = CLILaunchRoute.runIfRequested()
+
 // Claude Switcher — menu bar app that swaps Claude Desktop's data folder between accounts
 // and shows live plan usage for each one.
 //
@@ -201,6 +204,10 @@ final class Store: ObservableObject {
     @Published var cliStatusCheckedAt: Date?
     @Published var cliObservedIdentity: CLIIdentity?
     var cliStatusGeneration = 0
+    @Published var cliExpectedEnd: Date?
+    @Published var cliShimNeedsUpgrade = false
+    var verifiedRoute: CLIBinding?
+    @Published var cliRecoveryChecking = false
     var cliScopeObservation: AnyCancellable?
     @Published var desktopOnlyOffer: DesktopOnlySwitchOffer?
     @Published private(set) var appLanguage = AppLocalization.defaultLanguage
@@ -248,7 +255,6 @@ final class Store: ObservableObject {
     @Published var cliRouteError: String?
     /// True while a desktop profile switch is in flight so concurrent actions cannot republish the outgoing route.
     var cliRouteSuspendedForSwitch = false
-    /// Deduplicates OSLog notices across periodic 60s route checks so only real transitions log.
     var lastCLIRouteLogSignature: String?
     /// Whether the PATH routing shim (`~/.local/share/claude-switcher-route/bin/claude`) is installed.
     @Published var cliShimInstalled = false
@@ -331,6 +337,17 @@ final class Store: ObservableObject {
             cliStatus = .unverified; cliStandaloneVerified = false
             cliStatusDetail = nil; cliStatusCheckedAt = nil
         }
+        if CommandLine.arguments.contains("--demo-follow") { cliShimInstalled = true }
+        if CommandLine.arguments.contains("--demo-signed-out") {
+            cliStatus = .needsLogin; cliProfile = nil; cliEmail = nil; cliStatusDetail = nil
+        }
+        if CommandLine.arguments.contains("--demo-timeout") {
+            cliStatus = .unverified; cliStatusDetail = "登录状态暂未确认，请稍后重试。"
+        }
+        if CommandLine.arguments.contains("--demo-expiring") {
+            cliExpectedEnd = now.addingTimeInterval(2 * 86400)
+        }
+        if CommandLine.arguments.contains("--demo-en") { appLanguage = "en" }
         // Model an externally changed terminal login only when explicitly requested for QA.
         if CommandLine.arguments.contains("--demo-cli-mismatch") || Bundle.main.object(forInfoDictionaryKey: "CSPreviewCLIMismatch") as? Bool == true {
             cliProfile = "Business"
@@ -565,10 +582,9 @@ final class Store: ObservableObject {
     }
 
     func switchTo(_ target: String) async {
-        guard !updating, busy == nil, !statusRefreshInProgress, !currentCLIRecoveryRunning else { return }
+        guard !terminalChangeLocked else { return }
         desktopOnlyOffer = nil
         banner = nil
-        guard !refreshing else { banner = "用量正在刷新，请稍后切换账号。"; return }
         if isDemo {
             await switchDesktopOnly(from: current, to: target)
             return
@@ -920,14 +936,40 @@ if let i = CommandLine.arguments.firstIndex(of: "--snapshot") {
         guard demoMode else { print("Snapshots require --demo; real accounts are not used for QA."); exit(2) }
         let store = Store(demo: true)
         Task { @MainActor in
-            let r = CommandLine.arguments.contains("--copy")
-                ? ImageRenderer(content: AnyView(CopyThreadsView(store: store).frame(width: 680, height: 580)))
-                : ImageRenderer(content: AnyView(Panel(store: store).environment(\.appLanguage, store.appLanguage)))
-            r.scale = 2
-            guard let cg = r.cgImage,
-                  let data = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
-                print("演示界面未能渲染，未生成图片。"); exit(1)
+            if CommandLine.arguments.contains("--demo-waiting"), let identity = store.active?.snapshot?.identity {
+                await store.cliConnection.reSignInIsolated(for: .init(profile: store.current, identity: identity))
             }
+            if CommandLine.arguments.contains("--demo-verified-exit") {
+                await store.protection.checkNow()
+                if CommandLine.arguments.contains("--demo-settled") {
+                    try? await Task.sleep(nanoseconds: 3_200_000_000)
+                }
+            }
+            let view: AnyView
+            if CommandLine.arguments.contains("--demo-sharing") {
+                view = AnyView(CLISharingSheet(store: store).environment(\.appLanguage, store.appLanguage))
+            } else if CommandLine.arguments.contains("--copy") {
+                view = AnyView(CopyThreadsView(store: store).frame(width: 680, height: 580))
+            } else {
+                let width: CGFloat = CommandLine.arguments.contains("--demo-compact") ? 420 : 500
+                view = AnyView(Panel(store: store, width: width).environment(\.appLanguage, store.appLanguage))
+            }
+            // ImageRenderer replaces native AppKit menus, pickers and scroll views with placeholders.
+            let host = NSHostingView(rootView: view.environment(\.controlActiveState, .active))
+            host.appearance = NSAppearance(named: .darkAqua)
+            host.frame = NSRect(origin: .zero, size: host.fittingSize)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = host.appearance
+            window.alphaValue = 0
+            window.contentView = host
+            window.orderFront(nil)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { exit(1) }
+            host.cacheDisplay(in: host.bounds, to: image)
+            window.orderOut(nil)
+            guard let data = image.representation(using: .png, properties: [:]) else { exit(1) }
             do { try data.write(to: out); exit(0) }
             catch { print("演示图片写入失败：" + error.localizedDescription); exit(1) }
         }

@@ -33,6 +33,16 @@ final class ProtectionController: ObservableObject {
     @Published private(set) var lastCheckSummary: String?
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var lastCheckReport: ManualNetworkCheck?
+    @Published private(set) var exitConfirmation: Date?
+
+    // Only a user-requested check can trigger this acknowledgement. Background
+    // guard receipts, preflights and panel reopens never start a new timer.
+    func showsExitConfirmation(now: Date) -> Bool {
+        guard let date = exitConfirmation, let report = lastCheckReport,
+              report.origin == .manualInput, report.passed, report.checkedAt == date,
+              !hasUnsavedChanges, !checking, !working else { return false }
+        return now >= date && now.timeIntervalSince(date) < 3
+    }
     @Published var lastDecision = SafetyDecision(.disabled)
     @Published private(set) var guardCheckedAt: Date?
     @Published private(set) var operationError: String?
@@ -279,6 +289,7 @@ final class ProtectionController: ObservableObject {
     func checkNow() async {
         guard !checking, !working else { return }
         checking = true
+        exitConfirmation = nil
         defer { checking = false }
         let config: SafetyConfig
         do { config = try SafetyConfig(enabled: true, expectedCountry: country, proxyMode: mode).validated() }
@@ -305,6 +316,13 @@ final class ProtectionController: ObservableObject {
         lastCheckedAt = checkedAt
         lastCheckReport = ManualNetworkCheck(checkedAt: checkedAt, targetCountry: config.expectedCountry,
                                             observation: observation, decision: decision, validationMessage: nil, proxyMode: config.proxyMode)
+        if decision.allowed, !hasUnsavedChanges {
+            exitConfirmation = checkedAt
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if self?.exitConfirmation == checkedAt { self?.exitConfirmation = nil }
+            }
+        }
     }
     func preflight(target: ProtectedTarget = .desktop,
                    observe: ((ProxyMode) async -> NetworkObservation)? = nil) async -> SafetyDecision {

@@ -35,7 +35,8 @@ enum CLITerminalFailure: LocalizedError {
 }
 
 enum CLITerminalLaunch {
-    static let authOverrides = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    static let authOverrides = ["CLAUDE_SWITCHER_SELECTION", "CLAUDE_SWITCHER_MANAGED", "CLAUDE_SWITCHER_ROUTE",
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_ENV_FILE", "ANTHROPIC_BASE_URL", "ANTHROPIC_PROFILE",
         "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"]
     static func environment(home: URL, directory: URL, inherited: [String: String]) -> [String: String] {
@@ -54,21 +55,24 @@ enum CLITerminalLaunch {
         }
         return path
     }
-    static func command(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy) throws -> String {
+    static func command(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy,
+                        selection: [String: String] = [:]) throws -> String {
         try binding.validate(home: home)
         func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let unset = (authOverrides + ["CLAUDE_CONFIG_DIR", "ALL_PROXY", "all_proxy"]).map { "-u " + $0 }.joined(separator: " ")
         let directory = binding.choice == .isolated ? "CLAUDE_CONFIG_DIR=" + quote(binding.directory.path) + " " : ""
         let routing = proxy.environment([:], bypass: "localhost,127.0.0.1,::1", includeAllProxy: false).sorted { $0.key < $1.key }
             .map { $0.key + "=" + quote($0.value) + " " }.joined()
-        return "/usr/bin/env " + unset + " " + directory + routing + quote(executable.path)
+        let marker = selection.sorted { $0.key < $1.key }.map { quote($0.key + "=" + $0.value) + " " }.joined()
+        return "/usr/bin/env " + unset + " " + directory + routing + marker + quote(executable.path)
     }
     static func script(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy,
                        intent: CLITerminalIntent = .open, authorizationInstructions: String = "",
                        attempt: CLILoginDiagnostics.AttemptFiles? = nil, english: Bool = false,
-                       selfDeleteLauncher: Bool = false) throws -> String {
+                       selfDeleteLauncher: Bool = false, selection: [String: String] = [:]) throws -> String {
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let launch = try command(binding: binding, executable: executable, home: home, proxy: proxy)
+        let launch = try command(binding: binding, executable: executable, home: home, proxy: proxy,
+                                 selection: intent == .open ? selection : [:])
         // The official sign-in runs by itself. Account matching is checked before opening an interactive session.
         var signInParts: [String] = []
         if intent == .signIn {
@@ -85,7 +89,8 @@ enum CLITerminalLaunch {
         let instructions = intent == .signIn && !authorizationInstructions.isEmpty
             ? "printf '%s\\n\\n' " + quote(authorizationInstructions) + "\n" : ""
         guard intent == .signIn, attempt != nil || selfDeleteLauncher else {
-            return "#!/bin/zsh\ncd " + quote(home.path) + " || exit 1\n" + instructions + "exec " + launch + arguments + "\n"
+            let cleanup = selfDeleteLauncher ? "/bin/rm -f -- \"$0\" || exit 78\n" : ""
+            return "#!/bin/zsh\n" + cleanup + "cd " + quote(home.path) + " || exit 1\n" + instructions + "exec " + launch + arguments + "\n"
         }
         let prefix = english ? "Reason: " : "原因："
         let retryHint = english
@@ -199,7 +204,8 @@ enum CLITerminalLaunch {
         let command = cache.appendingPathComponent(UUID().uuidString + ".command")
         try script(binding: binding, executable: executable, home: home, proxy: proxy, intent: intent,
                    authorizationInstructions: authorizationInstructions,
-                   attempt: attempt, english: english, selfDeleteLauncher: intent == .signIn).write(to: command, atomically: true, encoding: .utf8)
+                   attempt: attempt, english: english, selfDeleteLauncher: true,
+                   selection: intent == .open ? CLILaunchRoute.inheritanceEnvironment(binding: binding, home: home) : [:]).write(to: command, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
@@ -245,7 +251,8 @@ enum CLITerminalLaunch {
         let proxy = try await checkedCLIProxy()
         let sharingFile = protection.files.directory.appendingPathComponent("cli-sharing.json")
         return CLIConnectionAccess(status: { binding in
-            try binding.validate(home: home)
+            let repo = CLIBindingRepository(file: sharingFile.deletingLastPathComponent().appendingPathComponent("cli-bindings.json"), home: home)
+            guard try repo.permits(binding) else { throw SafetyError("该终端目录已关联其他账号，请检查账号归属。") }
             let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()
             if binding.choice == .isolated {
                 try CLIRoute.prepareIsolatedDirectory(binding.directory, home: home, sharing: sharing)
@@ -268,17 +275,22 @@ enum CLITerminalLaunch {
             }
             guard let self, !self.updating, try self.protection.files.loadConfig() == config,
                   try confirmedCurrentProfile() == self.current,
-                  self.protection.desktopScope == .subscription,
-                  self.active?.snapshot?.identity.samePrincipal(as: binding.identity) == true else {
+                  self.desktopMatchesCLI(binding.identity),
+                  try self.routeBindings.permits(binding),
+                  self.cliConfiguration().allowsSubscriptionMutation else {
                 throw SafetyError("账号或保护配置已变化，未打开终端。")
             }
             let launchedProfile = self.current
+            let generation = self.cliStatusGeneration
             let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()
             let english = self.appLanguage == "en"
             let targetLabel = CLILoginDiagnostics.sanitizedEmailHint(binding.identity.email)
                 .map { english ? "\(launchedProfile) (\($0))" : "\(launchedProfile)（\($0)）" } ?? launchedProfile
+            let org = binding.identity.organizationID ?? ""
+            let organization = org.filter { $0.isLetter || $0.isNumber || $0 == "-" }
+            let hint = english ? "Check the browser account and organization" : "请核对浏览器中的账号和组织"
             let instructions = appText("cli.authorizationTerminalInstructions", language: self.appLanguage,
-                                       arguments: ["account": targetLabel])
+                                       arguments: ["account": targetLabel]) + "\n" + hint + " · " + String(organization.prefix(8))
             let attempt: CLILoginDiagnostics.AttemptFiles? = intent == .signIn
                 ? (try? CLILoginDiagnostics.createExclusiveAttemptFiles(
                     in: self.protection.files.directory.appendingPathComponent("Diagnostics", isDirectory: true)))
@@ -291,7 +303,7 @@ enum CLITerminalLaunch {
                     english: english)
                 // Re-verify the exact launched profile and identity after Terminal open returns so a
                 // stale async callback never attaches an old attempt to a newly switched profile.
-                guard self.current == launchedProfile,
+                guard self.current == launchedProfile, generation == self.cliStatusGeneration,
                       (try? confirmedCurrentProfile()) == launchedProfile,
                       self.active?.snapshot?.identity.samePrincipal(as: binding.identity) == true else {
                     if let attempt { CLILoginDiagnostics.cleanupAttemptFiles(attempt) }
@@ -390,7 +402,11 @@ enum CLITerminalLaunch {
             self?.cliRecoveryExhaustedProfiles.remove(expected.profile)
             self?.clearStaleCLIUsageLoginNotice(profile: expected.profile, identity: binding.identity)
             if binding.choice == .defaultLogin || self?.cliRoutingEnabled == true {
-                self?.publishLinkedDefaultCLIReport(binding.identity, profile: expected.profile)
+                guard let self, self.desktopMatchesCLI(binding.identity),
+                      self.currentCLIRoute()?.directory.path == binding.directory.path else { return }
+                self.verifiedRoute = binding
+                self.publishLinkedDefaultCLIReport(binding.identity, profile: expected.profile)
+                _ = self.updateCLIRoute()
             }
         }, didObserveDefaultStatus: { [weak self] expected, status in
             guard let self, !self.isDemo, self.current == expected.profile,

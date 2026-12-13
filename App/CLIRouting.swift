@@ -7,7 +7,7 @@ private enum CLIRouteLog {
     static let logger = Logger(subsystem: "dev.claudeswitcher", category: "cli-route")
 }
 
-/// Directory routing: when the desktop account changes, Switcher writes a one-line file naming
+/// Directory routing: when the desktop account changes, Switcher writes a versioned selection naming
 /// the current account's CLI directory. The PATH routing shim (`~/.local/share/claude-switcher-route/bin/claude`)
 /// reads it per invocation and sets `CLAUDE_CONFIG_DIR` only for that `claude` process.
 @MainActor extension Store {
@@ -36,14 +36,6 @@ private enum CLIRouteLog {
                 if banner == nil {
                     banner = "检测到旧版 ~/.zshenv 全局 CLAUDE_CONFIG_DIR，已自动迁移为按次路由脚本；请重启 Claude Desktop 使变更生效。"
                 }
-            } else {
-                do {
-                    if try CLIRouteShim.refreshShimIfInstalled(home: home) {
-                        CLIRouteLog.logger.notice("Refreshed installed v2 CLI routing shim to current version")
-                    }
-                } catch {
-                    CLIRouteLog.logger.error("Skipped refreshing CLI routing shim: \(error.localizedDescription, privacy: .private)")
-                }
             }
         } catch {
             CLIRouteLog.logger.error("Failed to migrate legacy v1 .zshenv routing block: \(error.localizedDescription, privacy: .private)")
@@ -52,18 +44,32 @@ private enum CLIRouteLog {
             }
         }
         cliShimInstalled = CLIRouteShim.isInstalled(home: home)
+        cliShimNeedsUpgrade = CLIRouteShim.needsUpgrade(home: home)
         cliSharePreferences = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
         presentLegacySymlinksNoticeIfNeeded()
     }
 
+    func upgradeCLIRouteShim() {
+        guard !isDemo, !terminalChangeLocked else { return }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        do {
+            try CLIRouteShim.install(home: home, confirmUpgrade: true)
+            reloadCLIRoutingPreferences()
+            _ = updateCLIRoute()
+            banner = cliShimNeedsUpgrade ? "终端跟随更新未完成。" : "终端跟随已更新。"
+        } catch { banner = error.localizedDescription }
+    }
+
     func toggleCLIRouteShim() {
+        guard !terminalChangeLocked else { return }
         if isDemo { cliShimInstalled.toggle(); return }
         let home = FileManager.default.homeDirectoryForCurrentUser
         do {
             if CLIRouteShim.isInstalled(home: home) {
                 try CLIRouteShim.uninstall(home: home, supportDirectory: protection.files.directory)
                 cliShimInstalled = false
-                banner = "已卸载终端自动切换路由（新终端将恢复原生 claude）。"
+                cliShimNeedsUpgrade = false
+                banner = "已关闭终端跟随桌面（新终端将恢复原生 claude）。"
             } else {
                 try CLIRouteShim.install(home: home)
                 cliShimInstalled = CLIRouteShim.isInstalled(home: home)
@@ -188,6 +194,7 @@ private enum CLIRouteLog {
                                      directory: String? = nil,
                                      expected: CLIIdentity? = nil,
                                      observed: CLIIdentity? = nil) -> Bool {
+        verifiedRoute = nil
         cliRouteError = reason
         let status = CLIRoute.RouteStatus(state: state, reason: reason, directory: directory,
                                           expected: expected, observed: observed)
@@ -243,6 +250,7 @@ private enum CLIRouteLog {
     func suspendCLIRouteForSwitch() -> Bool {
         guard cliRoutingEnabled else { return true }
         cliRouteSuspendedForSwitch = true
+        invalidateCLIStatus()
         return publishInvalidRoute("桌面账号正在切换，CLI 路由暂时挂起。", state: .suspended)
     }
 
@@ -250,14 +258,15 @@ private enum CLIRouteLog {
         cliRouteSuspendedForSwitch = false
     }
 
-    private func publishDefaultFallbackRoute(_ defaultContents: String) {
-        do {
-            try writeRouteContents(defaultContents)
-            cliRouteError = nil
-            recordCLIRouteStatus(CLIRoute.RouteStatus(state: .active, directory: defaultContents))
-        } catch {
-            publishInvalidRoute(error.localizedDescription, directory: defaultContents)
-        }
+    func desktopMatchesCLI(_ expected: CLIIdentity) -> Bool {
+        guard expected.isComplete, !cliRouteSuspendedForSwitch,
+              current == (try? confirmedCurrentProfile()),
+              protection.desktopScope == .subscription,
+              DesktopModeInspector.read(support: support) == .subscription,
+              let account = Self.desktopAccountUUID(in: liveDir),
+              account == expected.accountID?.lowercased(),
+              active?.snapshot?.identity.samePrincipal(as: expected) == true else { return false }
+        return true
     }
 
     /// Validates, prepares, and atomically publishes the current account's CLI route.
@@ -269,30 +278,23 @@ private enum CLIRouteLog {
         guard cliRoutingEnabled else { return nil }
         guard !cliRouteSuspendedForSwitch else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let defaultContents = home.appendingPathComponent(".claude", isDirectory: true).standardizedFileURL.path
-        let bindingsURL = protection.files.directory.appendingPathComponent("cli-bindings.json")
-        let hasBindings = FileManager.default.fileExists(atPath: bindingsURL.path)
-        let hasExistingRoute = FileManager.default.fileExists(atPath: cliRouteFile.path)
-
         guard protection.desktopScope == .subscription else {
-            if protection.desktopScope == .api {
-                publishDefaultFallbackRoute(defaultContents)
-            } else if hasBindings || hasExistingRoute {
-                publishInvalidRoute("桌面模式尚未确认（\(protection.desktopScope.rawValue)），已暂停 CLI 路由。")
+            verifiedRoute = nil
+            if protection.desktopScope == .api, DesktopModeInspector.read(support: support) == .api {
+                do {
+                    try writeRouteContents(CLILaunchRoute.apiContents(home: home))
+                    cliRouteError = nil
+                    recordCLIRouteStatus(.init(state: .active, directory: home.appendingPathComponent(".claude").path))
+                } catch { publishInvalidRoute(error.localizedDescription) }
             } else {
-                cliRouteError = nil
+                publishInvalidRoute("桌面模式尚未确认，已暂停终端跟随。")
             }
             return nil
         }
-
-        let detailed = currentCLIRouteDetailed()
-        guard let identity = active?.snapshot?.identity, identity.isComplete, let detailed else {
-            if hasBindings || hasExistingRoute {
-                publishInvalidRoute("当前桌面账号身份未确认或绑定记录不可读，已暂停 CLI 路由。",
-                                    expected: active?.snapshot?.identity)
-            } else {
-                publishDefaultFallbackRoute(defaultContents)
-            }
+        guard let identity = active?.snapshot?.identity, desktopMatchesCLI(identity),
+              let detailed = currentCLIRouteDetailed() else {
+            publishInvalidRoute("当前桌面账号身份未确认或绑定记录不可读，已暂停 CLI 路由。",
+                                expected: active?.snapshot?.identity)
             return nil
         }
 
@@ -316,12 +318,21 @@ private enum CLIRouteLog {
         let sharing = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
         presentLegacySymlinksNoticeIfNeeded()
         do {
-            try candidate.validate(home: home)
+            guard try routeBindings.permits(candidate) else { throw SafetyError("该终端目录已关联其他账号，请检查账号归属。") }
             if resolved.choice == .isolated {
                 try CLIRoute.prepareIsolatedDirectory(resolved.directory, home: home, sharing: sharing)
                 try candidate.validate(home: home)
             }
-            try writeRouteContents(resolved.fileContents)
+            guard candidate == verifiedRoute else {
+                let reason = cliStatus == .needsLogin ? "当前账号的终端未登录，请在切换器点击登录。" :
+                    "终端账号待确认，请在切换器检查当前账号。"
+                guard publishInvalidRoute(reason, directory: resolved.fileContents,
+                                          expected: identity, observed: observedIdentity) else { return nil }
+                // The directory is prepared for official status/login, never for business requests.
+                cliRouteError = nil
+                return resolved
+            }
+            try writeRouteContents(CLILaunchRoute.contents(binding: candidate, profile: current, home: home))
             cliRouteError = nil
             recordCLIRouteStatus(CLIRoute.RouteStatus(state: .active, directory: resolved.fileContents,
                                                       expected: identity, observed: observedIdentity))

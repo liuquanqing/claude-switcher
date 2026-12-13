@@ -195,6 +195,7 @@ struct Header: View {
     @State private var openHover = false
     @State private var showAbout = false
     @State private var terminalHover = false
+    @State private var terminalDetails = false
     @ObservedObject private var connection: CLIConnectionController
 
     init(store: Store, protection: ProtectionController, compact: Bool = false, openClaude: @escaping () -> Void) {
@@ -275,6 +276,9 @@ struct Header: View {
 
     private var terminalConfirmedMatched: Bool {
         guard subscriptionDesktop else { return false }
+        if store.cliRoutingEnabled {
+            return store.verifiedRoute != nil && store.cliRouteError == nil
+        }
         if connection.phase == .matched && connection.checkedAt != nil { return true }
         if statusAppliesToTerminal {
             if store.cliStatus == .matched { return true }
@@ -292,9 +296,9 @@ struct Header: View {
     private var terminalVisualState: TerminalVisualState {
         guard subscriptionDesktop else { return .neutral }
         if connection.phase == .failed { return .failed }
-        if terminalNeedsAttention { return .attention }
+        if terminalNeedsAttention || store.cliDeadlineWarning || store.cliRouteError != nil { return .attention }
         if statusAppliesToTerminal {
-            if store.cliStatus == .refreshNeeded { return .attention }
+            if store.cliStatus == .refreshNeeded || (store.cliStatus == .unverified && store.cliStatusCheckedAt != nil) { return .attention }
             if store.cliStatus == .otherAuthentication || store.cliStatus == .unsupportedStorage { return .otherAuth }
         }
         if terminalConfirmedMatched { return .ready }
@@ -330,7 +334,15 @@ struct Header: View {
     private var terminalHelp: String {
         let account = store.current
         var lines: [String] = []
-        if let directory = terminalDirectoryLabel {
+        if store.followsInPanel {
+            if connection.phase == .waitingForLogin { return appText("cli.rowHint", language: language) }
+            if connection.phase == .failed { return connection.detail.map { AppLocalization.message($0, language: language) } ?? appText("cli.retry", language: language) }
+            if store.followPrompt == .login { return appText("cli.helpNeedsLogin", language: language) }
+            if store.followPrompt == .recheck { return appText("cli.recheckRow", language: language) }
+            if store.followPrompt == .mismatch { return appText("cli.rowMismatch", language: language) }
+            if store.followPrompt == .upgrade { return appText("cli.updateAvailable", language: language) }
+            lines.append(appText("cli.openPinned", language: language, arguments: ["account": account]))
+        } else if let directory = terminalDirectoryLabel {
             lines.append(appText("cli.openBindingHelp", language: language, arguments: ["account": account, "directory": directory]))
         } else {
             lines.append(appText("cli.openTerminalHelp", language: language, arguments: ["account": account]))
@@ -349,10 +361,22 @@ struct Header: View {
                              ?? appText("cli.otherAuthentication", language: language))
             case .matched,
                  .reported where terminalConfirmedMatched:
-                lines.append(appText("cli.helpLoggedIn", language: language, arguments: ["account": account]))
+                lines.append(appText(store.cliShimInstalled ? "cli.helpLoggedIn" : "cli.notFollowing",
+                                     language: language, arguments: ["account": account]))
             case .reported, .unverified:
                 lines.append(appText("cli.helpUnverified", language: language))
             }
+        }
+        if let reason = store.cliRouteError {
+            lines.append(AppLocalization.message(reason, language: language))
+        }
+        if store.cliShimNeedsUpgrade { lines.append(appText("cli.updateAvailable", language: language)) }
+        if let date = store.cliExpectedEnd {
+            let format = DateFormatter()
+            format.locale = Locale(identifier: language == "en" ? "en_US" : "zh_CN")
+            format.dateStyle = .medium
+            lines.append(appText(date <= Date() ? "cli.expiryPast" : "cli.expiryHint", language: language,
+                                 arguments: ["date": format.string(from: date)]))
         }
         if let path = terminalPath { lines.append(path) }
         return lines.joined(separator: "\n")
@@ -380,14 +404,18 @@ struct Header: View {
     private var terminalCaption: (text: String, color: Color)? {
         guard subscriptionDesktop else { return nil }
         if connection.phase == .waitingForLogin { return (appText("cli.badgeWaiting", language: language), .warn) }
+        if connection.phase == .mismatched || connection.localRecord == .differentAccount {
+            return (appText("cli.badgeDifferent", language: language), .warn)
+        }
         if connection.phase == .failed {
+            if store.followsInPanel { return (appText("cli.retry", language: language), .bad) }
             let label = effectiveTerminalChoice.map { appText($0 == .isolated ? "cli.badgeIsolated" : "cli.badgeDefault", language: language) }
                 ?? appText("cli.metaUnset", language: language)
             return (label, .bad)
         }
         if statusAppliesToTerminal {
             switch store.cliStatus {
-            case .needsLogin: return (appText("cli.badgeNeedsLogin", language: language), .warn)
+            case .needsLogin: return (appText("cli.signInShort", language: language), .warn)
             case .different: return (appText("cli.badgeDifferent", language: language), .warn)
             case .refreshNeeded: return (appText("cli.badgeRefreshNeeded", language: language), .warn)
             case .otherAuthentication: return (appText("cli.badgeOtherAuth", language: language), .sub)
@@ -395,6 +423,22 @@ struct Header: View {
             case .matched, .reported, .unverified: break
             }
         }
+        if store.cliRouteError != nil || (store.cliStatus == .unverified && store.cliStatusCheckedAt != nil) {
+            return (appText("cli.checkAccount", language: language), .warn)
+        }
+        if terminalConfirmedMatched && store.cliDeadlineWarning {
+            return (appText("cli.expiring", language: language), .warn)
+        }
+        if terminalConfirmedMatched && store.cliShimNeedsUpgrade {
+            return (appText("cli.upgradeCaption", language: language), .warn)
+        }
+        if terminalConfirmedMatched && store.cliShimInstalled {
+            return (appText("cli.linked", language: language), .txt)
+        }
+        if terminalConfirmedMatched && store.cliRoutingEnabled {
+            return (appText("cli.openTerminal", language: language), .txt)
+        }
+        if store.followsInPanel { return nil }
         if let choice = effectiveTerminalChoice {
             let color: Color = terminalVisualState == .ready ? .txt.opacity(0.84) : .sub
             return (appText(choice == .isolated ? "cli.badgeIsolated" : "cli.badgeDefault", language: language), color)
@@ -405,13 +449,34 @@ struct Header: View {
         return nil
     }
 
+    private var terminalControlDisabled: Bool {
+        controlLocked || store.terminalSelectionBusy
+    }
+
     private var terminalControl: some View {
-        Button { Task { await store.openTerminalFromHeader() } } label: {
+        Button {
+            if store.followsInPanel {
+                if connection.phase == .waitingForLogin || connection.phase == .failed {
+                    terminalDetails = true
+                    return
+                }
+                if let prompt = store.followPrompt {
+                    switch prompt {
+                    case .login, .recheck:
+                        Task { await store.handleFollowPrompt(prompt) }
+                    case .mismatch, .expiry, .upgrade:
+                        terminalDetails = true
+                    }
+                    return
+                }
+            }
+            Task { await store.openTerminalFromHeader() }
+        } label: {
             HStack(spacing: 5) {
                 Image(systemName: "terminal")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(terminalIconColor)
-                if let terminalCaption, !compact {
+                if let terminalCaption, !compact || store.followsInPanel {
                     Text(terminalCaption.text)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(terminalHover && terminalVisualState != .attention && terminalVisualState != .failed ? .txt : terminalCaption.color)
@@ -426,13 +491,35 @@ struct Header: View {
             .contentShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .disabled(controlLocked || connection.isBusy)
-        .opacity(controlLocked || connection.isBusy ? 0.45 : 1)
-        .onHover { terminalHover = $0 }
+        .disabled(terminalControlDisabled)
+        .opacity(terminalControlDisabled ? 0.45 : 1)
+        .onHover { terminalHover = $0 && !terminalControlDisabled }
         .animation(.easeOut(duration: 0.12), value: terminalHover)
         .help(terminalHelp)
-        .accessibilityLabel(appText("cli.openTerminal", language: language))
+        .accessibilityLabel(terminalCaption?.text ?? appText("cli.openTerminal", language: language))
         .accessibilityHint(terminalHelp)
+        .popover(isPresented: $terminalDetails, arrowEdge: .bottom) {
+            TerminalStrip(store: store)
+                .frame(width: 410)
+                .background(Color.card)
+                .environment(\.appLanguage, language)
+                .preferredColorScheme(.dark)
+        }
+        .onAppear { connection.contextDidChange() }
+        .onChange(of: store.current) { _ in
+            terminalDetails = false
+            connection.contextDidChange()
+        }
+        .onChange(of: connection.phase) { phase in
+            guard store.followsInPanel else { return }
+            if phase == .waitingForLogin || phase == .failed { terminalDetails = true }
+            else if phase != .checking && phase != .opening && phase != .mismatched { terminalDetails = false }
+        }
+        .onChange(of: store.followPrompt) { prompt in
+            if prompt == nil && connection.phase != .waitingForLogin && connection.phase != .failed {
+                terminalDetails = false
+            }
+        }
     }
 
     private var desktopHelp: String {
@@ -639,7 +726,10 @@ struct Header: View {
             }
             Spacer(minLength: 8)
             if subscriptionDesktop {
-                HStack(spacing: 6) { terminalControl; desktopControl }
+                HStack(spacing: 6) {
+                    terminalControl
+                    desktopControl
+                }
             } else { managerControl }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
@@ -1110,7 +1200,7 @@ struct TerminalStrip: View {
     /// Single mutually-exclusive CLI status row inside the top card.
     /// Consolidates waiting-for-login, open failure, syncable default CLI, and account mismatch
     /// so the popover never stacks competing terminal warnings.
-    private enum RowMode { case waitingForLogin, failed, syncDefaultCLI, mismatched }
+    private enum RowMode: Equatable { case waitingForLogin, failed, syncDefaultCLI, mismatched, follow(CLIFollowPrompt) }
     private var activeRowMode: RowMode? {
         guard subscriptionDesktop else { return nil }
         switch connection.phase {
@@ -1118,6 +1208,7 @@ struct TerminalStrip: View {
         case .failed: return .failed
         default: break
         }
+        if store.followsInPanel { return store.followPrompt.map(RowMode.follow) }
         if store.canSyncDefaultCLI { return .syncDefaultCLI }
         if connection.phase == .mismatched || connection.localRecord == .differentAccount { return .mismatched }
         return nil
@@ -1126,6 +1217,20 @@ struct TerminalStrip: View {
 
     private var rowTitle: String {
         switch activeRowMode {
+        case .follow(let prompt):
+            switch prompt {
+            case .login: return t("cli.loginRow")
+            case .mismatch: return t("cli.rowMismatch")
+            case .recheck: return t("cli.recheckRow")
+            case .upgrade: return t("cli.updateAvailable")
+            case .expiry:
+                guard let date = store.cliExpectedEnd else { return t("cli.expiring") }
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: language == "en" ? "en_US" : "zh_CN")
+                formatter.setLocalizedDateFormatFromTemplate("MMMd")
+                return date < Date() ? t("cli.pastRow") :
+                    t("cli.expiryRow", arguments: ["date": formatter.string(from: date)])
+            }
         case .waitingForLogin: return t("cli.rowWaiting")
         case .failed: return t(connection.failureTitle ?? "cli.rowFailed")
         case .syncDefaultCLI:
@@ -1140,6 +1245,8 @@ struct TerminalStrip: View {
     }
     private var rowSubtitle: String? {
         switch activeRowMode {
+        case .follow(.mismatch): return connection.detail.map(generated)
+        case .follow: return nil
         case .failed, .mismatched:
             if let reason = connection.lastFailureReason {
                 let diag = reason.summary(english: language == "en")
@@ -1159,6 +1266,14 @@ struct TerminalStrip: View {
     }
     private var rowActionTitle: String {
         switch activeRowMode {
+        case .follow(let prompt):
+            switch prompt {
+            case .login: return t("cli.signInShort")
+            case .mismatch: return t("cli.reSignIn")
+            case .recheck: return t("cli.recheck")
+            case .upgrade: return t("cli.updateAction")
+            case .expiry: return t("cli.openTerminal")
+            }
         case .waitingForLogin: return t("cli.rowDone")
         case .failed: return t(connection.failureTitle == "cli.routeNotVerified" ? "cli.recheckProxy" : "cli.retry")
         case .syncDefaultCLI:
@@ -1171,7 +1286,8 @@ struct TerminalStrip: View {
         }
     }
     private var rowActionProminent: Bool {
-        activeRowMode == .waitingForLogin || activeRowMode == .syncDefaultCLI
+        if case .follow = activeRowMode { return true }
+        return activeRowMode == .waitingForLogin || activeRowMode == .syncDefaultCLI
     }
 
     var body: some View {
@@ -1298,9 +1414,10 @@ struct TerminalStrip: View {
                 if let rowSubtitle, connection.phase != .waitingForLogin {
                     Text(rowSubtitle).font(.system(size: 10.5)).foregroundColor(.sub)
                         .lineLimit(1).truncationMode(.middle).layoutPriority(-1)
+                        .help(rowSubtitle)
                 }
                 Spacer(minLength: 6)
-                if connection.isBusy {
+                if connection.isBusy || store.cliRecoveryChecking || (store.cliStatusRefreshing && store.followsInPanel) {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.mini)
                         Text(t("cli.rowVerifying")).font(.system(size: 10.5, weight: .medium)).foregroundColor(.sub)
@@ -1317,7 +1434,9 @@ struct TerminalStrip: View {
                         .disabled(controlsLocked)
                     }
                     Button {
-                        if activeRowMode == .syncDefaultCLI {
+                        if case .follow(let prompt) = activeRowMode {
+                            Task { await store.handleFollowPrompt(prompt) }
+                        } else if activeRowMode == .syncDefaultCLI {
                             store.banner = nil
                             Task { await store.syncDefaultCLI() }
                         } else if activeRowMode == .mismatched && store.cliRoutingEnabled
@@ -1342,7 +1461,8 @@ struct TerminalStrip: View {
                     .buttonStyle(.plain)
                     .disabled(controlsLocked || (activeRowMode == .syncDefaultCLI && store.currentCLIRecoveryRunning))
                     .opacity(controlsLocked || (activeRowMode == .syncDefaultCLI && store.currentCLIRecoveryRunning) ? 0.5 : 1)
-                    .help(activeRowMode == .syncDefaultCLI ? t("switch.retryFollowHelp") : primaryActionHelp)
+                    .help(store.followsInPanel ? rowActionTitle :
+                          (activeRowMode == .syncDefaultCLI ? t("switch.retryFollowHelp") : primaryActionHelp))
                     .accessibilityLabel(rowActionTitle)
                     if activeRowMode == .failed {
                         Button { connection.dismissFailure() } label: {
@@ -1366,22 +1486,15 @@ struct TerminalStrip: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 6) {
                     if confirmedFailure != nil {
-                        if store.cliRoutingEnabled,
-                           let identity = store.active?.snapshot?.identity, identity.isComplete,
-                           connection.currentBinding?.choice == .isolated || connection.preferredChoice == .isolated {
-                            drawerChip(t("cli.reSignIn")) {
-                                let pinned = CLIConnectionContext(profile: store.current, identity: identity)
-                                Task { await connection.reSignInIsolated(for: pinned) }
-                            }
-                        } else {
-                            drawerChip(t("cli.reSignIn")) {
-                                Task { await connection.choose(.defaultLogin) }
-                            }
+                        drawerChip(t("cli.reSignIn")) {
+                            Task { await connection.retryWaitingSignIn() }
                         }
                     } else {
                         drawerChip(t("cli.returnToAuthorizationTerminal")) { connection.returnToAuthorizationTerminal() }
                     }
-                    drawerChip(t("cli.changeDirectory")) { runPrimaryAction(showLoginChoices: true) }
+                    if !store.followsInPanel {
+                        drawerChip(t("cli.changeDirectory")) { runPrimaryAction(showLoginChoices: true) }
+                    }
                     Spacer(minLength: 0)
                     Button(t("common.cancel")) { connection.cancelWaiting() }
                         .buttonStyle(.plain).font(.system(size: 10.5)).foregroundColor(.sub)
@@ -2134,6 +2247,7 @@ struct LanguageMenu: View {
 @MainActor
 struct Panel: View {
     @ObservedObject var store: Store
+    @ObservedObject private var terminalConnection: CLIConnectionController
     @ObservedObject var protection: ProtectionController
     var width: CGFloat = 500
     @ObservedObject private var updater = ApplicationUpdater.shared
@@ -2189,6 +2303,7 @@ struct Panel: View {
     }
     init(store: Store, width: CGFloat = 500) {
         self.store = store
+        self.terminalConnection = store.cliConnection
         self.protection = store.protection
         self.width = width
     }
@@ -2200,8 +2315,19 @@ struct Panel: View {
                 let isSaved = p.name == store.current
                 let subscription = protection.desktopScope == .subscription
                 ProfileCard(p: p, active: isSaved && subscription, savedOnly: isSaved && !subscription,
-                            busy: store.busy != nil || store.refreshing || store.statusRefreshInProgress) {
+                            busy: store.terminalChangeLocked) {
                     Task { await store.switchTo(p.name) }
+                }
+                .contextMenu {
+                    if subscription, p.snapshot?.identity.isComplete == true {
+                        Button {
+                            Task { await store.openPinnedTerminal(p.name) }
+                        } label: {
+                            Label(appText("cli.openPinned", language: language, arguments: ["account": p.name]),
+                                  systemImage: "terminal")
+                        }
+                        .disabled(store.terminalChangeLocked)
+                    }
                 }
             }
             AddAccountEntry(existingNames: store.profiles.map(\.name)) { store.addProfile($0) }

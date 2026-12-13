@@ -16,6 +16,22 @@ final class CLIBindingTests: FixtureTest {
         let isolated = try CLIBinding.directory(for: .isolated, identity: a, home: home)
         XCTAssertFalse(FileManager.default.fileExists(atPath: isolated.path), "choosing a path does not create or copy a login")
     }
+    func testChangingSavedIdentityCannotReassignSomeoneElsesDirectory() throws {
+        let home = try directory("home")
+        let a = CLIIdentity(accountID: "A", organizationID: "O", email: "same@example.invalid")
+        let b = CLIIdentity(accountID: "B", organizationID: "O", email: a.email)
+        let repo = CLIBindingRepository(file: home.appendingPathComponent("selection/bindings.json"), home: home)
+        let own = try CLIBinding.directory(for: .isolated, identity: a, home: home)
+        try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try repo.save(.init(identity: b, choice: .isolated, directory: own)))
+        let legacy = try directory("home/.claude-switcher-cli/Personal")
+        let original = CLIBinding(identity: a, choice: .isolated, directory: legacy)
+        try repo.save(original)
+        XCTAssertThrowsError(try repo.save(.init(identity: b, choice: .isolated, directory: legacy)))
+        XCTAssertEqual(try repo.load(a), original)
+        XCTAssertNil(try repo.load(b))
+    }
+
     func testReportedIdentityAndDirectoryMustBothMatch() throws {
         let identity = CLIIdentity(accountID: "A", organizationID: "O", email: "a@example.invalid")
         let binding = CLIBinding(identity: identity, choice: .defaultLogin, directory: URL(fileURLWithPath: "/fixture/.claude"))

@@ -4,6 +4,12 @@ import AppKit
 @MainActor
 struct AppSettingsMenu: View {
     @ObservedObject var store: Store
+    @ObservedObject private var connection: CLIConnectionController
+
+    init(store: Store) {
+        self.store = store
+        self.connection = store.cliConnection
+    }
     @ObservedObject private var updater = ApplicationUpdater.shared
     @ObservedObject private var updatePresentation = ApplicationUpdatePresentation.shared
     @Environment(\.appLanguage) private var language
@@ -69,12 +75,20 @@ struct AppSettingsMenu: View {
                 .disabled(installationInProgress)
                 .help(t(installationInProgress ? "settings.updateChannelLockedHelp" : "settings.includePrereleasesHelp"))
             Divider()
+            if store.cliShimNeedsUpgrade {
+                Button { store.upgradeCLIRouteShim() } label: {
+                    Label(t("settings.cliShimUpdate"), systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(installationInProgress || store.terminalChangeLocked)
+                .help(t("settings.cliShimUpdateHelp"))
+            }
             Button {
                 store.toggleCLIRouteShim()
             } label: {
                 Label(t(store.cliShimInstalled ? "settings.cliShimUninstall" : "settings.cliShimInstall"),
                       systemImage: store.cliShimInstalled ? "terminal.fill" : "terminal")
             }
+            .disabled(installationInProgress || store.terminalChangeLocked)
             .help(t(store.cliShimInstalled ? "settings.cliShimUninstallHelp" : "settings.cliShimInstallHelp"))
             Button {
                 store.showCLISharingSheet = true

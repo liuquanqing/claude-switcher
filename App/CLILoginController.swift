@@ -207,9 +207,12 @@ import SwitcherCore
         let generationAtStart = cliStatusGeneration
         cliStatusRefreshing = true
         defer { cliStatusRefreshing = false }
-        let result = await operation()
+        var result = await operation()
         guard cliStatusGeneration == generationAtStart else { return }
         guard current == profileAtStart else { invalidateCLIStatus(); return }
+        if cliRoutingEnabled && protection.desktopScope == .subscription {
+            commitCLIObservation(&result)
+        }
         // A transient read failure never replaces a completed observation.
         if result.transientFailure, cliStatusCheckedAt != nil { return }
         // A saved account label is weaker than an explicit official report.
@@ -229,13 +232,14 @@ import SwitcherCore
             cliConnection.refreshLocalRecord()
             return // Retain the original verification time; metadata is not a new check.
         }
+        cliExpectedEnd = result.expectedEnd
         cliProfile = result.profile; cliEmail = result.email; cliStatusDetail = result.detail
         cliStatus = result.status; cliStandaloneVerified = result.standaloneVerified; cliStatusCheckedAt = (result.metadataOnly || result.transientFailure) ? nil : Date()
         if result.status == .matched || (result.status == .reported && result.profile == current) {
             cliRecoveryExhaustedProfiles.remove(current)
             cliRecoverableForCurrent = false
             setCLIFollowPending(nil)
-            cliConnection.markDefaultLoginVerified()
+            if !cliRoutingEnabled { cliConnection.markDefaultLoginVerified() }
         } else if result.status == .needsLogin {
             if cliRoutingEnabled {
                 cliRecoverableForCurrent = false
@@ -269,6 +273,8 @@ import SwitcherCore
     }
 
     func invalidateCLIStatus() {
+        verifiedRoute = nil
+        cliExpectedEnd = nil
         cliStatusGeneration += 1
         cliObservedIdentity = nil
         cliProfile = nil; cliEmail = nil; cliStatusDetail = nil
@@ -288,7 +294,12 @@ import SwitcherCore
     /// Network verification is still gated. Only its final result is published to the UI.
     func refreshCLI(verify: Bool = false, allowInteraction: Bool = false) async {
         guard !isDemo else { return }
+        guard !cliRouteSuspendedForSwitch else { return }
         let preparedRoute = cliRoutingEnabled ? updateCLIRoute() : nil
+        if cliRoutingEnabled && protection.desktopScope == .subscription {
+            await updateCLIStatus { await observeRoutedLogin(preparedRoute) }
+            return
+        }
         // Metadata observations retain stronger completed results only while the
         // account and organization still match; external login changes invalidate them.
         await updateCLIStatus { await evaluateCLIStatus(verify: verify, allowInteraction: allowInteraction, preparedRoute: preparedRoute) }
@@ -392,7 +403,7 @@ import SwitcherCore
         return result
     }
 
-    private func readReportedCLIStatus(configuration: AuthenticationConfiguration,
+    func readReportedCLIStatus(configuration: AuthenticationConfiguration,
                                        directory: URL? = nil,
                                        timeoutSeconds: TimeInterval = 8,
                                        graceSeconds: TimeInterval = 2) async throws -> (presentation: CLIStatusPresentation, defaultSubscription: Bool) {
@@ -403,6 +414,7 @@ import SwitcherCore
                                                     timeoutSeconds: timeoutSeconds, graceSeconds: graceSeconds)
         var result = CLIStatusPresentation.localReport(report, expectedDirectory: routed ?? defaultDirectory, configuration: configuration)
         if result.defaultSubscription {
+            result.presentation.expectedEnd = report.expectedEnd(version: CLIStatusReader.installedVersion(home: home))
             let document = try? Data(contentsOf: routed.map { $0.appendingPathComponent(".claude.json") } ?? claudeJSON)
             let metadata = try? CLIIdentity.metadata(CLIJSON.field(document, key: "oauthAccount"))
             let identity = report.savedRecord(matching: metadata) ?? report.identity
@@ -451,6 +463,7 @@ import SwitcherCore
     }
 
     func observeOfficialDefaultCLI() async {
+        if cliRoutingEnabled { await refreshCLI(); return }
         await updateCLIStatus { (await reportedCLIStatus(configuration: cliConfiguration())).presentation }
     }
 

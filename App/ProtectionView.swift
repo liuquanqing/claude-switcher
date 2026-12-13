@@ -601,7 +601,7 @@ struct TerminalProtectionCard: View {
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            TerminalStrip(store: store)
+            if !store.followsInPanel { TerminalStrip(store: store) }
         }
         .onChange(of: controller.lastCheckReport?.checkedAt) { _ in
             if controller.lastCheckReport?.origin == .manualInput {
@@ -646,6 +646,11 @@ struct TerminalProtectionCard: View {
                             exitTag(exit)
                         }
                         Spacer(minLength: 6)
+                        if statusColor == .good, exit != nil, controller.showsExitConfirmation(now: Date()) {
+                            Text(t("protection.exitJustChecked"))
+                                .font(.system(size: 11)).foregroundColor(.sub).lineLimit(1)
+                                .transition(.opacity)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     .contentShape(Rectangle())

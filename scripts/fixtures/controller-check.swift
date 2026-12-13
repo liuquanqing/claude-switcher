@@ -340,7 +340,12 @@ actor FixtureGuardWorker: GuardWorking {
           && demo.guardCheckedAt == protectedGuardTime,
           "diagnosing while protected preserves the switch, desktop binding and guard decision")
   let recordedGuardTime = demo.guardCheckedAt
+  if let checked = demo.exitConfirmation {
+    require(demo.showsExitConfirmation(now: checked.addingTimeInterval(2.99)), "manual acknowledgement visible before deadline")
+    require(!demo.showsExitConfirmation(now: checked.addingTimeInterval(3)), "acknowledgement expires without a new guard receipt")
+  } else { preconditionFailure("successful saved manual check must acknowledge once") }
   demo.country = "JP"; await demo.checkNow()
+  require(demo.exitConfirmation == nil, "failed check supersedes successful acknowledgement")
   require(demo.activeCountry == "SG" && demo.lastCheckReport?.passed == false, "draft target is not saved target")
   require(demo.guardCheckedAt == recordedGuardTime,
           "new manual diagnostics do not rewrite the guard's timestamp or grant launch permission")

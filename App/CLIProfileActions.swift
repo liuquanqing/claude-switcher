@@ -2,10 +2,48 @@ import AppKit
 import SwitcherCore
 
 @MainActor extension Store {
-    /// The header's terminal icon: open the bound terminal, or show the directory choice for an
-    /// unbound account. All gating stays in the connection controller.
+    /// Open a verified existing binding once. Do not change the desktop, save a selection or sign in.
+    func openPinnedTerminal(_ profile: String) async {
+        guard !isDemo, !terminalChangeLocked,
+              protection.desktopScope == .subscription,
+              let identity = profiles.first(where: { $0.name == profile })?.snapshot?.identity,
+              identity.isComplete else { return }
+        cliRecoveryChecking = true
+        defer { cliRecoveryChecking = false }
+        do {
+            let repo = routeBindings
+            guard let candidate = try repo.load(identity) else {
+                throw SafetyError("请先切到此账号，完成终端登录。")
+            }
+            let home = repo.home
+            let gateConfig = try protection.files.loadConfig()
+            let proxy = try await checkedCLIProxy()
+            try candidate.validate(home: home)
+            if candidate.choice == .isolated {
+                try CLIRoute.prepareIsolatedDirectory(candidate.directory, home: home,
+                    sharing: CLIRoute.SharePreferencesRepository(file: cliSharingFile).load())
+            }
+            let status = try await CLIStatusReader.read(home: home, configurationDirectory: candidate.directory, proxy: proxy)
+            let latestProxy = try await CLITerminalLaunch.systemProxy()
+            let document = AccountUsageQuery.document(for: candidate, home: home)
+            let observed = CLIRoute.ObservedMetadata.read(from: document)
+            guard case .identity(let saved) = observed, saved.samePrincipal(as: identity),
+                  CLIBindingPolicy.assess(status, binding: candidate, metadata: saved) == .matched,
+                  try repo.load(identity) == candidate, latestProxy == proxy,
+                  try protection.files.loadConfig() == gateConfig, !updating, busy == nil,
+                  !cliRouteSuspendedForSwitch, protection.desktopScope == .subscription,
+                  profiles.first(where: { $0.name == profile })?.snapshot?.identity.samePrincipal(as: identity) == true,
+                  cliConfiguration().allowsSubscriptionMutation else {
+                throw SafetyError("请先切到此账号，核对终端登录。")
+            }
+            try await CLITerminalLaunch.open(binding: candidate, home: home, proxy: proxy, intent: .open,
+                                             authorizationInstructions: "")
+        } catch { banner = error.localizedDescription }
+    }
+
+    /// The header opens the checked account or starts its official login.
     func openTerminalFromHeader() async {
-        guard protection.desktopScope == .subscription, !updating, busy == nil else { return }
+        guard protection.desktopScope == .subscription, !terminalSelectionBusy else { return }
         banner = nil
         if cliConnection.phase == .waitingForLogin {
             await cliConnection.confirmLogin()
@@ -16,9 +54,31 @@ import SwitcherCore
         }
         guard await prepareTerminalIdentity() else { return }
         if cliRoutingEnabled {
-            // One click, no directory picker: open the current account's own directory, or sign in there once.
+            guard !cliRecoveryChecking, !cliStatusRefreshing, !cliConnection.isBusy else { return }
+            guard let expected = active?.snapshot?.identity, desktopMatchesCLI(expected) else {
+                banner = "请先确认桌面账号，再打开终端。"
+                return
+            }
+            cliRecoveryChecking = true
+            defer { cliRecoveryChecking = false }
+            let checkingOnly = cliStatus == .unverified || cliStatus == .otherAuthentication ||
+                cliStatus == .unsupportedStorage
+            await refreshCLI()
+            if checkingOnly {
+                if let reason = cliRouteError { banner = reason }
+                else if verifiedRoute == nil && cliStatus != .needsLogin { banner = cliStatusDetail }
+                return
+            }
+            guard desktopMatchesCLI(expected) else { return }
             guard let route = updateCLIRoute() else {
-                await cliConnection.open(showLoginChoices: true)
+                if cliConnection.localRecord == .differentAccount,
+                   cliConnection.currentBinding?.choice == .isolated {
+                    await cliConnection.reSignInIsolated(for: .init(profile: current, identity: expected))
+                } else { banner = cliRouteError }
+                return
+            }
+            guard cliStatus == .needsLogin || verifiedRoute?.directory.path == route.directory.path else {
+                banner = cliStatusDetail ?? "登录状态暂未确认，请稍后重试。"
                 return
             }
             await cliConnection.choose(route.choice)
@@ -39,7 +99,8 @@ import SwitcherCore
             let profile = try confirmedCurrentProfile()
             guard profile == current else { return false }
             let home = FileManager.default.homeDirectoryForCurrentUser
-            guard let binding = cliConnection.bindingForCachedUsage(),
+            guard let binding = verifiedRoute, desktopMatchesCLI(binding.identity),
+                  currentCLIRoute()?.directory.path == binding.directory.path,
                   active?.snapshot?.identity.samePrincipal(as: binding.identity) == true else {
                 throw SafetyError("请先在切换器中打开终端，确认账号目录后再复制命令。")
             }
@@ -49,7 +110,8 @@ import SwitcherCore
                 try CLIRoute.prepareIsolatedDirectory(binding.directory, home: home, sharing: sharing)
             }
             let command = try CLITerminalLaunch.command(binding: binding,
-                executable: CLITerminalLaunch.executable(home: home), home: home, proxy: proxy)
+                executable: CLITerminalLaunch.executable(home: home), home: home, proxy: proxy,
+                selection: CLILaunchRoute.inheritanceEnvironment(binding: binding, home: home))
             NSPasteboard.general.clearContents()
             return NSPasteboard.general.setString(command, forType: .string)
         } catch { banner = error.localizedDescription; return false }

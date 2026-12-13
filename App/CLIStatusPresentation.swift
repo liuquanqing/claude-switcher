@@ -8,6 +8,9 @@ struct CLIStatusPresentation: Equatable, Sendable {
     var email: String?
     var identity: CLIIdentity?
     var detail: String?
+    var expectedEnd: Date?
+    var checkedBinding: CLIBinding?
+    var originalRoute: CLIRoute.Resolution?
     var standaloneVerified = false
     /// Saved identity metadata alone is not a completed login check.
     var metadataOnly = false
@@ -28,7 +31,10 @@ extension CLIStatusPresentation {
             result.status = .unsupportedStorage; result.detail = "CLI 使用其他配置目录。"; return (result, false)
         }
         guard report.loggedIn else {
-            result.status = .needsLogin; result.detail = "CLI 报告默认配置未登录。"; return (result, false)
+            guard report.authMethod == "none" || report.authMethod == "claude.ai" else {
+                result.status = .otherAuthentication; return (result, false)
+            }
+            result.status = .needsLogin; result.detail = "当前账号的终端未登录。"; return (result, false)
         }
         guard report.authMethod == "claude.ai", !configuration.otherAuthentication else {
             result.status = .otherAuthentication; result.detail = "CLI 使用 API 或其他认证来源。"; return (result, false)

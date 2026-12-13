@@ -7,6 +7,18 @@ public struct CLIReportedStatus: Sendable, Equatable {
     public let authMethod: String
     public let configDirectory: URL
     public let identity: CLIIdentity
+    private let expiryHint: String?
+
+    /// An upper bound supplied by Claude Code, never evidence of sign-out or online validity.
+    public func expectedEnd(version: String?) -> Date? {
+        guard loggedIn, authMethod == "claude.ai", let version, let actual = AppVersion(version),
+              let minimum = AppVersion("2.1.318"), actual >= minimum,
+              let raw = expiryHint, raw.count <= 40 else { return nil }
+        let format = ISO8601DateFormatter()
+        if let date = format.date(from: raw) { return date }
+        format.formatOptions.insert(.withFractionalSeconds)
+        return format.date(from: raw)
+    }
     private static func canonical(_ value: String?) -> String? {
         guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
         return UUID(uuidString: value)?.uuidString.lowercased() ?? value
@@ -31,6 +43,7 @@ public struct CLIReportedStatus: Sendable, Equatable {
             guard Set(values).count <= 1 else { throw SafetyError("CLI 身份字段有冲突，未作账号配对。") }
             return values.first
         }
+        expiryHint = object["loginExpiresAt"] as? String
         loggedIn = flag.boolValue; authMethod = method
         configDirectory = URL(fileURLWithPath: directory).standardizedFileURL
         identity = try CLIIdentity(accountID: unique(["accountId", "accountID", "accountUuid", "account_uuid", "userId"], id: true),
