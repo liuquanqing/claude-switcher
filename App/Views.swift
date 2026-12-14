@@ -20,6 +20,9 @@ extension Color {
     // Opaque text tokens keep small labels readable on both account surfaces.
     static let panelSecondary = Color(hex: 0xB8B2A9)
     static let panelAccent = Color(hex: 0xF39977)
+    // Warm parchment & sand-amber tokens keep historical readings distinct from live quota without looking cold.
+    static let staleValue = Color(hex: 0xDDD4C6)
+    static let staleNotice = Color(hex: 0xD4AC6E)
     static let claude = Color(hex: 0xD97757)
     static let good = Color(hex: 0x6EC287)
     static let warn = Color(hex: 0xE5B454)
@@ -1839,7 +1842,8 @@ struct UsageMetric: View {
     @Environment(\.appLanguage) private var language
 
     private var quotaColor: Color {
-        guard let value, !stale else { return .panelSecondary }
+        guard let value else { return .panelSecondary }
+        if stale { return .staleValue }
         let remaining = value.rounded()
         if remaining <= 20 { return .bad }
         if remaining <= 50 { return .warn }
@@ -2012,12 +2016,6 @@ struct ProfileCard: View {
                     let shown = quota.windows
                     VStack(alignment: .leading, spacing: 0) {
                         Spacer(minLength: 0)
-                        if let caption = quota.caption {
-                            Label(caption, systemImage: "clock.arrow.circlepath")
-                                .font(.system(size: 10.5, weight: .medium)).foregroundColor(.panelSecondary)
-                                .lineLimit(1).padding(.bottom, 7)
-                                .help(t("usage.resetDueCachedHelp") + "\n" + sampled)
-                        }
                         HStack(alignment: .top, spacing: 9) {
                             ForEach(shown, id: \.0) { key, window in
                                 let shortWindow = key == "usage.fiveHours"
@@ -2044,6 +2042,19 @@ struct ProfileCard: View {
                             }
                         }
                         .fixedSize(horizontal: false, vertical: true)
+                        if let caption = quota.caption {
+                            HStack(spacing: 4) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text(caption)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(.staleNotice)
+                            .padding(.top, 9)
+                            .help(t("usage.resetDueCachedHelp") + "\n" + sampled)
+                            .accessibilityElement(children: .combine)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
