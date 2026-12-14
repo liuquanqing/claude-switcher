@@ -1876,11 +1876,6 @@ struct UsageMetric: View {
                     Text("%").font(.system(size: 13, weight: .semibold, design: .rounded))
                         .foregroundColor(numColor.opacity(low ? 0.88 : 0.68))
                 }
-                if low {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 10, weight: .semibold)).padding(.leading, 2)
-                        .foregroundColor(.bad)
-                }
             }
             .frame(height: 30, alignment: .bottomLeading)
             if !stale {
