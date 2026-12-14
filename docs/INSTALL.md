@@ -2,7 +2,7 @@
 
 Claude Switcher 常驻菜单栏，安装后不会自动接管 Claude。完成账号设置，或主动开启保护后，才会参与相应的切换与检查流程。
 
-适用版本：`v1.3.10`（正式版，Developer ID 签名并经 Apple 公证与装订）。
+适用版本：`v1.3.11`（正式版，Developer ID 签名并经 Apple 公证与装订）。
 
 ## 系统要求
 
@@ -11,7 +11,7 @@ Claude Switcher 常驻菜单栏，安装后不会自动接管 Claude。完成账
 
 ## 1. 下载并校验
 
-推荐直接[下载 macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.10/ClaudeSwitcher-1.3.10-arm64.dmg)，打开后将应用拖入“应用程序”。也可以在[当前版本的 Release 页面](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.10)下载：
+推荐直接[下载 macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.11/ClaudeSwitcher-1.3.11-arm64.dmg)，打开后将应用拖入“应用程序”。也可以在[当前版本的 Release 页面](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.11)下载：
 
 - `.dmg` 或 `.zip`（二选一）
 - `SHA256SUMS`
@@ -27,7 +27,7 @@ cat SHA256SUMS
 
 ## 升级与已有守卫
 
-已在 `1.3.7`、`1.3.8` 或 `1.3.9` 的用户，可直接在应用内点击「检查更新」，下载并通过签名/公证校验后自动替换并重启；普通升级不替换账号登录或迁移会话。RC6 及更早版本请先手动安装一次完整 `1.3.10` 包。
+已在 `1.3.7`、`1.3.8`、`1.3.9` 或 `1.3.10` 的用户，可直接在应用内点击「检查更新」，下载并通过签名/公证校验后自动替换并重启；普通升级不替换账号登录或迁移会话。RC6 及更早版本请先手动安装一次完整 `1.3.11` 包。
 
 已经注册守卫的用户，请先核对 LaunchAgent 引用的组件路径，不能为了清理旧 GUI 直接删除它。手动迁移或停用服务须按具体升级方案执行，本页不提供自动停止守卫操作。[已有守卫兼容路径说明](releases/1.3.6-rc.2-delivery.md)解释了如何保留兼容运行组件。
 
@@ -35,13 +35,13 @@ cat SHA256SUMS
 
 打开 DMG（或解压 ZIP），把应用拖进 **应用程序（/Applications）** 文件夹。
 
-- 正式版沿用 `dev.claudeswitcher.candidate` Bundle ID 与 RC6 一致的 Designated Requirement，以便从 `1.3.7` / `1.3.8` / `1.3.9` 平滑升级并延续应用身份；若同时保留旧原版 `Claude Switcher.app`，请勿覆盖原版。
+- 正式版沿用 `dev.claudeswitcher.candidate` Bundle ID 与 RC6 一致的 Designated Requirement，以便从 `1.3.7` / `1.3.8` / `1.3.9` / `1.3.10` 平滑升级并延续应用身份；若同时保留旧原版 `Claude Switcher.app`，请勿覆盖原版。
 - **不要直接在磁盘映像或下载/临时目录里运行。** 独立守卫会记录 App 内 helper 的路径。磁盘映像推出后或临时目录被清理后，这个路径就会失效。
 - **本版和原版共享同一个账号目录。** 两者可以并存，但不要同时用两个管理器切号，也不要在两个管理器里同时开启保护。
 
 ## 3. 首次打开
 
-`1.3.10` 正式版已完成 Developer ID 签名、Apple 公证与装订，正常首次打开仍可能要求确认；钥匙串或后台项目授权按实际系统提示处理。下面“仍要打开”的步骤仅供旧 ad-hoc 版本参考，不是本版必须操作。
+`1.3.11` 正式版已完成 Developer ID 签名、Apple 公证与装订，正常首次打开仍可能要求确认；钥匙串或后台项目授权按实际系统提示处理。下面“仍要打开”的步骤仅供旧 ad-hoc 版本参考，不是本版必须操作。
 
 确认下载来自本仓库并完成哈希校验后：
 

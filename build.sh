@@ -29,9 +29,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>ClaudeSwitcher</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleShortVersionString</key><string>1.3.10</string>
-<key>CFBundleVersion</key><string>20261214.1.0</string>
-<key>CSReleaseVersion</key><string>1.3.10</string>
+<key>CFBundleShortVersionString</key><string>1.3.11</string>
+<key>CFBundleVersion</key><string>20261214.2.0</string>
+<key>CSReleaseVersion</key><string>1.3.11</string>
 <key>CSUpdaterProtocolVersion</key><integer>1</integer>
 <key>CSReleaseChannel</key><string>stable</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
