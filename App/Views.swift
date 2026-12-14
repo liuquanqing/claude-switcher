@@ -9,26 +9,28 @@ extension Color {
         self.init(.sRGB, red: Double((hex >> 16) & 0xff) / 255, green: Double((hex >> 8) & 0xff) / 255,
                   blue: Double(hex & 0xff) / 255, opacity: a)
     }
-    // Warm obsidian/espresso surfaces paired with Claude's terracotta accent.
-    static let bg = Color(hex: 0x191715)
-    static let card = Color(hex: 0x23201D)
-    static let cardHi = Color(hex: 0x2B2723)
-    static let stroke = Color(hex: 0x36312B)
-    static let hairline = Color(hex: 0xF4E6D0, 0.08)
-    static let hairlineStrong = Color(hex: 0xF4E6D0, 0.16)
+    // Obsidian & Terracotta surfaces: deep velvety charcoal with subtle warmth (no muddy brown).
+    static let bg = Color(hex: 0x141413)
+    static let card = Color(hex: 0x1C1B1A)
+    static let cardHi = Color(hex: 0x22201E)
+    static let stroke = Color(hex: 0x2E2C29)
+    static func warmTint(_ opacity: Double) -> Color { Color(hex: 0xF4E6D0, opacity) }
+    static let hairline = warmTint(0.07)
+    static let hairlineStrong = warmTint(0.15)
     // 3-tier warm neutral text ramp (all >= WCAG AA 4.5:1 on both card & cardHi).
-    static let txt = Color(hex: 0xF4EFE6)            // L1 primary ink
-    static let panelSecondary = Color(hex: 0xBEB5A8) // L2 secondary body & labels
-    static let sub = Color(hex: 0x968D80)            // L3 quiet metadata & timestamps
-    // Brand accent & warm-shifted semantic palette (no cool mint/magenta clashes).
+    static let txt = Color(hex: 0xF4F0E8)            // L1 primary ink
+    static let panelSecondary = Color(hex: 0xB9B2A7) // L2 secondary body, labels & quiet status
+    static let sub = Color(hex: 0x8C857B)            // L3 metadata, timestamps & plan chips
+    // Signature terracotta accent & warm-shifted micro-semantic palette.
     static let claude = Color(hex: 0xD97757)
     static let panelAccent = Color(hex: 0xEB9675)
-    static let good = Color(hex: 0x84B878)           // warm sage green
-    static let warn = Color(hex: 0xDFA853)           // warm honey-ochre
-    static let bad = Color(hex: 0xE36A5C)            // warm vermilion-coral
-    // Recessed warm parchment & sand-taupe for historical readings (calm, never false-alarm yellow).
-    static let staleValue = Color(hex: 0xC7BEB0)
-    static let staleNotice = Color(hex: 0xB89E7E)
+    static let good = Color(hex: 0x7DB877)           // warm sage green
+    static let warn = Color(hex: 0xE2A84F)           // warm honey-ochre
+    static let bad = Color(hex: 0xE56A5C)            // warm vermilion-coral
+    // Warm champagne for live quota digits; recessed parchment & sand-taupe for historical readings.
+    static let liveValue = Color(hex: 0xF2DEC4)
+    static let staleValue = Color(hex: 0xB8B0A3)
+    static let staleNotice = Color(hex: 0xB39A7C)
 }
 
 // MARK: - Formatting
@@ -375,7 +377,7 @@ struct Header: View {
         switch terminalVisualState {
         case .attention: return Color.warn.opacity(terminalHover ? 0.14 : 0.08)
         case .failed: return Color.bad.opacity(terminalHover ? 0.14 : 0.08)
-        case .ready, .otherAuth, .neutral: return Color.white.opacity(terminalHover ? 0.09 : 0.04)
+        case .ready, .otherAuth, .neutral: return Color.warmTint(terminalHover ? 0.09 : 0.04)
         }
     }
 
@@ -619,7 +621,7 @@ struct Header: View {
             }
             .frame(height: 32)
             .background(RoundedRectangle(cornerRadius: 9)
-                .fill(launchBlocked ? Color.white.opacity(0.04) : running ? Color.white.opacity(openHover ? 0.10 : 0.05) : Color.claude.opacity(openHover ? 0.19 : 0.12)))
+                .fill(launchBlocked ? Color.warmTint(0.04) : running ? Color.warmTint(openHover ? 0.10 : 0.05) : Color.claude.opacity(openHover ? 0.19 : 0.12)))
             .overlay(RoundedRectangle(cornerRadius: 9)
                 .stroke(launchBlocked ? Color.stroke : running ? (openHover ? Color.hairlineStrong : Color.hairline) : Color.claude.opacity(0.4), lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 9))
@@ -1500,7 +1502,7 @@ struct TerminalStrip: View {
                             .padding(.horizontal, 11).frame(height: 26)
                             .foregroundColor(rowActionProminent ? .claude : .txt)
                             .background(RoundedRectangle(cornerRadius: 7)
-                                .fill(rowActionProminent ? Color.claude.opacity(0.12) : Color.white.opacity(0.05)))
+                                .fill(rowActionProminent ? Color.claude.opacity(0.12) : Color.warmTint(0.05)))
                             .overlay(RoundedRectangle(cornerRadius: 7)
                                 .stroke(rowActionProminent ? Color.claude.opacity(0.3) : Color.stroke, lineWidth: 1))
                             .contentShape(Rectangle())
@@ -1558,7 +1560,7 @@ struct TerminalStrip: View {
         Button(action: action) {
             Text(title).font(.system(size: 10, weight: .medium)).lineLimit(1)
                 .padding(.horizontal, 9).frame(height: 24).foregroundColor(.txt)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.05)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.warmTint(0.05)))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1778,7 +1780,7 @@ struct TerminalStrip: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 10).fill(prominent ? Color.claude.opacity(0.06) : Color.white.opacity(0.02)))
+            .background(RoundedRectangle(cornerRadius: 10).fill(prominent ? Color.claude.opacity(0.06) : Color.warmTint(0.02)))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(prominent ? Color.claude.opacity(0.7) : Color.stroke, lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 10))
         }
@@ -1851,12 +1853,12 @@ struct UsageMetric: View {
         return .good
     }
 
-    /// Editorial monochrome live numbers: primary warm ivory at rest so semantic bars stay calm,
+    /// Warm champagne live numbers at rest so semantic bars stay calm without looking stark white,
     /// shifting to warm vermilion only when remaining quota is critically low (<= 20%).
     private var numberColor: Color {
         guard let value else { return .sub }
         if stale { return .staleValue }
-        return value.rounded() <= 20 ? .bad : .txt
+        return value.rounded() <= 20 ? .bad : .liveValue
     }
 
     var body: some View {
@@ -1986,7 +1988,7 @@ struct ProfileCard: View {
                 } else if savedOnly {
                     Text(t("common.saved")).font(.system(size: 10, weight: .medium)).foregroundColor(.sub)
                         .padding(.horizontal, 7).frame(height: 22)
-                        .background(Capsule().fill(Color.white.opacity(0.05)))
+                        .background(Capsule().fill(Color.warmTint(0.05)))
                         .overlay(Capsule().stroke(Color.hairline, lineWidth: 0.75))
                         .help(t("account.savedHelp"))
                         .accessibilityLabel(t("account.savedAccessibility"))
@@ -2000,7 +2002,7 @@ struct ProfileCard: View {
                             .padding(.horizontal, 10)
                             .frame(height: 26)
                             .background(RoundedRectangle(cornerRadius: 6.5)
-                                .fill(Color.white.opacity(hover ? 0.13 : 0.06)))
+                                .fill(Color.warmTint(hover ? 0.13 : 0.06)))
                             .overlay(RoundedRectangle(cornerRadius: 6.5)
                                 .stroke(hover ? Color.hairlineStrong : Color.hairline, lineWidth: 1))
                             .contentShape(RoundedRectangle(cornerRadius: 6.5))
@@ -2090,11 +2092,11 @@ struct ProfileCard: View {
         // Current card: one warm hairline and a slightly lifted surface; the mark above names it.
         .background(RoundedRectangle(cornerRadius: 13).fill(active ? Color.cardHi : Color.card))
         .overlay(RoundedRectangle(cornerRadius: 13)
-            .stroke(active ? Color.claude.opacity(0.45) : (cardHover && !savedOnly ? Color.hairlineStrong : Color.hairline), lineWidth: 1))
+            .stroke(active ? Color.claude.opacity(0.42) : (cardHover && !savedOnly ? Color.hairlineStrong : Color.hairline), lineWidth: 1))
         .overlay(alignment: .top) {
             if active {
                 RoundedRectangle(cornerRadius: 13)
-                    .fill(LinearGradient(colors: [Color.claude.opacity(0.07), .clear], startPoint: .top, endPoint: .bottom))
+                    .fill(LinearGradient(colors: [Color.claude.opacity(0.05), .clear], startPoint: .top, endPoint: .bottom))
                     .frame(height: 44).allowsHitTesting(false)
             }
         }
@@ -2135,7 +2137,7 @@ struct AddAccountEntry: View {
         .background(RoundedRectangle(cornerRadius: 13)
             .fill(editing ? Color.card : Color.card.opacity(hover ? 0.72 : 0.24)))
         .overlay(RoundedRectangle(cornerRadius: 13)
-            .stroke(editing ? Color.claude.opacity(0.45) : Color.white.opacity(hover ? 0.2 : 0.09),
+            .stroke(editing ? Color.claude.opacity(0.42) : Color.warmTint(hover ? 0.20 : 0.09),
                     style: StrokeStyle(lineWidth: 1, dash: editing ? [] : [5, 4])))
         .animation(.easeOut(duration: 0.14), value: hover)
         .animation(.easeInOut(duration: 0.16), value: editing)
@@ -2147,7 +2149,7 @@ struct AddAccountEntry: View {
                 Image(systemName: "plus")
                     .font(.system(size: 14, weight: .medium))
                     .frame(width: 28, height: 28)
-                    .background(Circle().fill(Color.white.opacity(hover ? 0.08 : 0.04)))
+                    .background(Circle().fill(Color.warmTint(hover ? 0.08 : 0.04)))
                 Text(t("account.add")).font(.system(size: 12, weight: .medium))
             }
             .foregroundColor(hover ? .txt : .panelSecondary)
@@ -2181,7 +2183,7 @@ struct AddAccountEntry: View {
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundColor(valid ? .white : .sub)
                 .padding(.horizontal, 11).frame(height: 24)
-                .background(RoundedRectangle(cornerRadius: 6).fill(valid ? Color.claude : Color.white.opacity(0.06)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(valid ? Color.claude : Color.warmTint(0.06)))
                 .disabled(!valid)
         }
     }
@@ -2238,7 +2240,7 @@ struct FooterIcon: View {
             }
         }
         .frame(width: 28, height: 28)
-        .background(RoundedRectangle(cornerRadius: 7).fill(hover ? Color.white.opacity(0.08) : .clear))
+        .background(RoundedRectangle(cornerRadius: 7).fill(hover ? Color.warmTint(0.08) : .clear))
         .animation(.easeOut(duration: 0.12), value: hover)
     }
 }

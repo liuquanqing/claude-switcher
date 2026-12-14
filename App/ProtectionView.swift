@@ -61,7 +61,7 @@ struct TerminalProtectionCard: View {
     /// Manual checks re-expand the result block; operation reports preserve the user's fold state.
     @State private var resultsExpanded = true
     /// Shared by the status column and the panel beneath it, so the two read as one region.
-    private let panelTint = Color.white.opacity(0.025)
+    private let panelTint = Color.warmTint(0.025)
     private var operationLocked: Bool { busy || store.updating }
     private var diagnosticLocked: Bool { operationLocked || controller.working || controller.checking }
 
@@ -363,7 +363,7 @@ struct TerminalProtectionCard: View {
                 .foregroundColor(recheckHover ? .txt : .txt.opacity(0.88))
                 .padding(.horizontal, 12)
                 .frame(maxHeight: .infinity)
-                .background(Color.white.opacity(recheckHover ? 0.08 : 0.025))
+                .background(Color.warmTint(recheckHover ? 0.08 : 0.025))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -453,7 +453,7 @@ struct TerminalProtectionCard: View {
                 .foregroundColor(settingsHover || guardRowHover || showSettings ? .txt : .sub)
                 .frame(width: 26, height: 26)
                 .background(RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.white.opacity(settingsHover && !showSettings ? 0.07 : 0)))
+                    .fill(Color.warmTint(settingsHover && !showSettings ? 0.07 : 0)))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -620,7 +620,9 @@ struct TerminalProtectionCard: View {
                     HStack(spacing: 8) {
                         Image(systemName: statusIcon).font(.system(size: 12, weight: .semibold))
                             .foregroundColor(tone).frame(width: 14)
-                        Text(guardTitle).font(.system(size: 12, weight: .semibold)).foregroundColor(tone)
+                        Text(guardTitle)
+                            .font(.system(size: 12, weight: statusColor == .good ? .medium : .semibold))
+                            .foregroundColor(statusColor == .good ? .panelSecondary : tone)
                             .lineLimit(1).fixedSize()
                         if statusColor != .good, !guardReason.isEmpty {
                             Text(guardReason).font(.system(size: 11)).foregroundColor(.sub)
@@ -652,7 +654,7 @@ struct TerminalProtectionCard: View {
                             Text(action.title).font(.system(size: 10.5, weight: .semibold)).lineLimit(1)
                         }
                         .foregroundColor(.txt).padding(.horizontal, 10).frame(height: 24)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(guardActionHover ? 0.11 : 0.06)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.warmTint(guardActionHover ? 0.11 : 0.06)))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.hairlineStrong, lineWidth: 1))
                         .contentShape(Rectangle())
                     }
@@ -668,7 +670,7 @@ struct TerminalProtectionCard: View {
             }
             .padding(.leading, 14).padding(.trailing, 8)
             .frame(height: 36)
-            .background(Color.white.opacity(guardRowHover ? 0.032 : 0))
+            .background(Color.warmTint(guardRowHover ? 0.032 : 0))
             .background(alignment: .leading) {
                 if statusColor == .warn || statusColor == .bad {
                     LinearGradient(colors: [tone.opacity(0.11), .clear], startPoint: .leading, endPoint: .trailing)
@@ -676,7 +678,7 @@ struct TerminalProtectionCard: View {
             }
             .overlay(alignment: .top) {
                 Rectangle()
-                    .fill(Color.white.opacity(0.05))
+                    .fill(Color.warmTint(0.05))
                     .frame(height: 0.5)
                     .padding(.horizontal, 14)
             }
@@ -703,7 +705,7 @@ struct TerminalProtectionCard: View {
                 .lineLimit(1)
         }
         .padding(.horizontal, 8).frame(height: 20)
-        .background(Capsule().fill(Color.white.opacity(0.045)))
+        .background(Capsule().fill(Color.warmTint(0.045)))
         .overlay(Capsule().strokeBorder(Color.hairline, lineWidth: 1))
         .help(t("protection.exitTagHelp", arguments: ["country": country]))
         .accessibilityLabel(t("protection.exitTagHelp", arguments: ["country": country]))
@@ -858,7 +860,7 @@ struct TerminalProtectionCard: View {
                             .foregroundColor(recheckHover ? .txt : .sub)
                             .frame(width: 28, height: 28)
                             .background(RoundedRectangle(cornerRadius: 6)
-                                .fill(Color.white.opacity(recheckHover ? 0.09 : 0.04)))
+                                .fill(Color.warmTint(recheckHover ? 0.09 : 0.04)))
                             .overlay(RoundedRectangle(cornerRadius: 6)
                                 .stroke(recheckHover ? Color.hairlineStrong : Color.hairline, lineWidth: 1))
                             .contentShape(RoundedRectangle(cornerRadius: 6))
@@ -896,7 +898,7 @@ struct TerminalProtectionCard: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(webCheckHover ? .txt : .sub)
                         .padding(.horizontal, 6).frame(height: 28)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(webCheckHover ? 0.06 : 0)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.warmTint(webCheckHover ? 0.06 : 0)))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
