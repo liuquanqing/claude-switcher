@@ -9,24 +9,26 @@ extension Color {
         self.init(.sRGB, red: Double((hex >> 16) & 0xff) / 255, green: Double((hex >> 8) & 0xff) / 255,
                   blue: Double(hex & 0xff) / 255, opacity: a)
     }
-    static let bg = Color(hex: 0x1A1917)
-    static let card = Color(hex: 0x242320)
-    static let cardHi = Color(hex: 0x2B2925)
-    static let stroke = Color(hex: 0x35332E)
-    static let hairline = Color.white.opacity(0.07)
-    static let hairlineStrong = Color.white.opacity(0.14)
-    static let txt = Color(hex: 0xF2EFE8)
-    static let sub = Color(hex: 0x9B958B)
-    // Opaque text tokens keep small labels readable on both account surfaces.
-    static let panelSecondary = Color(hex: 0xB8B2A9)
-    static let panelAccent = Color(hex: 0xF39977)
-    // Warm parchment & sand-amber tokens keep historical readings distinct from live quota without looking cold.
-    static let staleValue = Color(hex: 0xDDD4C6)
-    static let staleNotice = Color(hex: 0xD4AC6E)
+    // Warm obsidian/espresso surfaces paired with Claude's terracotta accent.
+    static let bg = Color(hex: 0x191715)
+    static let card = Color(hex: 0x23201D)
+    static let cardHi = Color(hex: 0x2B2723)
+    static let stroke = Color(hex: 0x36312B)
+    static let hairline = Color(hex: 0xF4E6D0, 0.08)
+    static let hairlineStrong = Color(hex: 0xF4E6D0, 0.16)
+    // 3-tier warm neutral text ramp (all >= WCAG AA 4.5:1 on both card & cardHi).
+    static let txt = Color(hex: 0xF4EFE6)            // L1 primary ink
+    static let panelSecondary = Color(hex: 0xBEB5A8) // L2 secondary body & labels
+    static let sub = Color(hex: 0x968D80)            // L3 quiet metadata & timestamps
+    // Brand accent & warm-shifted semantic palette (no cool mint/magenta clashes).
     static let claude = Color(hex: 0xD97757)
-    static let good = Color(hex: 0x6EC287)
-    static let warn = Color(hex: 0xE5B454)
-    static let bad = Color(hex: 0xF0626E)
+    static let panelAccent = Color(hex: 0xEB9675)
+    static let good = Color(hex: 0x84B878)           // warm sage green
+    static let warn = Color(hex: 0xDFA853)           // warm honey-ochre
+    static let bad = Color(hex: 0xE36A5C)            // warm vermilion-coral
+    // Recessed warm parchment & sand-taupe for historical readings (calm, never false-alarm yellow).
+    static let staleValue = Color(hex: 0xC7BEB0)
+    static let staleNotice = Color(hex: 0xB89E7E)
 }
 
 // MARK: - Formatting
@@ -212,7 +214,7 @@ struct Pill: View {
 }
 
 struct Bar: View {
-    let value: Double?; let color: Color; var track: Color = Color.white.opacity(0.09); var height: CGFloat = 4
+    let value: Double?; let color: Color; var track: Color = Color(hex: 0xF4E6D0, 0.10); var height: CGFloat = 4
     var body: some View {
         GeometryReader { g in
             let ratio = CGFloat(min(max((value ?? 0) / 100, 0), 1))
@@ -233,9 +235,9 @@ private struct PlanLabel: View {
     let plan: String
     var body: some View {
         Text(plan).font(.system(size: 10, weight: .medium)).fixedSize()
-            .foregroundColor(.panelSecondary)
+            .foregroundColor(.sub)
             .padding(.horizontal, 5).padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.06)))
+            .background(RoundedRectangle(cornerRadius: 4).fill(Color(hex: 0xF4E6D0, 0.06)))
     }
 }
 
@@ -1841,17 +1843,24 @@ struct UsageMetric: View {
     var prominent = false
     @Environment(\.appLanguage) private var language
 
-    private var quotaColor: Color {
-        guard let value else { return .panelSecondary }
-        if stale { return .staleValue }
+    private var barColor: Color {
+        guard let value, !stale else { return .sub }
         let remaining = value.rounded()
         if remaining <= 20 { return .bad }
         if remaining <= 50 { return .warn }
         return .good
     }
 
+    /// Editorial monochrome live numbers: primary warm ivory at rest so semantic bars stay calm,
+    /// shifting to warm vermilion only when remaining quota is critically low (<= 20%).
+    private var numberColor: Color {
+        guard let value else { return .sub }
+        if stale { return .staleValue }
+        return value.rounded() <= 20 ? .bad : .txt
+    }
+
     var body: some View {
-        let color = quotaColor
+        let numColor = numberColor
         let low = !stale && (value?.rounded() ?? 100) <= 20
         VStack(alignment: .leading, spacing: 5) {
             Text(title)
@@ -1862,18 +1871,20 @@ struct UsageMetric: View {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value == nil ? "—" : pct(value))
                     .font(.system(size: stale ? 20 : (prominent ? 26 : 23), weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundColor(numColor)
                 if value != nil {
                     Text("%").font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(numColor.opacity(low ? 0.88 : 0.68))
                 }
                 if low {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 10, weight: .semibold)).padding(.leading, 2)
+                        .foregroundColor(.bad)
                 }
             }
-            .foregroundColor(color)
             .frame(height: 30, alignment: .bottomLeading)
             if !stale {
-                Bar(value: value, color: color, track: Color.white.opacity(0.13), height: 4)
+                Bar(value: value, color: barColor, track: Color(hex: 0xF4E6D0, 0.11), height: 4)
             } else if reset != nil {
                 Color.clear.frame(height: 4)
             }
@@ -1890,7 +1901,7 @@ struct UsageMetric: View {
                     }
                 }
                 .font(.system(size: 10.5).monospacedDigit())
-                .foregroundColor(.panelSecondary)
+                .foregroundColor(.sub)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2357,7 +2368,7 @@ struct Panel: View {
             if let detail = store.usageNotice ?? store.linkedUsageDetails { help += "\n" + generated(detail) }
             if store.usageNotice != nil { return (t("refresh.usingSavedQuota"), .warn, help) }
             if store.linkedUsageDetails != nil { return (t("refresh.partialQuota"), .warn, help) }
-            return (t("refresh.sampleAge", arguments: ["age": ago(last, language: language, now: now)]), .panelSecondary, help)
+            return (t("refresh.sampleAge", arguments: ["age": ago(last, language: language, now: now)]), .sub, help)
         }
         let detail = store.usageNotice ?? store.linkedUsageDetails
         return (t("refresh.never"), .sub, detail.map(generated) ?? t("refresh.neverHelp"))
