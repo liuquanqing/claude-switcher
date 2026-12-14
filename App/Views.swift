@@ -725,7 +725,7 @@ struct Header: View {
                 }
             }
         }
-        .frame(width: compact ? 32 : 38, height: compact ? 32 : 38)
+        .frame(width: (compact || subscriptionDesktop) ? 32 : 38, height: (compact || subscriptionDesktop) ? 32 : 38)
     }
 
     var body: some View {
@@ -748,16 +748,10 @@ struct Header: View {
                 }
             VStack(alignment: .leading, spacing: 3) {
                 if subscriptionDesktop {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .firstTextBaseline, spacing: 7) {
-                            Text(store.current).fixedSize()
-                            if let plan = s?.plan { PlanLabel(plan: plan) }
-                        }
-                        Text(store.current).lineLimit(1).truncationMode(.tail)
-                    }
-                    .font(.system(size: 18, weight: .bold)).foregroundColor(.txt)
-                    .help([store.current, s?.plan].compactMap { $0 }.joined(separator: " · "))
-                    CopyableAccountLine(profile: a, fontSize: 11.5)
+                    Text(store.current)
+                        .font(.system(size: 17, weight: .bold)).foregroundColor(.txt)
+                        .lineLimit(1).truncationMode(.tail)
+                        .help([store.current, s?.plan, s?.email].compactMap { $0 }.joined(separator: " · "))
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text(modeTitle).font(.system(size: 19, weight: .bold)).foregroundColor(.txt).lineLimit(1)
@@ -781,7 +775,7 @@ struct Header: View {
                 }
             } else { managerControl }
         }
-        .padding(.horizontal, 14).padding(.vertical, 12)
+        .padding(.horizontal, 14).padding(.vertical, subscriptionDesktop ? 10 : 12)
     }
 }
 
@@ -1886,10 +1880,9 @@ struct UsageMetric: View {
                 Color.clear.frame(height: 4)
             }
             if let reset {
-                ViewThatFits(in: .horizontal) {
-                    Text(reset).fixedSize()
+                Group {
                     if let shortReset {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 3.5) {
                             Image(systemName: "arrow.clockwise").font(.system(size: 9, weight: .medium))
                             Text(shortReset).lineLimit(1).minimumScaleFactor(0.92)
                         }
@@ -1970,7 +1963,7 @@ struct ProfileCard: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.txt)
                     .help([p.name, s?.plan].compactMap { $0 }.joined(separator: " · "))
-                    CopyableAccountLine(profile: p, fontSize: 11)
+                    if p.signedIn { CopyableAccountLine(profile: p, fontSize: 11) }
                 }
                 Spacer(minLength: 0)
                 // The top-right slot is shared: other cards put a switch action here, the current card
