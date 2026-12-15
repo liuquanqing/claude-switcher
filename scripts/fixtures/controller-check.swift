@@ -369,12 +369,15 @@ actor FixtureGuardWorker: GuardWorking {
   demo.country = "ZZ"; await demo.checkNow()
   require(demo.lastCheckReport?.observation == nil && demo.lastCheckReport?.validationMessage != nil, "invalid diagnostic has no fake observation")
 
-  // Fresh passing guard receipt syncs into lastCheckReport; drawer auto-refresh only probes when stale and never flashes manual confirmation.
+  // Fresh passing guard receipt syncs into lastCheckReport; newer failing or inconsistent receipts
+  // immediately invalidate older green reports; drawer auto-refresh skips only fresh live observations
+  // and never overwrites concurrent operation reports or cancels manual exit confirmation early.
   let syncDir = root.appendingPathComponent("guard-sync-check")
   try FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
   let syncFiles = SafetyFiles(directory: syncDir)
   let syncConfig = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket)
-  let syncReceipt = GuardReceipt(checkedAt: Date(), config: syncConfig,
+  let t0 = Date().addingTimeInterval(-10)
+  let syncReceipt = GuardReceipt(checkedAt: t0, config: syncConfig,
                                  decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"),
                                  termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
   try syncFiles.save(syncReceipt, to: syncFiles.receiptURL)
@@ -395,34 +398,117 @@ actor FixtureGuardWorker: GuardWorking {
   let syncedAt = syncController.lastCheckReport!.checkedAt
   await syncController.refreshDiagnosticIfStale(now: syncedAt.addingTimeInterval(5))
   require(syncProbeCalls == 0, "fresh guard-synced diagnostic skips redundant network probe on drawer open")
-  await syncController.refreshDiagnosticIfStale(now: syncedAt.addingTimeInterval(SafetyConfig.maximumReceiptAge + 5))
-  require(syncProbeCalls == 1 && syncController.lastCheckReport?.origin == .automatic
+
+  // Manual check acknowledgement survives a newer passing guard receipt within 3s.
+  await syncController.checkNow()
+  let manualAt = syncController.exitConfirmation!
+  require(syncController.showsExitConfirmation(now: manualAt.addingTimeInterval(1.0)), "manual check starts acknowledgement window")
+  try await Task.sleep(nanoseconds: 50_000_000)
+  let laterPassReceipt = GuardReceipt(checkedAt: Date(), config: syncConfig,
+                                      decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"),
+                                      termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try syncFiles.save(laterPassReceipt, to: syncFiles.receiptURL)
+  syncController.refreshStatus()
+  try await waitUntil("later passing guard receipt synced") {
+    syncController.lastCheckReport?.origin == .guardReceipt && syncController.lastCheckReport?.checkedAt == laterPassReceipt.checkedAt
+  }
+  require(syncController.showsExitConfirmation(now: manualAt.addingTimeInterval(2.0)),
+          "newer passing guard receipt for same config keeps manual exit confirmation visible until 3s")
+  require(!syncController.showsExitConfirmation(now: manualAt.addingTimeInterval(3.0)),
+          "manual exit confirmation still expires after 3s")
+
+  // P1: newer failing guard receipt immediately invalidates an older green report and clears confirmation.
+  try await Task.sleep(nanoseconds: 50_000_000)
+  let failingAt = Date()
+  let laterFailReceipt = GuardReceipt(checkedAt: failingAt, config: syncConfig,
+                                      decision: SafetyDecision(.countryMismatch, expected: "SG", observed: "JP"),
+                                      termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try syncFiles.save(laterFailReceipt, to: syncFiles.receiptURL)
+  syncController.refreshStatus()
+  try await waitUntil("failing guard receipt invalidates old green report") {
+    syncController.lastCheckReport?.checkedAt == failingAt
+  }
+  require(syncController.lastCheckReport?.passed == false
+          && syncController.lastCheckReport?.observation == nil
+          && syncController.lastCheckReport?.decision.reason == .countryMismatch
+          && syncController.exitConfirmation == nil,
+          "newer failing guard receipt invalidates stale green report without fabricating observation")
+  let beforeFailProbeCalls = syncProbeCalls
+  await syncController.refreshDiagnosticIfStale(now: failingAt.addingTimeInterval(2.0))
+  require(syncProbeCalls == beforeFailProbeCalls + 1
+          && syncController.lastCheckReport?.origin == .automatic
           && syncController.lastCheckReport?.observation?.country == "SG"
           && syncController.exitConfirmation == nil,
-          "stale diagnostic runs automatic read-only probe without manual confirmation")
-  syncController.country = "JP"
-  await syncController.refreshDiagnosticIfStale(now: syncedAt.addingTimeInterval(SafetyConfig.maximumReceiptAge + 120))
-  require(syncProbeCalls == 1, "unsaved draft edits prevent automatic drawer probe")
+          "observation-less failing guard report allows immediate automatic live probe without manual confirmation")
 
-  let failReceiptDir = root.appendingPathComponent("guard-fail-sync-check")
-  try FileManager.default.createDirectory(at: failReceiptDir, withIntermediateDirectories: true)
-  let failReceiptFiles = SafetyFiles(directory: failReceiptDir)
-  let failConfig = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket)
-  try failReceiptFiles.save(failConfig, to: failReceiptFiles.configURL)
-  let failReceipt = GuardReceipt(checkedAt: Date(), config: failConfig,
-                                 decision: SafetyDecision(.countryMismatch, expected: "SG", observed: "JP"),
-                                 termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
-  try failReceiptFiles.save(failReceipt, to: failReceiptFiles.receiptURL)
-  let failSyncWorker = FixtureGuardWorker(files: failReceiptFiles)
-  try await failSyncWorker.enable(failConfig)
-  try failReceiptFiles.save(failReceipt, to: failReceiptFiles.receiptURL)
-  let failSyncController = ProtectionController(testFiles: failReceiptFiles, worker: failSyncWorker, observeNetwork: { _ in
-    NetworkObservation(proxyConnected: true, tunOnline: true, country: "JP")
+  // Inconsistent passing-looking receipts (termination failed / mismatched observed country) never synthesize passing observations.
+  try await Task.sleep(nanoseconds: 50_000_000)
+  let termFailAt = Date()
+  let termFailReceipt = GuardReceipt(checkedAt: termFailAt, config: syncConfig,
+                                     decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"),
+                                     termination: "failed", desktopScope: .subscription, desktopManaged: false)
+  try syncFiles.save(termFailReceipt, to: syncFiles.receiptURL)
+  syncController.refreshStatus()
+  try await waitUntil("termination failed receipt invalidates passing report") {
+    syncController.lastCheckReport?.checkedAt == termFailAt
+  }
+  require(syncController.lastCheckReport?.passed == false
+          && syncController.lastCheckReport?.observation == nil
+          && syncController.lastCheckReport?.decision.reason == .terminationFailed,
+          "termination=failed receipt cannot synthesize a passing diagnostic observation")
+
+  // Unsaved draft edits prevent automatic drawer probe.
+  let callsBeforeDraft = syncProbeCalls
+  syncController.country = "JP"
+  await syncController.refreshDiagnosticIfStale(now: Date().addingTimeInterval(SafetyConfig.maximumReceiptAge + 120))
+  require(syncProbeCalls == callsBeforeDraft, "unsaved draft edits prevent automatic drawer probe")
+
+  // Concurrent preflight failure cannot be overwritten by an earlier in-flight automatic probe.
+  let raceDir = root.appendingPathComponent("auto-race-check")
+  try FileManager.default.createDirectory(at: raceDir, withIntermediateDirectories: true)
+  let raceFiles = SafetyFiles(directory: raceDir)
+  try raceFiles.save(SafetyConfig(enabled: false, expectedCountry: "SG", proxyMode: .shadowrocket), to: raceFiles.configURL)
+  let raceWorker = FixtureGuardWorker(files: raceFiles)
+  var autoStarted: CheckedContinuation<Void, Never>?
+  var autoFinish: CheckedContinuation<NetworkObservation, Never>?
+  let raceController = ProtectionController(testFiles: raceFiles, worker: raceWorker, observeNetwork: { _ in
+    await withCheckedContinuation { cont in
+      autoFinish = cont
+      autoStarted?.resume(); autoStarted = nil
+    }
   })
-  await failSyncController.refreshDiagnosticIfStale()
-  require(failSyncController.lastCheckReport?.origin == .automatic
-          && failSyncController.lastCheckReport?.decision.reason == .countryMismatch,
-          "failing guard receipt is never fabricated; drawer refresh probes live and surfaces exact mismatch")
+  try await waitUntil("race controller initial status settled") { !raceController.enabled && raceController.activeCountry == "SG" }
+  let autoTask = Task { await raceController.refreshDiagnosticIfStale() }
+  await withCheckedContinuation { cont in
+    if autoFinish != nil { cont.resume() } else { autoStarted = cont }
+  }
+  let preflightDecision = await raceController.preflight(target: .desktop)
+  require(!preflightDecision.allowed && raceController.lastCheckReport?.origin == .operation
+          && raceController.lastCheckReport?.observation == nil,
+          "early-return preflight records an observation-less operation failure")
+  autoFinish?.resume(returning: NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG"))
+  await autoTask.value
+  require(raceController.lastCheckReport?.origin == .operation && raceController.lastCheckReport?.passed == false,
+          "stale in-flight automatic probe is discarded after a concurrent operation report")
+
+  // Fresh observation-less operation report still allows subsequent automatic probe.
+  let afterRaceDir = root.appendingPathComponent("nil-obs-refresh-check")
+  try FileManager.default.createDirectory(at: afterRaceDir, withIntermediateDirectories: true)
+  let afterRaceFiles = SafetyFiles(directory: afterRaceDir)
+  try afterRaceFiles.save(SafetyConfig(enabled: false, expectedCountry: "SG", proxyMode: .shadowrocket), to: afterRaceFiles.configURL)
+  let afterRaceWorker = FixtureGuardWorker(files: afterRaceFiles)
+  var afterRaceProbes = 0
+  let afterRaceController = ProtectionController(testFiles: afterRaceFiles, worker: afterRaceWorker, observeNetwork: { _ in
+    afterRaceProbes += 1
+    return NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
+  })
+  try await waitUntil("afterRace controller initial status settled") { afterRaceController.activeCountry == "SG" }
+  _ = await afterRaceController.preflight(target: .desktop)
+  require(afterRaceController.lastCheckReport?.observation == nil, "disabled preflight produces observation-less report")
+  await afterRaceController.refreshDiagnosticIfStale()
+  require(afterRaceProbes == 1 && afterRaceController.lastCheckReport?.origin == .automatic
+          && afterRaceController.lastCheckReport?.observation?.country == "SG",
+          "fresh observation-less operation report does not block automatic drawer diagnostic")
 
   let store = Store(demo: true)
   let before = store.profiles[0].snapshot?.email

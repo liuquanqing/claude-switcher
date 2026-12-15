@@ -34,12 +34,16 @@ final class ProtectionController: ObservableObject {
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var lastCheckReport: ManualNetworkCheck?
     @Published private(set) var exitConfirmation: Date?
+    private var reportRevision: UInt64 = 0
 
     // Only a user-requested check can trigger this acknowledgement. Background
-    // guard receipts, preflights and panel reopens never start a new timer.
+    // guard receipts, preflights and panel reopens never start a new timer,
+    // while a subsequent passing guard receipt for the same config does not cancel it early.
     func showsExitConfirmation(now: Date) -> Bool {
         guard let date = exitConfirmation, let report = lastCheckReport,
-              report.origin == .manualInput, report.passed, report.checkedAt == date,
+              report.passed,
+              (report.origin == .manualInput || report.origin == .guardReceipt),
+              report.checkedAt >= date,
               !hasUnsavedChanges, !checking, !working else { return false }
         return now >= date && now.timeIntervalSince(date) < 3
     }
@@ -233,18 +237,38 @@ final class ProtectionController: ObservableObject {
         syncDiagnosticFromFreshReceipt(receipt, config: config)
     }
 
-    /// Syncs a fresh, passing guard receipt into `lastCheckReport` when no newer report exists
-    /// and there are no unsaved edits, so the expanded strip never lags behind the header.
-    /// Never fabricates observation fields for failing receipts.
+    private func publishReport(_ report: ManualNetworkCheck) {
+        reportRevision &+= 1
+        lastCheckReport = report
+    }
+
+    /// Syncs a fresh guard receipt into `lastCheckReport` when no newer report exists and there are
+    /// no unsaved edits: passing receipts keep the expanded strip aligned with the header, while
+    /// newer failing or inconsistent receipts immediately invalidate any older passing report
+    /// without fabricating proxy/TUN observation flags.
     private func syncDiagnosticFromFreshReceipt(_ receipt: GuardReceipt, config: SafetyConfig) {
-        guard !hasUnsavedChanges, receipt.decision.allowed,
-              let country = receipt.decision.observedCountry, !country.isEmpty else { return }
-        if let existing = lastCheckReport, existing.checkedAt >= receipt.checkedAt { return }
-        let observation = NetworkObservation(proxyConnected: true, tunOnline: true, country: country)
-        lastCheckReport = ManualNetworkCheck(checkedAt: receipt.checkedAt, targetCountry: config.expectedCountry,
+        guard !hasUnsavedChanges else { return }
+        let consistentPass = receipt.termination != "failed"
+            && receipt.decision.allowed
+            && receipt.decision.expectedCountry == config.expectedCountry
+            && receipt.decision.observedCountry == config.expectedCountry
+        if consistentPass {
+            if let existing = lastCheckReport, existing.checkedAt >= receipt.checkedAt { return }
+            let observation = NetworkObservation(proxyConnected: true, tunOnline: true, country: config.expectedCountry)
+            publishReport(ManualNetworkCheck(checkedAt: receipt.checkedAt, targetCountry: config.expectedCountry,
                                              observation: observation, decision: receipt.decision,
                                              validationMessage: nil, origin: .guardReceipt,
-                                             proxyMode: config.proxyMode)
+                                             proxyMode: config.proxyMode))
+            lastCheckedAt = receipt.checkedAt
+            return
+        }
+        guard let existing = lastCheckReport, existing.passed, existing.checkedAt < receipt.checkedAt else { return }
+        let decision = receipt.termination == "failed" ? SafetyDecision(.terminationFailed) : receipt.decision
+        exitConfirmation = nil
+        publishReport(ManualNetworkCheck(checkedAt: receipt.checkedAt, targetCountry: config.expectedCountry,
+                                         observation: nil, decision: decision,
+                                         validationMessage: nil, origin: .guardReceipt,
+                                         proxyMode: config.proxyMode))
         lastCheckedAt = receipt.checkedAt
     }
 
@@ -309,15 +333,19 @@ final class ProtectionController: ObservableObject {
         }
     }
 
-    /// Read-only auto-refresh when the protection drawer opens with a missing or stale check.
-    /// Skips while edits are unsaved or a fresh check for the current inputs is already on screen.
+    /// Read-only auto-refresh when the protection drawer opens with a missing, observation-less,
+    /// or stale check. Skips while edits are unsaved or a fresh check with a live observation for
+    /// the current inputs is already on screen without a newer guard failure.
     func refreshDiagnosticIfStale(now: Date = Date()) async {
         guard !demo, !checking, !working, !hasEditedSettings else { return }
         let target = country.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if let report = lastCheckReport, report.validationMessage == nil,
+           report.observation != nil,
            report.targetCountry == target, report.proxyMode == mode {
             let age = now.timeIntervalSince(report.checkedAt)
-            if age >= 0 && age <= SafetyConfig.maximumReceiptAge { return }
+            let supersededByGuardFailure = enabled && guardOnline && !lastDecision.allowed
+                && (guardCheckedAt.map { $0 > report.checkedAt } ?? true)
+            if !supersededByGuardFailure, age >= 0 && age <= SafetyConfig.maximumReceiptAge { return }
         }
         await checkNow(origin: .automatic)
     }
@@ -325,18 +353,20 @@ final class ProtectionController: ObservableObject {
     /// Read-only diagnosis of the form's inputs; never starts the guard or changes its decision.
     func checkNow(origin: NetworkCheckOrigin = .manualInput) async {
         guard !checking, !working else { return }
+        let startingRevision = reportRevision
         checking = true
         if origin == .manualInput { exitConfirmation = nil }
         defer { checking = false }
         let config: SafetyConfig
         do { config = try SafetyConfig(enabled: true, expectedCountry: country, proxyMode: mode).validated() }
         catch {
+            guard origin != .automatic || (reportRevision == startingRevision && !hasEditedSettings) else { return }
             lastCheckSummary = error.localizedDescription
             let checkedAt = Date()
             lastCheckedAt = checkedAt
-            lastCheckReport = ManualNetworkCheck(checkedAt: checkedAt, targetCountry: nil, observation: nil,
-                                                decision: SafetyDecision(.invalidConfig), validationMessage: error.localizedDescription,
-                                                origin: origin)
+            publishReport(ManualNetworkCheck(checkedAt: checkedAt, targetCountry: nil, observation: nil,
+                                             decision: SafetyDecision(.invalidConfig), validationMessage: error.localizedDescription,
+                                             origin: origin))
             return
         }
         // Fictional preview only: expose the loading state without interrupting
@@ -345,6 +375,7 @@ final class ProtectionController: ObservableObject {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
         let observation = demo ? demoNetwork : await observeNetwork(config.proxyMode, config.expectedCountry)
+        if origin == .automatic, reportRevision != startingRevision || hasEditedSettings { return }
         let decision = SafetyPolicy.evaluate(config, observation)
         let route = observation.routesDisagree ? "各域名国家不一致" : (observation.country ?? "未知")
         lastCheckSummary = "\(decision.allowed ? "网络检测通过" : "网络检测未通过") · 本次目标 \(config.expectedCountry)\n"
@@ -352,15 +383,17 @@ final class ProtectionController: ObservableObject {
             + "仅按当前输入检测；未保存设置或改变保护开关。"
         let checkedAt = Date()
         lastCheckedAt = checkedAt
-        lastCheckReport = ManualNetworkCheck(checkedAt: checkedAt, targetCountry: config.expectedCountry,
-                                            observation: observation, decision: decision, validationMessage: nil,
-                                            origin: origin, proxyMode: config.proxyMode)
+        publishReport(ManualNetworkCheck(checkedAt: checkedAt, targetCountry: config.expectedCountry,
+                                         observation: observation, decision: decision, validationMessage: nil,
+                                         origin: origin, proxyMode: config.proxyMode))
         if origin == .manualInput, decision.allowed, !hasUnsavedChanges {
             exitConfirmation = checkedAt
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if self?.exitConfirmation == checkedAt { self?.exitConfirmation = nil }
             }
+        } else if !decision.allowed {
+            exitConfirmation = nil
         }
     }
     func preflight(target: ProtectedTarget = .desktop,
@@ -372,9 +405,10 @@ final class ProtectionController: ObservableObject {
             lastDecision = decision; status = decision.message
             let date = Date()
             lastCheckedAt = date; lastCheckSummary = decision.message
-            lastCheckReport = ManualNetworkCheck(checkedAt: date, targetCountry: checkedConfig?.expectedCountry,
+            if !decision.allowed { exitConfirmation = nil }
+            publishReport(ManualNetworkCheck(checkedAt: date, targetCountry: checkedConfig?.expectedCountry,
                 observation: checkedNetwork, decision: decision, validationMessage: nil,
-                origin: .operation, proxyMode: checkedConfig?.proxyMode)
+                origin: .operation, proxyMode: checkedConfig?.proxyMode))
             return decision
         }
         if demo {
@@ -398,7 +432,8 @@ final class ProtectionController: ObservableObject {
         if target == .subscriptionUsage && desktopScope == .unknown { return finish(SafetyDecision(.unsupportedMode)) }
         guard await worker.registered() else { guardOnline = false; return finish(SafetyDecision(.guardUnavailable)) }
         guardOnline = files.loadReceipt()?.isFresh(for: config) == true
-        let network = await (observe.map { custom in { mode, _ in await custom(mode) } } ?? observeNetwork)(config.proxyMode, config.expectedCountry)
+        // Regular launch/switch preflight keeps the strict no-retry probe contract.
+        let network = await (observe.map { custom in { mode, _ in await custom(mode) } } ?? observeNetwork)(config.proxyMode, nil)
         checkedNetwork = network
         guard (try? files.loadConfig()) == config else { applySaved(nil); return finish(SafetyDecision(.invalidConfig)) }
         refreshScope()

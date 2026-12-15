@@ -442,7 +442,9 @@ struct TerminalProtectionCard: View {
         withAnimation(.easeInOut(duration: 0.18)) {
             showSettings.toggle()
         }
-        if opening && !diagnosticLocked {
+        if !opening {
+            resultsExpanded = false
+        } else if !diagnosticLocked, statusColor != .good || showsDiagnosticStrip {
             Task { await controller.refreshDiagnosticIfStale() }
         }
     }
@@ -799,7 +801,7 @@ struct TerminalProtectionCard: View {
         if controller.checking { return true }
         if statusColor == .bad || statusColor == .warn { return true }
         guard let report = controller.lastCheckReport else { return false }
-        return report.origin == .manualInput || !report.passed || report.validationMessage != nil
+        return resultsExpanded || report.origin == .manualInput || !report.passed || report.validationMessage != nil
     }
 
     private var settings: some View {
