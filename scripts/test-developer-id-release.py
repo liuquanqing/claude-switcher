@@ -20,10 +20,10 @@ class SigningChecks(unittest.TestCase):
     def test_prepared_metadata_identifies_stable_without_demo_or_identity_change(self):
         info = release.prepare_release_metadata({"CFBundleIdentifier": release.BUNDLE_ID})
         self.assertEqual(info["CFBundleIdentifier"], "dev.claudeswitcher.candidate")
-        self.assertEqual(info["CFBundleShortVersionString"], "1.3.11")
+        self.assertEqual(info["CFBundleShortVersionString"], "1.3.12")
         self.assertEqual(info["CSReleaseChannel"], "stable")
-        self.assertEqual(info["CSReleaseVersion"], "1.3.11")
-        self.assertEqual(info["CFBundleVersion"], "20261214.2.0")
+        self.assertEqual(info["CSReleaseVersion"], "1.3.12")
+        self.assertEqual(info["CFBundleVersion"], "20261215.1.0")
         self.assertEqual("Claude Switcher", info["CFBundleDisplayName"])
         self.assertEqual("Claude Switcher", info["CFBundleName"])
         self.assertFalse(any(k.startswith("CSPreview") for k in info))
@@ -39,7 +39,9 @@ class SigningChecks(unittest.TestCase):
         valid = release.prepare_release_metadata({"CFBundleIdentifier": release.BUNDLE_ID})
         for key, value in (("CSReleaseChannel", None), ("CSReleaseChannel", "preview"),
                            ("CSUpdaterProtocolVersion", None), ("CSUpdaterProtocolVersion", 2),
-                           ("CSReleaseVersion", None), ("CSReleaseVersion", "1.3.10"),
+                           ("CSReleaseVersion", None), ("CSReleaseVersion", "1.3.11"),
+                           ("CFBundleVersion", "20261214.2.0"),
+                           ("CSReleaseVersion", "1.3.10"),
                            ("CFBundleVersion", "20261214.1.0"),
                            ("CSReleaseVersion", "1.3.9-rc.1"),
                            ("CSReleaseVersion", "1.3.9"), ("CFBundleVersion", "20261213.2.0"),
@@ -102,8 +104,8 @@ class SigningChecks(unittest.TestCase):
             with patch.object(release, "ROOT", root), patch.object(release, "pinned_team", return_value="FAKE123456"), \
                  patch.object(release, "run", side_effect=fake_run), patch.object(sys, "argv", ["release", "prepare"]):
                 release.main()
-            manifest = json.loads((root / "dist/developer-id/1.3.11/RELEASE-MANIFEST.json").read_text())
-            self.assertEqual(manifest["release"], "1.3.11")
+            manifest = json.loads((root / "dist/developer-id/1.3.12/RELEASE-MANIFEST.json").read_text())
+            self.assertEqual(manifest["release"], "1.3.12")
             self.assertEqual(manifest["candidateCommit"], "c" * 40)
             self.assertEqual(Path(manifest["appPath"]).name, "Claude Switcher.app")
             self.assertEqual(release.DR_BASELINE_APP_NAME, "Claude Switcher Preview.app")

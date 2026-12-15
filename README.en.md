@@ -14,9 +14,9 @@ Accounts, usage, sessions and network checks meet in one place.
 [![License](https://img.shields.io/github/license/liuquanqing/claude-switcher)](LICENSE)
 [![macOS checks](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml)
 
-[![Download macOS DMG](https://img.shields.io/badge/macOS-Download_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.11/ClaudeSwitcher-1.3.11-arm64.dmg)
+[![Download macOS DMG](https://img.shields.io/badge/macOS-Download_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/ClaudeSwitcher-1.3.12-arm64.dmg)
 
-**1.3.11 Stable** · Apple Silicon · macOS 13+
+**1.3.12 Stable** · Apple Silicon · macOS 13+
 
 [Download](#download) · [Features](#features) · [Quick start](#quick-start) · [Scope](#scope) · [中文](README.md)
 
@@ -80,19 +80,19 @@ All account details in these screenshots are fictional. See [bilingual protectio
 
 ## Download
 
-Version 1.3.11 refines the panel's obsidian-and-terracotta palette, moves historical quota timestamps to the card footer, and trims repeated UI labels. See [release notes](docs/releases/1.3.11.md).
+Version 1.3.12 keeps measured exit-country readings visible when an existing desktop is unmanaged, syncs fresh background guard receipts into the diagnostic strip, and auto-refreshes stale diagnostics on drawer open. See [release notes](docs/releases/1.3.12.md).
 
-**[Download Claude Switcher 1.3.11 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.11/ClaudeSwitcher-1.3.11-arm64.dmg)**
+**[Download Claude Switcher 1.3.12 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/ClaudeSwitcher-1.3.12-arm64.dmg)**
 
-For **Apple Silicon (M1 or newer) · macOS 13+**. Open the DMG and drag the app to Applications. Users on `1.3.8`, `1.3.9`, or `1.3.10` can also upgrade directly via the built-in updater.
+For **Apple Silicon (M1 or newer) · macOS 13+**. Open the DMG and drag the app to Applications. Users on `1.3.8`, `1.3.9`, `1.3.10`, or `1.3.11` can also upgrade directly via the built-in updater.
 
-[Release notes](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.11) · [SHA256 checksums](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.11/SHA256SUMS) · [All releases](https://github.com/liuquanqing/claude-switcher/releases)
+[Release notes](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.12) · [SHA256 checksums](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/SHA256SUMS) · [All releases](https://github.com/liuquanqing/claude-switcher/releases)
 
 This release is Developer ID signed, notarized and stapled by Apple. Normal first-open and Keychain prompts may still apply. See [the installation guide](docs/INSTALL.md).
 
 ## Quick start
 
-1. Download and verify the archive (or use "Check for Updates" from `1.3.8` / `1.3.9` / `1.3.10`).
+1. Download and verify the archive (or use "Check for Updates" from `1.3.8` / `1.3.9` / `1.3.10` / `1.3.11`).
 2. Move the app to Applications; back up or rename any previous copy first if you want to keep it alongside.
 3. Follow the macOS first-launch prompts. System and Keychain permissions remain managed by macOS. See [installation guidance](docs/INSTALL.md).
 4. Add an account, or switch to an empty account and sign in through Claude. Optionally install the automatic terminal PATH route from the menu so ordinary terminals follow account switches on the next `claude` invocation.
