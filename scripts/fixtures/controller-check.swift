@@ -369,6 +369,61 @@ actor FixtureGuardWorker: GuardWorking {
   demo.country = "ZZ"; await demo.checkNow()
   require(demo.lastCheckReport?.observation == nil && demo.lastCheckReport?.validationMessage != nil, "invalid diagnostic has no fake observation")
 
+  // Fresh passing guard receipt syncs into lastCheckReport; drawer auto-refresh only probes when stale and never flashes manual confirmation.
+  let syncDir = root.appendingPathComponent("guard-sync-check")
+  try FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
+  let syncFiles = SafetyFiles(directory: syncDir)
+  let syncConfig = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket)
+  let syncReceipt = GuardReceipt(checkedAt: Date(), config: syncConfig,
+                                 decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"),
+                                 termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try syncFiles.save(syncReceipt, to: syncFiles.receiptURL)
+  let syncWorker = FixtureGuardWorker(files: syncFiles)
+  var syncProbeCalls = 0
+  let syncController = ProtectionController(testFiles: syncFiles, worker: syncWorker, observeNetwork: { _ in
+    syncProbeCalls += 1
+    return NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
+  })
+  syncController.country = "SG"; syncController.mode = .shadowrocket
+  await syncController.enable()
+  require(syncController.lastCheckReport?.origin == .guardReceipt
+          && syncController.lastCheckReport?.observation?.country == "SG"
+          && syncController.lastCheckReport?.observation?.proxyConnected == true
+          && syncController.lastCheckReport?.observation?.tunOnline == true
+          && syncController.exitConfirmation == nil,
+          "fresh passing guard receipt populates diagnostic report without manual confirmation")
+  let syncedAt = syncController.lastCheckReport!.checkedAt
+  await syncController.refreshDiagnosticIfStale(now: syncedAt.addingTimeInterval(5))
+  require(syncProbeCalls == 0, "fresh guard-synced diagnostic skips redundant network probe on drawer open")
+  await syncController.refreshDiagnosticIfStale(now: syncedAt.addingTimeInterval(SafetyConfig.maximumReceiptAge + 5))
+  require(syncProbeCalls == 1 && syncController.lastCheckReport?.origin == .automatic
+          && syncController.lastCheckReport?.observation?.country == "SG"
+          && syncController.exitConfirmation == nil,
+          "stale diagnostic runs automatic read-only probe without manual confirmation")
+  syncController.country = "JP"
+  await syncController.refreshDiagnosticIfStale(now: syncedAt.addingTimeInterval(SafetyConfig.maximumReceiptAge + 120))
+  require(syncProbeCalls == 1, "unsaved draft edits prevent automatic drawer probe")
+
+  let failReceiptDir = root.appendingPathComponent("guard-fail-sync-check")
+  try FileManager.default.createDirectory(at: failReceiptDir, withIntermediateDirectories: true)
+  let failReceiptFiles = SafetyFiles(directory: failReceiptDir)
+  let failConfig = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket)
+  try failReceiptFiles.save(failConfig, to: failReceiptFiles.configURL)
+  let failReceipt = GuardReceipt(checkedAt: Date(), config: failConfig,
+                                 decision: SafetyDecision(.countryMismatch, expected: "SG", observed: "JP"),
+                                 termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try failReceiptFiles.save(failReceipt, to: failReceiptFiles.receiptURL)
+  let failSyncWorker = FixtureGuardWorker(files: failReceiptFiles)
+  try await failSyncWorker.enable(failConfig)
+  try failReceiptFiles.save(failReceipt, to: failReceiptFiles.receiptURL)
+  let failSyncController = ProtectionController(testFiles: failReceiptFiles, worker: failSyncWorker, observeNetwork: { _ in
+    NetworkObservation(proxyConnected: true, tunOnline: true, country: "JP")
+  })
+  await failSyncController.refreshDiagnosticIfStale()
+  require(failSyncController.lastCheckReport?.origin == .automatic
+          && failSyncController.lastCheckReport?.decision.reason == .countryMismatch,
+          "failing guard receipt is never fabricated; drawer refresh probes live and surfaces exact mismatch")
+
   let store = Store(demo: true)
   let before = store.profiles[0].snapshot?.email
   require(store.cliStatus == .matched, "demo begins with explicit matching fixture")

@@ -160,10 +160,6 @@ struct TerminalProtectionCard: View {
         guard let report = controller.lastCheckReport, let observation = report.observation else {
             return NetworkItem(title: t("protection.exitCountry"), value: t("protection.notRun"), status: .notRun)
         }
-        if offerDesktopProtection {
-            return NetworkItem(title: t("protection.exitCountry"), value: t("protection.desktopUnverified"), status: .unknown,
-                               help: t("protection.takeoverHelp"))
-        }
         if observation.routesDisagree {
             return NetworkItem(title: t("protection.exitCountry"), value: t("protection.routesDisagree"), status: .failed,
                                help: t("protection.routesHelp"))
@@ -216,7 +212,9 @@ struct TerminalProtectionCard: View {
         return (failureText(report.decision), .bad, "xmark.circle.fill")
     }
 
-    private var isOperationReport: Bool { controller.lastCheckReport?.origin == .operation }
+    private var isOperationReport: Bool {
+        controller.lastCheckReport?.origin == .operation || controller.lastCheckReport?.origin == .guardReceipt
+    }
 
     /// The inputs changed after the last round, so its result no longer describes them.
     private var resultStale: Bool {
@@ -291,8 +289,8 @@ struct TerminalProtectionCard: View {
     private var reportOriginHelp: String? {
         guard let report = controller.lastCheckReport else { return nil }
         switch report.origin {
-        case .manualInput: return t("protection.manualInputOrigin") + "\n" + t("protection.diagnosticOnly")
-        case .operation: return t("protection.operationOrigin")
+        case .manualInput, .automatic: return t("protection.manualInputOrigin") + "\n" + t("protection.diagnosticOnly")
+        case .operation, .guardReceipt: return t("protection.operationOrigin")
         }
     }
 
@@ -440,8 +438,12 @@ struct TerminalProtectionCard: View {
     }
 
     private func toggleSettings() {
+        let opening = !showSettings
         withAnimation(.easeInOut(duration: 0.18)) {
             showSettings.toggle()
+        }
+        if opening && !diagnosticLocked {
+            Task { await controller.refreshDiagnosticIfStale() }
         }
     }
 

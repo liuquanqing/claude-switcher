@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import SwitcherCore
 
-enum NetworkCheckOrigin { case manualInput, operation }
+enum NetworkCheckOrigin { case manualInput, operation, guardReceipt, automatic }
 enum GuardOperationPhase { case idle, starting, stopping, retrying }
 
 struct ManualNetworkCheck {
@@ -55,7 +55,7 @@ final class ProtectionController: ObservableObject {
     private var timer: Timer?
     private var refreshing = false
     private let worker: any GuardWorking
-    private let observeNetwork: (ProxyMode) async -> NetworkObservation
+    private let observeNetwork: (ProxyMode, String?) async -> NetworkObservation
     let files: SafetyFiles
     let service: GuardService
     var hasUnsavedChanges: Bool {
@@ -88,7 +88,8 @@ final class ProtectionController: ObservableObject {
             .appendingPathComponent("Library/Application Support/ClaudeSwitcher"))
         service = GuardService(files: files, helper: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ClaudeGuard"))
         self.worker = worker ?? GuardWorker(directory: files.directory, helper: service.helper)
-        self.observeNetwork = observeNetwork ?? { mode in await NetworkProbe().observe(mode: mode) }
+        self.observeNetwork = observeNetwork.map { custom in { mode, _ in await custom(mode) } }
+            ?? { mode, expected in await NetworkProbe().observe(mode: mode, retrySingleTimeoutFor: expected) }
         if demo {
             desktopScope = .subscription; desktopManaged = true; apiConfiguration = .subscription
             enabled = true; guardOnline = true; activeCountry = "SG"; activeProxyMode = .shadowrocket; status = "守卫在线 · 目标 SG · 退出界面后继续保护"
@@ -229,6 +230,22 @@ final class ProtectionController: ObservableObject {
         guardCheckedAt = receipt.checkedAt
         lastDecision = receipt.termination == "failed" ? SafetyDecision(.terminationFailed) : receipt.decision
         status = lastDecision.allowed ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
+        syncDiagnosticFromFreshReceipt(receipt, config: config)
+    }
+
+    /// Syncs a fresh, passing guard receipt into `lastCheckReport` when no newer report exists
+    /// and there are no unsaved edits, so the expanded strip never lags behind the header.
+    /// Never fabricates observation fields for failing receipts.
+    private func syncDiagnosticFromFreshReceipt(_ receipt: GuardReceipt, config: SafetyConfig) {
+        guard !hasUnsavedChanges, receipt.decision.allowed,
+              let country = receipt.decision.observedCountry, !country.isEmpty else { return }
+        if let existing = lastCheckReport, existing.checkedAt >= receipt.checkedAt { return }
+        let observation = NetworkObservation(proxyConnected: true, tunOnline: true, country: country)
+        lastCheckReport = ManualNetworkCheck(checkedAt: receipt.checkedAt, targetCountry: config.expectedCountry,
+                                             observation: observation, decision: receipt.decision,
+                                             validationMessage: nil, origin: .guardReceipt,
+                                             proxyMode: config.proxyMode)
+        lastCheckedAt = receipt.checkedAt
     }
 
     func enable() async {
@@ -292,11 +309,24 @@ final class ProtectionController: ObservableObject {
         }
     }
 
+    /// Read-only auto-refresh when the protection drawer opens with a missing or stale check.
+    /// Skips while edits are unsaved or a fresh check for the current inputs is already on screen.
+    func refreshDiagnosticIfStale(now: Date = Date()) async {
+        guard !demo, !checking, !working, !hasEditedSettings else { return }
+        let target = country.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let report = lastCheckReport, report.validationMessage == nil,
+           report.targetCountry == target, report.proxyMode == mode {
+            let age = now.timeIntervalSince(report.checkedAt)
+            if age >= 0 && age <= SafetyConfig.maximumReceiptAge { return }
+        }
+        await checkNow(origin: .automatic)
+    }
+
     /// Read-only diagnosis of the form's inputs; never starts the guard or changes its decision.
-    func checkNow() async {
+    func checkNow(origin: NetworkCheckOrigin = .manualInput) async {
         guard !checking, !working else { return }
         checking = true
-        exitConfirmation = nil
+        if origin == .manualInput { exitConfirmation = nil }
         defer { checking = false }
         let config: SafetyConfig
         do { config = try SafetyConfig(enabled: true, expectedCountry: country, proxyMode: mode).validated() }
@@ -305,7 +335,8 @@ final class ProtectionController: ObservableObject {
             let checkedAt = Date()
             lastCheckedAt = checkedAt
             lastCheckReport = ManualNetworkCheck(checkedAt: checkedAt, targetCountry: nil, observation: nil,
-                                                decision: SafetyDecision(.invalidConfig), validationMessage: error.localizedDescription)
+                                                decision: SafetyDecision(.invalidConfig), validationMessage: error.localizedDescription,
+                                                origin: origin)
             return
         }
         // Fictional preview only: expose the loading state without interrupting
@@ -313,7 +344,7 @@ final class ProtectionController: ObservableObject {
         if demo && Bundle.main.object(forInfoDictionaryKey: "CSPreviewSlowNetworkCheck") as? Bool == true {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
-        let observation = demo ? demoNetwork : await observeNetwork(config.proxyMode)
+        let observation = demo ? demoNetwork : await observeNetwork(config.proxyMode, config.expectedCountry)
         let decision = SafetyPolicy.evaluate(config, observation)
         let route = observation.routesDisagree ? "各域名国家不一致" : (observation.country ?? "未知")
         lastCheckSummary = "\(decision.allowed ? "网络检测通过" : "网络检测未通过") · 本次目标 \(config.expectedCountry)\n"
@@ -322,8 +353,9 @@ final class ProtectionController: ObservableObject {
         let checkedAt = Date()
         lastCheckedAt = checkedAt
         lastCheckReport = ManualNetworkCheck(checkedAt: checkedAt, targetCountry: config.expectedCountry,
-                                            observation: observation, decision: decision, validationMessage: nil, proxyMode: config.proxyMode)
-        if decision.allowed, !hasUnsavedChanges {
+                                            observation: observation, decision: decision, validationMessage: nil,
+                                            origin: origin, proxyMode: config.proxyMode)
+        if origin == .manualInput, decision.allowed, !hasUnsavedChanges {
             exitConfirmation = checkedAt
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -366,7 +398,7 @@ final class ProtectionController: ObservableObject {
         if target == .subscriptionUsage && desktopScope == .unknown { return finish(SafetyDecision(.unsupportedMode)) }
         guard await worker.registered() else { guardOnline = false; return finish(SafetyDecision(.guardUnavailable)) }
         guardOnline = files.loadReceipt()?.isFresh(for: config) == true
-        let network = await (observe ?? observeNetwork)(config.proxyMode)
+        let network = await (observe.map { custom in { mode, _ in await custom(mode) } } ?? observeNetwork)(config.proxyMode, config.expectedCountry)
         checkedNetwork = network
         guard (try? files.loadConfig()) == config else { applySaved(nil); return finish(SafetyDecision(.invalidConfig)) }
         refreshScope()
