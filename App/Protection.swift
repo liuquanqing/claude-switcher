@@ -33,6 +33,7 @@ final class ProtectionController: ObservableObject {
     @Published private(set) var lastCheckSummary: String?
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var lastCheckReport: ManualNetworkCheck?
+    @Published private(set) var lastOperationRefused = false
     @Published private(set) var exitConfirmation: Date?
     private var reportRevision: UInt64 = 0
     private var lastFailedGuardReceiptAt: Date?
@@ -143,6 +144,9 @@ final class ProtectionController: ObservableObject {
     func clearOperationError() { operationError = nil }
 
     private func applySaved(_ config: SafetyConfig?) {
+        if activeCountry != config?.expectedCountry || activeProxyMode != config?.proxyMode {
+            exitConfirmation = nil
+        }
         activeCountry = config?.expectedCountry
         activeProxyMode = config?.proxyMode
     }
@@ -223,7 +227,7 @@ final class ProtectionController: ObservableObject {
         }
         enabled = config.enabled
         guard config.enabled else {
-            guardOnline = false; lastDecision = SafetyDecision(.disabled); status = lastDecision.message; return
+            guardOnline = false; lastDecision = SafetyDecision(.disabled); lastOperationRefused = false; status = lastDecision.message; return
         }
         guard registered else {
             guardOnline = false; lastDecision = SafetyDecision(.guardUnavailable); status = lastDecision.message; return
@@ -235,6 +239,7 @@ final class ProtectionController: ObservableObject {
         guardCheckedAt = receipt.checkedAt
         let effective = Self.effectiveDecision(for: receipt, config: config)
         lastDecision = effective
+        if effective.allowed || effective.reason == .disabled { lastOperationRefused = false }
         status = lastDecision.allowed ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
         syncDiagnosticFromFreshReceipt(receipt, decision: effective, config: config)
     }
@@ -322,7 +327,7 @@ final class ProtectionController: ObservableObject {
     func disable() {
         guard !working else { return }
         operationError = nil
-        if demo { enabled = false; guardOnline = false; lastDecision = SafetyDecision(.disabled); status = "演示：保护已停止"; return }
+        if demo { enabled = false; guardOnline = false; lastDecision = SafetyDecision(.disabled); lastOperationRefused = false; status = "演示：保护已停止"; return }
         working = true; operationPhase = .stopping
         Task {
             defer { working = false; operationPhase = .idle }
@@ -420,6 +425,7 @@ final class ProtectionController: ObservableObject {
         func finish(_ decision: SafetyDecision) -> SafetyDecision {
             guard observe == nil else { return decision }
             lastDecision = decision; status = decision.message
+            lastOperationRefused = !decision.allowed && decision.reason != .disabled
             let date = Date()
             lastCheckedAt = date; lastCheckSummary = decision.message
             if !decision.allowed { exitConfirmation = nil }

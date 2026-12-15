@@ -294,7 +294,7 @@ struct Header: View {
     /// The route gate refused the last desktop launch: the main control says why instead of looking idle.
     private var launchBlocked: Bool {
         subscriptionDesktop && !running && !controlLocked && !protection.lastDecision.allowed
-            && protection.lastDecision.reason != .disabled && protection.lastCheckReport?.origin == .operation
+            && protection.lastDecision.reason != .disabled && protection.lastOperationRefused
     }
 
     private var effectiveTerminalChoice: CLIBindingChoice? {

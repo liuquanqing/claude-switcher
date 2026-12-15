@@ -30,6 +30,7 @@ actor FixtureGuardWorker: GuardWorking {
   pending.resume(returning: registeredValue)
  }
  func setFailure(_ value: String?) { failure = value }
+ func setRegistered(_ value: Bool) { registeredValue = value }
  func enable(_ config: SafetyConfig) throws {
   if let failure { throw SafetyError(failure) }
   try files.save(config, to: files.configURL)
@@ -557,24 +558,42 @@ actor FixtureGuardWorker: GuardWorking {
   require(raceController.lastCheckReport?.origin == .operation && raceController.lastCheckReport?.passed == false,
           "stale in-flight automatic probe is discarded after a concurrent operation report")
 
-  // Fresh observation-less operation report still allows subsequent automatic probe.
+  // Fresh observation-less operation report still allows subsequent automatic probe while preserving launch-refused state.
   let afterRaceDir = root.appendingPathComponent("nil-obs-refresh-check")
   try FileManager.default.createDirectory(at: afterRaceDir, withIntermediateDirectories: true)
   let afterRaceFiles = SafetyFiles(directory: afterRaceDir)
-  try afterRaceFiles.save(SafetyConfig(enabled: false, expectedCountry: "SG", proxyMode: .shadowrocket), to: afterRaceFiles.configURL)
+  try afterRaceFiles.save(SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket), to: afterRaceFiles.configURL)
   let afterRaceWorker = FixtureGuardWorker(files: afterRaceFiles)
+  await afterRaceWorker.setRegistered(false)
   var afterRaceProbes = 0
   let afterRaceController = ProtectionController(testFiles: afterRaceFiles, worker: afterRaceWorker, observeNetwork: { _ in
     afterRaceProbes += 1
     return NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
   })
   try await waitUntil("afterRace controller initial status settled") { afterRaceController.activeCountry == "SG" }
-  _ = await afterRaceController.preflight(target: .desktop)
-  require(afterRaceController.lastCheckReport?.observation == nil, "disabled preflight produces observation-less report")
+  let afterRaceDecision = await afterRaceController.preflight(target: .desktop)
+  require(!afterRaceDecision.allowed && afterRaceController.lastOperationRefused
+          && afterRaceController.lastCheckReport?.observation == nil,
+          "failed preflight without observation records launch-refused state")
   await afterRaceController.refreshDiagnosticIfStale()
   require(afterRaceProbes == 1 && afterRaceController.lastCheckReport?.origin == .automatic
-          && afterRaceController.lastCheckReport?.observation?.country == "SG",
-          "fresh observation-less operation report does not block automatic drawer diagnostic")
+          && afterRaceController.lastCheckReport?.observation?.country == "SG"
+          && afterRaceController.lastOperationRefused,
+          "automatic drawer probe does not clear launch-refused state while guard gate remains failing")
+
+  // Changing saved config clears manual exit confirmation even within 3s.
+  await syncController.checkNow()
+  let preModeChangeAt = syncController.exitConfirmation!
+  require(syncController.showsExitConfirmation(now: preModeChangeAt.addingTimeInterval(0.5)), "confirmation active before config change")
+  syncController.mode = .auto
+  let autoConfig = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .auto)
+  let autoPassReceipt = GuardReceipt(checkedAt: Date(), config: autoConfig,
+                                     decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"),
+                                     termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try syncFiles.save(autoPassReceipt, to: syncFiles.receiptURL)
+  await syncController.enable()
+  require(!syncController.showsExitConfirmation(now: preModeChangeAt.addingTimeInterval(1.0)),
+          "saving a changed config clears prior manual exit confirmation")
 
   let store = Store(demo: true)
   let before = store.profiles[0].snapshot?.email
