@@ -35,6 +35,7 @@ final class ProtectionController: ObservableObject {
     @Published private(set) var lastCheckReport: ManualNetworkCheck?
     @Published private(set) var exitConfirmation: Date?
     private var reportRevision: UInt64 = 0
+    private var lastFailedGuardReceiptAt: Date?
 
     // Only a user-requested check can trigger this acknowledgement. Background
     // guard receipts, preflights and panel reopens never start a new timer,
@@ -232,9 +233,23 @@ final class ProtectionController: ObservableObject {
         }
         guardOnline = true
         guardCheckedAt = receipt.checkedAt
-        lastDecision = receipt.termination == "failed" ? SafetyDecision(.terminationFailed) : receipt.decision
+        let effective = Self.effectiveDecision(for: receipt, config: config)
+        lastDecision = effective
         status = lastDecision.allowed ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
-        syncDiagnosticFromFreshReceipt(receipt, config: config)
+        syncDiagnosticFromFreshReceipt(receipt, decision: effective, config: config)
+    }
+
+    private static func effectiveDecision(for receipt: GuardReceipt, config: SafetyConfig) -> SafetyDecision {
+        if receipt.termination == "failed" { return SafetyDecision(.terminationFailed) }
+        guard receipt.decision.allowed else { return receipt.decision }
+        guard receipt.decision.expectedCountry == config.expectedCountry,
+              let observed = receipt.decision.observedCountry, !observed.isEmpty else {
+            return SafetyDecision(.countryUnknown, expected: config.expectedCountry)
+        }
+        guard observed == config.expectedCountry else {
+            return SafetyDecision(.countryMismatch, expected: config.expectedCountry, observed: observed)
+        }
+        return receipt.decision
     }
 
     private func publishReport(_ report: ManualNetworkCheck) {
@@ -242,28 +257,30 @@ final class ProtectionController: ObservableObject {
         lastCheckReport = report
     }
 
-    /// Syncs a fresh guard receipt into `lastCheckReport` when no newer report exists and there are
-    /// no unsaved edits: passing receipts keep the expanded strip aligned with the header, while
-    /// newer failing or inconsistent receipts immediately invalidate any older passing report
-    /// without fabricating proxy/TUN observation flags.
-    private func syncDiagnosticFromFreshReceipt(_ receipt: GuardReceipt, config: SafetyConfig) {
-        guard !hasUnsavedChanges else { return }
-        let consistentPass = receipt.termination != "failed"
-            && receipt.decision.allowed
-            && receipt.decision.expectedCountry == config.expectedCountry
-            && receipt.decision.observedCountry == config.expectedCountry
-        if consistentPass {
+    /// Syncs a fresh guard receipt into `lastCheckReport`:
+    /// - Newer failing/inconsistent receipts always advance `reportRevision` (discarding any stale
+    ///   in-flight automatic check) and immediately invalidate any older passing report for the
+    ///   saved config even while the user is editing a draft, without fabricating observations.
+    /// - Passing receipts sync only when there are no unsaved edits and no newer report exists.
+    private func syncDiagnosticFromFreshReceipt(_ receipt: GuardReceipt, decision: SafetyDecision, config: SafetyConfig) {
+        if decision.allowed {
+            guard !hasUnsavedChanges else { return }
             if let existing = lastCheckReport, existing.checkedAt >= receipt.checkedAt { return }
             let observation = NetworkObservation(proxyConnected: true, tunOnline: true, country: config.expectedCountry)
             publishReport(ManualNetworkCheck(checkedAt: receipt.checkedAt, targetCountry: config.expectedCountry,
-                                             observation: observation, decision: receipt.decision,
+                                             observation: observation, decision: decision,
                                              validationMessage: nil, origin: .guardReceipt,
                                              proxyMode: config.proxyMode))
             lastCheckedAt = receipt.checkedAt
             return
         }
-        guard let existing = lastCheckReport, existing.passed, existing.checkedAt < receipt.checkedAt else { return }
-        let decision = receipt.termination == "failed" ? SafetyDecision(.terminationFailed) : receipt.decision
+        let isNewFailure = lastFailedGuardReceiptAt.map { receipt.checkedAt > $0 } ?? true
+        if isNewFailure {
+            lastFailedGuardReceiptAt = receipt.checkedAt
+            reportRevision &+= 1
+        }
+        guard let existing = lastCheckReport, existing.passed, existing.checkedAt < receipt.checkedAt,
+              existing.targetCountry == config.expectedCountry, existing.proxyMode == config.proxyMode else { return }
         exitConfirmation = nil
         publishReport(ManualNetworkCheck(checkedAt: receipt.checkedAt, targetCountry: config.expectedCountry,
                                          observation: nil, decision: decision,

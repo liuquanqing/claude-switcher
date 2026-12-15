@@ -457,11 +457,77 @@ actor FixtureGuardWorker: GuardWorking {
           && syncController.lastCheckReport?.decision.reason == .terminationFailed,
           "termination=failed receipt cannot synthesize a passing diagnostic observation")
 
-  // Unsaved draft edits prevent automatic drawer probe.
-  let callsBeforeDraft = syncProbeCalls
+  // Country-mismatched .allowed receipt is treated as countryMismatch for both lastDecision and diagnostic report.
+  await syncController.checkNow()
+  require(syncController.lastCheckReport?.passed == true, "manual check restores passing report before mismatch test")
+  try await Task.sleep(nanoseconds: 50_000_000)
+  let mismatchAllowedAt = Date()
+  let mismatchAllowedReceipt = GuardReceipt(checkedAt: mismatchAllowedAt, config: syncConfig,
+                                            decision: SafetyDecision(.allowed, expected: "SG", observed: "JP"),
+                                            termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try syncFiles.save(mismatchAllowedReceipt, to: syncFiles.receiptURL)
+  syncController.refreshStatus()
+  try await waitUntil("inconsistent allowed receipt rejected") {
+    syncController.lastCheckReport?.checkedAt == mismatchAllowedAt
+  }
+  require(!syncController.lastDecision.allowed && syncController.lastDecision.reason == .countryMismatch
+          && syncController.lastCheckReport?.passed == false
+          && syncController.lastCheckReport?.observation == nil
+          && syncController.lastCheckReport?.decision.reason == .countryMismatch,
+          "allowed receipt with mismatched observedCountry is downgraded to countryMismatch everywhere")
+
+  // P1: Failing guard receipt received while editing draft invalidates saved passing report so reverting draft never resurrects green.
+  await syncController.checkNow()
+  require(syncController.lastCheckReport?.passed == true, "fresh SG passing report before draft edit")
   syncController.country = "JP"
+  let callsBeforeDraft = syncProbeCalls
   await syncController.refreshDiagnosticIfStale(now: Date().addingTimeInterval(SafetyConfig.maximumReceiptAge + 120))
   require(syncProbeCalls == callsBeforeDraft, "unsaved draft edits prevent automatic drawer probe")
+  try await Task.sleep(nanoseconds: 50_000_000)
+  let draftFailAt = Date()
+  let draftFailReceipt = GuardReceipt(checkedAt: draftFailAt, config: syncConfig,
+                                      decision: SafetyDecision(.proxyDisconnected),
+                                      termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try syncFiles.save(draftFailReceipt, to: syncFiles.receiptURL)
+  syncController.refreshStatus()
+  try await waitUntil("failing receipt during draft invalidates old passing report") {
+    syncController.lastCheckReport?.checkedAt == draftFailAt
+  }
+  syncController.country = "SG"
+  require(syncController.lastCheckReport?.passed == false && syncController.lastCheckReport?.observation == nil,
+          "reverting draft back to saved country never resurrects a green report superseded by a failing guard receipt")
+
+  // In-flight automatic probe started with nil report is discarded if a newer failing guard receipt arrives mid-flight.
+  let nilRaceDir = root.appendingPathComponent("nil-auto-fail-race")
+  try FileManager.default.createDirectory(at: nilRaceDir, withIntermediateDirectories: true)
+  let nilRaceFiles = SafetyFiles(directory: nilRaceDir)
+  try nilRaceFiles.save(syncConfig, to: nilRaceFiles.configURL)
+  let nilRaceWorker = FixtureGuardWorker(files: nilRaceFiles)
+  var nilAutoStarted: CheckedContinuation<Void, Never>?
+  var nilAutoFinish: CheckedContinuation<NetworkObservation, Never>?
+  let nilRaceController = ProtectionController(testFiles: nilRaceFiles, worker: nilRaceWorker, observeNetwork: { _ in
+    await withCheckedContinuation { cont in
+      nilAutoFinish = cont
+      nilAutoStarted?.resume(); nilAutoStarted = nil
+    }
+  })
+  try await waitUntil("nilRace initial status settled") { nilRaceController.activeCountry == "SG" && nilRaceController.lastCheckReport == nil }
+  let nilAutoTask = Task { await nilRaceController.refreshDiagnosticIfStale() }
+  await withCheckedContinuation { cont in
+    if nilAutoFinish != nil { cont.resume() } else { nilAutoStarted = cont }
+  }
+  let midFlightFail = GuardReceipt(checkedAt: Date(), config: syncConfig,
+                                   decision: SafetyDecision(.countryMismatch, expected: "SG", observed: "JP"),
+                                   termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try nilRaceFiles.save(midFlightFail, to: nilRaceFiles.receiptURL)
+  nilRaceController.refreshStatus()
+  try await waitUntil("nilRace consumed mid-flight failing receipt") {
+    nilRaceController.guardCheckedAt == midFlightFail.checkedAt && nilRaceController.lastDecision.reason == .countryMismatch
+  }
+  nilAutoFinish?.resume(returning: NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG"))
+  await nilAutoTask.value
+  require(nilRaceController.lastCheckReport == nil,
+          "in-flight automatic probe is discarded after a newer failing guard receipt arrives even when prior report was nil")
 
   // Concurrent preflight failure cannot be overwritten by an earlier in-flight automatic probe.
   let raceDir = root.appendingPathComponent("auto-race-check")

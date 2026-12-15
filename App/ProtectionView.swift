@@ -801,7 +801,8 @@ struct TerminalProtectionCard: View {
         if controller.checking { return true }
         if statusColor == .bad || statusColor == .warn { return true }
         guard let report = controller.lastCheckReport else { return false }
-        return resultsExpanded || report.origin == .manualInput || !report.passed || report.validationMessage != nil
+        if resultsExpanded || controller.showsExitConfirmation(now: Date()) { return true }
+        return report.origin == .manualInput || !report.passed || report.validationMessage != nil
     }
 
     private var settings: some View {
