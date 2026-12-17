@@ -258,8 +258,8 @@ final class Store: ObservableObject {
     var lastCLIRouteLogSignature: String?
     /// Whether the PATH routing shim (`~/.local/share/claude-switcher-route/bin/claude`) is installed.
     @Published var cliShimInstalled = false
-    /// Opt-in same-person multi-account sharing preferences (default: disabled / zero sharing).
-    @Published var cliSharePreferences: CLIRoute.SharePreferences = .disabled
+    var lastSkillRefresh: Date?
+    @Published var cliSharePreferences: CLIRoute.SharePreferences = .personal
     @Published var showCLISharingSheet = false
     @Published var defaultCLISyncNeedsReview = false
     var currentCLIBackupAttemptAt: Date?

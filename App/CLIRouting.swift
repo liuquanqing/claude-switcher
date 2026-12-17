@@ -24,7 +24,7 @@ private enum CLIRouteLog {
         let home = FileManager.default.homeDirectoryForCurrentUser
         guard CLIRoute.hasPreexistingSharedSymlinks(home: home) else { return }
         UserDefaults.standard.set(true, forKey: Self.legacySymlinksNoticeKey)
-        banner = "检测到隔离目录保留了升级前的 ~/.claude 共享软链，已原样保留；如需统一管理请前往「设置 → 同人多账号共享设置…」。"
+        banner = "检测到隔离目录保留了升级前的 ~/.claude 共享软链，已原样保留；如需统一管理请前往「设置 → 终端工作环境…」。"
     }
 
     func reloadCLIRoutingPreferences() {

@@ -253,8 +253,8 @@ public enum CLIRoute {
         }
     }
 
-    /// Explicit opt-in entries that a single user may choose to share from `~/.claude` into
-    /// isolated CLI directories. Default behavior is ZERO sharing (`SharePreferences.disabled`).
+    /// Allowlisted items for the same user across
+    /// isolated CLI directories. Personal mode excludes history, plugins and settings.
     /// Account-scoped files (`.claude.json`, `.credentials.json`, backups, caches, telemetry)
     /// are never part of this enum.
     public enum SharedEntry: String, CaseIterable, Codable, Hashable, Sendable {
@@ -300,6 +300,9 @@ public enum CLIRoute {
         public var enabled: Bool
         public var entries: Set<SharedEntry>
         public static let disabled = SharePreferences(enabled: false, entries: [])
+        public static let personal = SharePreferences(enabled: true, entries: [.skills, .claudeMD, .rules, .commandsAndAgents])
+        // Read errors must not become a request to revoke links.
+        public fileprivate(set) var unavailable = false
 
         public init(enabled: Bool = false, entries: Set<SharedEntry> = []) {
             self.enabled = enabled
@@ -310,8 +313,8 @@ public enum CLIRoute {
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-            entries = try c.decodeIfPresent(Set<SharedEntry>.self, forKey: .entries) ?? []
+            enabled = try c.decode(Bool.self, forKey: .enabled)
+            entries = try c.decode(Set<SharedEntry>.self, forKey: .entries)
         }
 
         public var activeFilenames: [String] {
@@ -325,14 +328,22 @@ public enum CLIRoute {
         public init(file: URL) { self.file = file }
 
         public func load() -> SharePreferences {
-            guard let data = try? Data(contentsOf: file),
-                  let prefs = try? JSONDecoder().decode(SharePreferences.self, from: data) else {
-                return .disabled
+            do {
+                guard let data = try CLIPrivateFile.readDocument(file) else { return .personal }
+                let prefs = try JSONDecoder().decode(SharePreferences.self, from: data)
+                // 1.3.12 allowed enabled + no selected items. Preserve explicit opt-outs.
+                return prefs.enabled && prefs.entries.isEmpty ? .personal : prefs
+            } catch {
+                var unreadable = SharePreferences.disabled
+                unreadable.unavailable = true
+                return unreadable
             }
-            return prefs
         }
 
         public func save(_ preferences: SharePreferences) throws {
+            guard !preferences.unavailable, !preferences.enabled || !preferences.entries.isEmpty else {
+                throw SafetyError("请先选择要共享的资料。")
+            }
             let data = try JSONEncoder().encode(preferences)
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true,
@@ -346,7 +357,7 @@ public enum CLIRoute {
     }
 
     /// Opens an existing directory with `O_NOFOLLOW | O_DIRECTORY` and validates ownership + `0700`.
-    private static func openExistingPrivateDirectory(path: String, label: String) throws -> Int32? {
+    static func openExistingPrivateDirectory(path: String, label: String) throws -> Int32? {
         let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         if fd < 0 {
             if errno == ENOENT { return nil }
@@ -400,7 +411,7 @@ public enum CLIRoute {
         return fd
     }
 
-    private static func openExistingPrivateChild(parentFD: Int32, name: String, label: String) throws -> Int32? {
+    static func openExistingPrivateChild(parentFD: Int32, name: String, label: String) throws -> Int32? {
         let fd = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         if fd < 0 {
             if errno == ENOENT { return nil }
@@ -447,7 +458,7 @@ public enum CLIRoute {
         return createdFD
     }
 
-    private static func readlinkAt(dirFD: Int32, name: String) -> String? {
+    static func readlinkAt(dirFD: Int32, name: String) -> String? {
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
         let length = Darwin.readlinkat(dirFD, name, &buffer, Int(PATH_MAX))
         guard length >= 0 else { return nil }
@@ -455,8 +466,8 @@ public enum CLIRoute {
         return String(cString: buffer)
     }
 
-    private static func readFileAt(dirFD: Int32, name: String) -> Data? {
-        let fd = Darwin.openat(dirFD, name, O_RDONLY | O_NOFOLLOW)
+    static func readFileAt(dirFD: Int32, name: String) -> Data? {
+        let fd = Darwin.openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
         var info = stat()
@@ -607,7 +618,7 @@ public enum CLIRoute {
     }
 
     /// Atomically writes a `0600` regular file inside `dirFD` using `O_CREAT | O_EXCL | O_NOFOLLOW` + `renameat`.
-    private static func writePrivateFileAt(dirFD: Int32, name: String, data: Data) throws {
+    static func writePrivateFileAt(dirFD: Int32, name: String, data: Data) throws {
         let tempName = ".\(name).tmp.\(UUID().uuidString)"
         let fd = Darwin.openat(dirFD, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw SafetyError("无法创建临时文件 \(name)。") }
@@ -697,7 +708,7 @@ public enum CLIRoute {
         }
 
         // Revoke ONLY Switcher-owned symlinks / settings snapshots for entries that are no longer enabled.
-        for filename in allKnownFilenames where !activeSet.contains(filename) {
+        for filename in allKnownFilenames where !sharing.unavailable && !activeSet.contains(filename) {
             let expectedSource = defaultDirectory.appendingPathComponent(filename)
             if filename == "settings.json" {
                 try removeManagedSettings(dirFD: targetFD, expectedSource: expectedSource, managedLinks: &managedLinks)
@@ -721,6 +732,15 @@ public enum CLIRoute {
             }
         }
 
+        guard !sharing.unavailable else { return }
+        // Never link the entire skills tree: it also contains each account's cloud downloads.
+        if activeSet.contains("skills") {
+            // Optional skill inventory errors are shown in Terminal Environment. They must not
+            // invalidate a verified login or bypass the remaining settings checks below.
+            try? syncAccountSkills(home: home, targetFD: targetFD, enabled: true)
+        } else {
+            try syncAccountSkills(home: home, targetFD: targetFD, enabled: false)
+        }
         guard !activeSet.isEmpty else {
             if managedLinks != initialManagedLinks {
                 try saveManagedLinks(managedLinks, dirFD: targetFD)
@@ -799,7 +819,7 @@ public enum CLIRoute {
         let resolvedTarget = target.resolvingSymlinksInPath().path
         let forbiddenFilenames: Set<String> = [".claude.json", ".credentials.json", ".credentials.lock"]
 
-        for filename in sharing.activeFilenames where filename != "settings.json" {
+        for filename in sharing.activeFilenames where filename != "settings.json" && filename != "skills" {
             let source = defaultDirectory.appendingPathComponent(filename)
             var sourceLstat = stat()
             guard Darwin.fstatat(defaultFD, filename, &sourceLstat, AT_SYMLINK_NOFOLLOW) == 0 else {

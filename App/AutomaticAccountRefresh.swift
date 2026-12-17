@@ -79,6 +79,15 @@ struct LocalAccountObservation: Equatable {
         guard !isDemo, !updating, busy == nil, !refreshing, !cliStatusRefreshing, !automaticRefreshInProgress, !statusRefreshInProgress else { return }
         automaticRefreshInProgress = true
         defer { automaticRefreshInProgress = false }
+        // Skill discovery is independent of the desktop quota, CLI login and network.
+        if Date().timeIntervalSince(lastSkillRefresh ?? .distantPast) >= 60 {
+            lastSkillRefresh = Date()
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let repo = CLIRoute.SharePreferencesRepository(file: cliSharingFile)
+            Task.detached(priority: .utility) {
+                _ = try? CLIRoute.refreshPersonalSkills(home: home, preferences: repo)
+            }
+        }
         // Metadata observation is cheap. Only the active subscription desktop
         // gets a bounded, silent usage request when the sample is due.
         // Never read the foreign file-based "Claude Code-credentials" keychain item

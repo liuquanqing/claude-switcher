@@ -40,7 +40,7 @@ Claude Switcher keeps that work in the menu bar: see the current account, check 
 | | |
 | --- | --- |
 | **Account switching** | Keep separate Claude Desktop data directories for different working identities; click any account email to copy the full address. |
-| **Desktop + CLI routing** | Route each subscription account to its own isolated `0700` CLI directory (no credential copying) via an installable per-invocation PATH shim that keeps Claude Desktop on native `~/.claude`, with opt-in same-owner sharing and hardened official OAuth login diagnostics. [Details](docs/design/cli-directory-link/README.md) |
+| **Desktop + CLI routing** | Route each subscription account to its own isolated `0700` CLI directory (no credential copying) via an installable per-invocation PATH shim that keeps Claude Desktop on native `~/.claude`, with a personal environment for same-owner accounts from 1.3.13 and hardened official OAuth login diagnostics. [Details](docs/design/cli-directory-link/README.md) |
 | **Preflight** | Inspect the proxy, TUN interface, Claude domains and expected region before changing accounts. |
 | **Background guard** | Observe explicitly confirmed subscription desktops while the panel is closed. |
 | **Session sync** | Chain-based fork resolution, auto cutoff, wait-for-quit, post-write verification, plus backup, undo and restore for supported local desktop session indexes. |
@@ -134,7 +134,7 @@ Rename or back up the original first to avoid replacing an app with the same fil
 
 This release operates as a **switch gate and periodic observer**, alongside host-level network controls. Network isolation and immediate enforcement are still under separate validation and are not part of this release.
 
-- Each subscription account defaults to an isolated `0700` CLI directory managed by the official Claude CLI without copying credentials across accounts; optional sharing stays off by default and uses a verified `0600` snapshot for `settings.json`.
+- Each subscription account defaults to an isolated `0700` CLI directory managed by the official Claude CLI without copying credentials across accounts; from 1.3.13 the personal environment shares skills and rules unless disabled or customized. Sharing uses a verified `0600` snapshot for `settings.json`.
 - API-mode and unknown-mode desktops are not enrolled automatically.
 - Session sync supports adapted local desktop indexes, not complete cloud chat migration.
 - The background guard checks approximately every 10 seconds, so it cannot observe every event between checks.

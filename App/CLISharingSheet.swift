@@ -6,12 +6,25 @@ struct CLISharingSheet: View {
     @ObservedObject var store: Store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appLanguage) private var language
-    @State private var draft: CLIRoute.SharePreferences = .disabled
+    enum Mode { case personal, isolated, custom }
+    @State private var mode: Mode = .personal
+    @State private var draft: CLIRoute.SharePreferences = .personal
+    @State private var report = CLIRoute.SkillReport()
+    @State private var checked = false
+    private var selection: CLIRoute.SharePreferences {
+        switch mode {
+        case .personal: return .personal
+        case .isolated: return .disabled
+        case .custom: return draft
+        }
+    }
     @State private var errorMessage: String?
     @State private var links = CLIRoute.SharedLinks()
     @State private var expanded = false
 
-    private func reloadLinks() {
+    private func reloadLinks(repair: Bool = false) {
+        errorMessage = nil
+        checked = repair
         if store.isDemo {
             var sample = CLIRoute.SharedLinks()
             if CommandLine.arguments.contains("--demo-existing-links") {
@@ -20,8 +33,19 @@ struct CLISharingSheet: View {
                 expanded = CommandLine.arguments.contains("--demo-links-expanded")
             }
             links = sample
+            report.available = 22
+            report.sharedFolders = sample.existing["skills"] ?? 0
+            report.missing = repair ? 0 : (CommandLine.arguments.contains("--demo-missing-skills") ? 2 : 0)
         } else {
-            links = CLIRoute.sharedLinks(home: FileManager.default.homeDirectoryForCurrentUser)
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            links = CLIRoute.sharedLinks(home: home)
+            do {
+                report = try CLIRoute.refreshPersonalSkills(home: home,
+                    preferences: .init(file: store.cliSharingFile), apply: repair)
+            } catch {
+                report = .init()
+                report.incomplete = true
+            }
         }
     }
 
@@ -65,6 +89,10 @@ struct CLISharingSheet: View {
                 if !links.existing.isEmpty {
                     Text(t("cliSharing.existingNote"))
                         .font(.system(size: 11.5)).foregroundColor(.sub).fixedSize(horizontal: false, vertical: true)
+                }
+                if links.existing["skills"] != nil || links.managed["skills"] != nil {
+                    Text(t("cliSharing.wholeSkills")).font(.system(size: 11.5)).foregroundColor(.warn)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if links.existing["session-env"] != nil || links.managed["session-env"] != nil {
                     Text(t("cliSharing.sharedEnvironment"))
@@ -129,16 +157,20 @@ struct CLISharingSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            linkSummary
-
-            Toggle(isOn: $draft.enabled) {
-                Text(t("cliSharing.masterToggle"))
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.txt)
+            Picker(t("cliSharing.title"), selection: $mode) {
+                Text(t("cliSharing.personal")).tag(Mode.personal)
+                Text(t("cliSharing.isolated")).tag(Mode.isolated)
+                Text(t("cliSharing.custom")).tag(Mode.custom)
             }
-            .toggleStyle(.checkbox)
+            .pickerStyle(.segmented).labelsHidden()
+            .onChange(of: mode) { _ in errorMessage = nil; checked = false }
 
-            if draft.enabled {
+            if mode != .custom {
+                Text(t(mode == .personal ? "cliSharing.personalHint" : "cliSharing.isolatedHint"))
+                    .font(.system(size: 12)).foregroundColor(.sub).fixedSize(horizontal: false, vertical: true)
+            }
+
+            if mode == .custom {
                 Text(t("cliSharing.scope")).font(.system(size: 11.5)).foregroundColor(.sub)
                     .fixedSize(horizontal: false, vertical: true)
                 ScrollView {
@@ -178,6 +210,35 @@ struct CLISharingSheet: View {
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.hairline, lineWidth: 1))
             }
 
+            if store.cliSharePreferences.unavailable {
+                Text(t("cliSharing.unreadable")).foregroundColor(.warn).font(.system(size: 11.5))
+            } else if selection == store.cliSharePreferences && selection.activeFilenames.contains("skills") {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text(countText("cliSharing.skillsCount", report.available)).foregroundColor(.txt)
+                        Spacer()
+                        Button(t(report.missing > 0 ? "cliSharing.repair" : "cliSharing.check")) {
+                            reloadLinks(repair: report.missing > 0)
+                            checked = true
+                        }
+                        .disabled(store.terminalChangeLocked)
+                    }
+                    if report.incomplete {
+                        Text(t("cliSharing.incomplete")).foregroundColor(.warn)
+                    } else if report.missing > 0 {
+                        Text(countText("cliSharing.missing", report.missing)).foregroundColor(.warn)
+                    } else if checked && report.conflicts == 0 {
+                        Text(t("cliSharing.checked")).foregroundColor(.good)
+                    }
+                    if report.conflicts > 0 {
+                        Text(countText("cliSharing.conflicts", report.conflicts)).foregroundColor(.warn)
+                    }
+                    if report.manual > 0 {
+                        Text(countText("cliSharing.manual", report.manual)).foregroundColor(.sub)
+                    }
+                }.font(.system(size: 11.5)).controlSize(.small)
+            }
+            linkSummary
             if let errorMessage {
                 Text(AppLocalization.message(errorMessage, language: language))
                     .font(.system(size: 11))
@@ -190,16 +251,18 @@ struct CLISharingSheet: View {
                 Button(t("common.cancel")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(t("cliSharing.save")) {
-                    if let failure = store.saveCLISharePreferences(draft) {
+                    if let failure = store.saveCLISharePreferences(selection) {
                         reloadLinks()
                         errorMessage = failure
                     } else {
-                        dismiss()
+                        reloadLinks()
+                        if !report.incomplete && report.conflicts == 0 { dismiss() }
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled((draft == store.cliSharePreferences && errorMessage == nil)
-                          || (draft.enabled && draft.entries.isEmpty) || store.terminalChangeLocked)
+                .disabled((selection == store.cliSharePreferences && errorMessage == nil)
+                          || (selection.enabled && selection.entries.isEmpty) || store.terminalChangeLocked
+                          || store.cliSharePreferences.unavailable)
             }
         }
         .padding(16)
@@ -207,11 +270,17 @@ struct CLISharingSheet: View {
         .background(Color.bg)
         .preferredColorScheme(.dark)
         .onAppear {
-            reloadLinks()
-            draft = store.cliSharePreferences
+            if !store.isDemo {
+                store.cliSharePreferences = CLIRoute.SharePreferencesRepository(file: store.cliSharingFile).load()
+            }
+            let saved = store.cliSharePreferences
+            draft = saved.entries.isEmpty ? .personal : .init(enabled: true, entries: saved.entries)
+            mode = saved == .personal ? .personal : (saved.enabled ? .custom : .isolated)
             if store.isDemo && CommandLine.arguments.contains("--demo-sharing-on") {
                 draft = .init(enabled: true, entries: [.skills, .rules])
+                mode = .custom
             }
+            reloadLinks()
             errorMessage = nil
         }
     }
