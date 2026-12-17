@@ -22,9 +22,12 @@ extension CLILaunchRoute {
         let deadline = DispatchTime.now() + .seconds(5)
         // Bound the entire check, including unresponsive file reads. Never signal the official CLI.
         // Successful exec replaces this process and its timer. A late status cannot launch anything.
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: deadline) {
-            refuse("核验超时，请稍后重试。")
-        }
+        // asyncAfter may coalesce this wakeup past the deadline and wait for a late CLI response.
+        let watchdog = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInitiated))
+        watchdog.schedule(deadline: deadline, leeway: .nanoseconds(0))
+        watchdog.setEventHandler { refuse("核验超时，请稍后重试。") }
+        watchdog.activate()
+        defer { watchdog.cancel() }
         do {
             let env = ProcessInfo.processInfo.environment
             guard let rawHome = env["HOME"], rawHome.hasPrefix("/"), CommandLine.argc >= 3 else { throw invalid }
