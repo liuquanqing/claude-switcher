@@ -6,28 +6,42 @@ struct LocalAccountObservation: Equatable {
     let desktopAccountID: String?
     let fingerprint: String
     var cliIdentityFingerprint: String? = nil
+    var desktopFingerprint: String? = nil
 
     static func read(desktop: URL, cli: URL, profile: String, scope: DesktopProtectionScope) -> Self {
         // Select auth metadata only: quota-cache or unrelated preference writes are not a login change.
         let config = (try? Data(contentsOf: desktop)).flatMap { try? CLIJSON.object($0) }
         let document = (try? Data(contentsOf: cli)).flatMap { try? CLIJSON.object($0) }
         let account = config?["lastKnownAccountUuid"] as? String
-        let fields: [String: Any] = ["profile": profile, "scope": scope.rawValue,
-            "desktopAccount": account ?? "", "desktopToken": config?["oauth:tokenCacheV2"] as? String ?? "",
-            "cliIdentity": document?["oauthAccount"] ?? NSNull()]
+        let desktopFields: [String: Any] = ["profile": profile, "scope": scope.rawValue,
+            "desktopAccount": account ?? "", "desktopToken": config?["oauth:tokenCacheV2"] as? String ?? ""]
+        var fields = desktopFields
+        fields["cliIdentity"] = document?["oauthAccount"] ?? NSNull()
         let data = (try? JSONSerialization.data(withJSONObject: fields, options: .sortedKeys)) ?? Data()
+        let desktopData = (try? JSONSerialization.data(withJSONObject: desktopFields, options: .sortedKeys)) ?? Data()
         let cliData = (try? JSONSerialization.data(withJSONObject: ["identity": document?["oauthAccount"] ?? NSNull()], options: .sortedKeys)) ?? Data()
         return Self(desktopAccountID: account, fingerprint: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
-                    cliIdentityFingerprint: SHA256.hash(data: cliData).map { String(format: "%02x", $0) }.joined())
+                    cliIdentityFingerprint: SHA256.hash(data: cliData).map { String(format: "%02x", $0) }.joined(),
+                    desktopFingerprint: SHA256.hash(data: desktopData).map { String(format: "%02x", $0) }.joined())
     }
 }
 
 @MainActor extension Store {
     func applyLocalAccountObservation(_ observation: LocalAccountObservation) -> Bool {
-        let changed = localAccountObservation != nil && localAccountObservation != observation
-        let cliChanged = localAccountObservation != nil && localAccountObservation?.cliIdentityFingerprint != observation.cliIdentityFingerprint
+        let previous = localAccountObservation
+        let desktopChanged: Bool
+        if let previous {
+            if let oldDesktop = previous.desktopFingerprint, let newDesktop = observation.desktopFingerprint {
+                desktopChanged = oldDesktop != newDesktop
+            } else {
+                desktopChanged = previous != observation
+            }
+        } else {
+            desktopChanged = false
+        }
+        let cliChanged = previous != nil && previous?.cliIdentityFingerprint != observation.cliIdentityFingerprint
         localAccountObservation = observation
-        if changed { usageRefreshPolicy.credentialsChanged(profile: current); usageCatchUpPending = true }
+        if desktopChanged { usageRefreshPolicy.credentialsChanged(profile: current); usageCatchUpPending = true }
         if cliChanged {
             resetCurrentCLIRecoveryObservation()
             invalidateCLIStatus()
@@ -46,7 +60,7 @@ struct LocalAccountObservation: Equatable {
             updateCLIRoute()
             cliConnection.contextDidChange()
         }
-        return changed
+        return desktopChanged
     }
 
     func observeAccountMetadata(importUsage: Bool = true, forceCLICheck: Bool = false) async -> Bool {
@@ -75,7 +89,7 @@ struct LocalAccountObservation: Equatable {
         return changed
     }
 
-    func automaticRefresh(forceCLICheck: Bool = false) async {
+    func automaticRefresh(forceCLICheck: Bool = false, trigger: UsageRefreshPolicy.Trigger = .periodic) async {
         guard !isDemo, !updating, busy == nil, !refreshing, !cliStatusRefreshing, !automaticRefreshInProgress, !statusRefreshInProgress else { return }
         automaticRefreshInProgress = true
         defer { automaticRefreshInProgress = false }
@@ -93,14 +107,18 @@ struct LocalAccountObservation: Equatable {
         // Never read the foreign file-based "Claude Code-credentials" keychain item
         // from background polling: macOS login.keychain-db ignores interactionNotAllowed
         // on ACL prompts after Claude Code recreates the item on token refresh.
-        _ = await observeAccountMetadata(forceCLICheck: forceCLICheck)
+        let accountChanged = await observeAccountMetadata(forceCLICheck: forceCLICheck)
         guard protection.desktopScope == .subscription, claudeRunning || panelIsVisible(),
               protection.enabled, let profile = active, profile.signedIn || localAccountObservation?.desktopAccountID != nil else { return }
         let name = current, now = Date()
         // An older application's fresh quota sample may carry no identity.
         let sampled = profile.snapshot?.identity.isComplete == true ? profile.snapshot?.fetchedAt : nil
-        guard usageRefreshPolicy.shouldRequest(profile: name, sampledAt: sampled, resetsAt: [],
-                                               active: true, trigger: .periodic, now: now),
+        let resetsAt = [profile.snapshot?.session?.resetsAt, profile.snapshot?.weekly?.resetsAt,
+                        profile.snapshot?.weeklyFable?.resetsAt, profile.snapshot?.weeklySonnet?.resetsAt,
+                        profile.snapshot?.weeklyOpus?.resetsAt].compactMap { $0 }
+        let effectiveTrigger: UsageRefreshPolicy.Trigger = accountChanged ? .identityChanged : trigger
+        guard usageRefreshPolicy.shouldRequest(profile: name, sampledAt: sampled, resetsAt: resetsAt,
+                                               active: true, trigger: effectiveTrigger, now: now),
               usageRefreshPolicy.permitsExplicitRequest(profile: name, now: now) else { return }
         usageRefreshPolicy.began(profile: name, now: now)
         do {

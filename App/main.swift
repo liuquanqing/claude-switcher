@@ -432,7 +432,7 @@ final class Store: ObservableObject {
         desktopObservation = DesktopLifecycleObservation(center: NSWorkspace.shared.notificationCenter) { [weak self] note in
             MainActor.assumeIsolated {
                 if note.name == NSWorkspace.didWakeNotification {
-                    Task { @MainActor in await self?.automaticRefresh(forceCLICheck: true) }
+                    Task { @MainActor in await self?.automaticRefresh(forceCLICheck: true, trigger: .wake) }
                     return
                 }
                 guard let application = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
@@ -462,7 +462,7 @@ final class Store: ObservableObject {
             if automaticRefreshInProgress {
                 await refreshCLI(verify: false)
             } else {
-                await automaticRefresh(forceCLICheck: true)
+                await automaticRefresh(forceCLICheck: true, trigger: .panel)
             }
         }
     }

@@ -595,6 +595,60 @@ actor FixtureGuardWorker: GuardWorking {
   require(!syncController.showsExitConfirmation(now: preModeChangeAt.addingTimeInterval(1.0)),
           "saving a changed config clears prior manual exit confirmation")
 
+  // Directory watcher surfaces a newly written guard receipt within < 1.5s (without manual refreshStatus or waiting for the 5s timer).
+  let watchDir = root.appendingPathComponent("guard-watch-check")
+  try FileManager.default.createDirectory(at: watchDir, withIntermediateDirectories: true)
+  let watchFiles = SafetyFiles(directory: watchDir)
+  try watchFiles.save(syncConfig, to: watchFiles.configURL)
+  let watchWorker = FixtureGuardWorker(files: watchFiles)
+  let watchController = ProtectionController(testFiles: watchFiles, worker: watchWorker, observeNetwork: { _ in
+    NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
+  })
+  try await waitUntil("watch controller initial status settled") { watchController.activeCountry == "SG" && !watchController.guardOnline }
+  let pushedReceipt = GuardReceipt(checkedAt: Date(), config: syncConfig,
+                                   decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"),
+                                   termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try watchFiles.save(pushedReceipt, to: watchFiles.receiptURL)
+  let watchDeadline = Date().addingTimeInterval(1.5)
+  while !(watchController.guardOnline && watchController.guardCheckedAt == pushedReceipt.checkedAt) {
+    require(Date() < watchDeadline, "directory watcher must pick up a newly written guard receipt well before the 5s timer")
+    try await Task.sleep(nanoseconds: 25_000_000)
+  }
+  require(watchController.lastCheckReport?.origin == .guardReceipt
+          && watchController.lastCheckReport?.observation?.country == "SG",
+          "directory watcher syncs fresh guard receipt into diagnostic report automatically")
+
+  // Delayed directory recreation still re-attaches the watcher and surfaces subsequent receipts within < 1.5s.
+  try FileManager.default.removeItem(at: watchDir)
+  try await Task.sleep(nanoseconds: 450_000_000)
+  try FileManager.default.createDirectory(at: watchDir, withIntermediateDirectories: true)
+  try watchFiles.save(syncConfig, to: watchFiles.configURL)
+  let recreatedReceipt = GuardReceipt(checkedAt: Date(), config: syncConfig,
+                                      decision: SafetyDecision(.countryMismatch, expected: "SG", observed: "JP"),
+                                      termination: "not_needed", desktopScope: .subscription, desktopManaged: false)
+  try watchFiles.save(recreatedReceipt, to: watchFiles.receiptURL)
+  let recreateDeadline = Date().addingTimeInterval(1.5)
+  while !(watchController.guardCheckedAt == recreatedReceipt.checkedAt && watchController.lastDecision.reason == .countryMismatch) {
+    require(Date() < recreateDeadline, "directory watcher must re-attach after delayed directory recreation well before the 5s timer")
+    try await Task.sleep(nanoseconds: 25_000_000)
+  }
+
+  // CLI-only identity change must not reset desktop usage cooldown or report desktop credential change.
+  let cliOnlyStore = Store(demo: true)
+  let cliNow = Date()
+  cliOnlyStore.usageRefreshPolicy.began(profile: cliOnlyStore.current, now: cliNow)
+  _ = cliOnlyStore.applyLocalAccountObservation(LocalAccountObservation(desktopAccountID: "acct-1", fingerprint: "fp-1",
+                                                                        cliIdentityFingerprint: "cli-1", desktopFingerprint: "desk-1"))
+  let desktopChangedAfterCLI = cliOnlyStore.applyLocalAccountObservation(LocalAccountObservation(desktopAccountID: "acct-1", fingerprint: "fp-2",
+                                                                                                 cliIdentityFingerprint: "cli-2", desktopFingerprint: "desk-1"))
+  require(!desktopChangedAfterCLI, "CLI-only identity change must not report desktop credential change")
+  require(!cliOnlyStore.usageRefreshPolicy.shouldRequest(profile: cliOnlyStore.current, sampledAt: nil, resetsAt: [],
+                                                         active: true, trigger: .periodic, now: cliNow.addingTimeInterval(15)),
+          "CLI-only identity change must not bypass the 60s desktop usage cooldown")
+  require(cliOnlyStore.usageRefreshPolicy.shouldRequest(profile: cliOnlyStore.current, sampledAt: nil, resetsAt: [],
+                                                        active: true, trigger: .periodic, now: cliNow.addingTimeInterval(60)),
+          "desktop usage cooldown expires cleanly at 60s")
+
   let store = Store(demo: true)
   let before = store.profiles[0].snapshot?.email
   require(store.cliStatus == .matched, "demo begins with explicit matching fixture")
@@ -1170,8 +1224,10 @@ actor FixtureGuardWorker: GuardWorking {
            "a single expired window does not invalidate another current allowance")
    quotaSample.weekly?.resetsAt = usageClock
    let past = QuotaPresentation(snapshot: quotaSample, state: .cached, language: "zh", now: usageClock)
-   require(past.historical && past.caption?.contains("剩余额度") == true && past.windows.count == 2,
-           "two past windows keep the last percentages with one historical caption")
+   require(past.historical
+           && past.caption == ago(usageClock, language: "zh", now: usageClock)
+           && past.windows.count == 2,
+           "two past windows keep the last percentages with an age-only historical caption")
    require(past.titleForWindow("usage.weekly", expired: true, language: "zh") == "每周"
            && partial.titleForWindow("usage.weekly", expired: false, language: "zh") == "本周剩余",
            "only current quota carries a current-week label")

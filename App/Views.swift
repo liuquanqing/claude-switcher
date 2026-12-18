@@ -2483,7 +2483,17 @@ struct Panel: View {
             }
             // Capacity counts every grid cell, including the add entry: more than two rows (4 cells) scrolls.
             if store.profiles.count + 1 > 2 * cols.count {
-                ScrollView { accountGrid }.frame(height: 2 * ProfileCard.height + 10 + 44) // third row peeks to signal scrolling
+                ScrollView {
+                    accountGrid.padding(.bottom, 28)
+                }
+                .frame(height: 2 * ProfileCard.height + 10 + 28)
+                .mask(
+                    VStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 28)
+                    }
+                )
             } else {
                 accountGrid
             }

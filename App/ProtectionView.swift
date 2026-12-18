@@ -915,13 +915,17 @@ struct TerminalProtectionCard: View {
                     Button { controller.disable() } label: {
                         Text(t("protection.pauseShort")).font(.system(size: 10.5, weight: .medium))
                             .lineLimit(1).fixedSize()
-                            .foregroundColor(.bad).padding(.horizontal, 9).frame(height: 28)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.bad.opacity(pauseHover ? 0.16 : 0.08)))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.bad.opacity(pauseHover ? 0.35 : 0.18), lineWidth: 1))
+                            .foregroundColor(pauseHover ? .bad : .panelSecondary)
+                            .padding(.horizontal, 9).frame(height: 28)
+                            .background(RoundedRectangle(cornerRadius: 6)
+                                .fill(pauseHover ? Color.bad.opacity(0.14) : Color.warmTint(0.04)))
+                            .overlay(RoundedRectangle(cornerRadius: 6)
+                                .stroke(pauseHover ? Color.bad.opacity(0.32) : Color.hairline, lineWidth: 1))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .onHover { pauseHover = $0 }
+                    .animation(.easeOut(duration: 0.12), value: pauseHover)
                     .disabled(operationLocked || controller.working)
                     .opacity(operationLocked || controller.working ? 0.45 : 1)
                     .help(t("protection.primaryHelp"))

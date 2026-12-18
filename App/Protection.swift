@@ -59,6 +59,10 @@ final class ProtectionController: ObservableObject {
     private let demo: Bool
     private var demoNetwork = NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
     private var timer: Timer?
+    private var directoryWatcher: DispatchSourceFileSystemObject?
+    private var watcherDebounceTask: Task<Void, Never>?
+    private var watcherReattachTask: Task<Void, Never>?
+    private var watchedFilesStamp: String?
     private var refreshing = false
     private let worker: any GuardWorking
     private let observeNetwork: (ProxyMode, String?) async -> NetworkObservation
@@ -133,13 +137,91 @@ final class ProtectionController: ObservableObject {
             }
         } else {
             if let config = try? files.loadConfig() { country = config.expectedCountry; mode = config.proxyMode }
+            watchedFilesStamp = protectionFilesStamp()
             refreshStatus()
+            startDirectoryWatcher()
             timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.refreshStatus() }
             }
         }
     }
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        watcherDebounceTask?.cancel()
+        watcherReattachTask?.cancel()
+        directoryWatcher?.cancel()
+    }
+
+    private func protectionFilesStamp() -> String {
+        let urls = [files.receiptURL, files.configURL, files.managedDesktopURL]
+        return urls.map { url in
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return "-" }
+            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+            let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+            return "\(inode):\(size):\(mtime)"
+        }.joined(separator: "|")
+    }
+
+    /// Watches the support directory with O_EVTONLY|O_CLOEXEC so fresh guard receipts written
+    /// every ~10s surface in the UI within ~150ms instead of waiting up to 5s for the fallback timer.
+    /// Re-attaches automatically if the directory is renamed, deleted, or revoked.
+    private func startDirectoryWatcher() {
+        guard directoryWatcher == nil else { return }
+        let fd = open(files.directory.path, O_EVTONLY | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        watcherReattachTask?.cancel()
+        watcherReattachTask = nil
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+                                                               eventMask: [.write, .rename, .delete, .revoke],
+                                                               queue: DispatchQueue.global(qos: .utility))
+        source.setEventHandler { [weak self, weak source] in
+            let flags = source?.data ?? []
+            let invalidated = flags.contains(.rename) || flags.contains(.delete) || flags.contains(.revoke)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if invalidated {
+                    self.directoryWatcher?.cancel()
+                    self.directoryWatcher = nil
+                    self.startDirectoryWatcher()
+                    if self.directoryWatcher == nil {
+                        self.scheduleWatcherReattach()
+                    }
+                }
+                self.scheduleWatcherRefresh()
+            }
+        }
+        source.setCancelHandler { close(fd) }
+        directoryWatcher = source
+        source.resume()
+    }
+
+    private func scheduleWatcherReattach() {
+        watcherReattachTask?.cancel()
+        watcherReattachTask = Task { @MainActor [weak self] in
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled, let self, self.directoryWatcher == nil else { return }
+                self.startDirectoryWatcher()
+                if self.directoryWatcher != nil {
+                    self.scheduleWatcherRefresh()
+                    return
+                }
+            }
+        }
+    }
+
+    private func scheduleWatcherRefresh() {
+        watcherDebounceTask?.cancel()
+        watcherDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let stamp = self.protectionFilesStamp()
+            guard stamp != self.watchedFilesStamp else { return }
+            self.watchedFilesStamp = stamp
+            self.refreshStatus()
+        }
+    }
 
     func clearOperationError() { operationError = nil }
 
@@ -211,6 +293,8 @@ final class ProtectionController: ObservableObject {
     }
     private func refreshStatusAsync(afterOperation: Bool = false) async {
         guard !demo, !working || afterOperation else { return }
+        startDirectoryWatcher()
+        watchedFilesStamp = protectionFilesStamp()
         let saved = try? files.loadConfig()
         if let saved {
             if files.loadReceipt()?.isFresh(for: saved) != true { guardOnline = false }
