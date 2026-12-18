@@ -49,6 +49,9 @@ final class CLILaunchTests: XCTestCase {
         #!/bin/sh
         set -eu
         cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+        if [ -n "${PROXY_TRACE-}" ]; then
+          printf '%s %s %s %s %s %s %s [%s][%s]\n' "$1" "${HTTP_PROXY-}" "${HTTPS_PROXY-}" "${http_proxy-}" "${https_proxy-}" "${NO_PROXY-}" "${no_proxy-}" "${ALL_PROXY-}" "${all_proxy-}" >> "$HOME/proxy-trace"
+        fi
         if [ "$*" = 'auth status' ]; then
           echo "private status stderr" >&2
           if [ -n "${TRACE-}" ]; then
@@ -162,6 +165,83 @@ final class CLILaunchTests: XCTestCase {
         }
         try run(args, ["TRACE": "1", "RC": "1"], cwd: project, input: input).denied()
         XCTAssertEqual(try String(contentsOf: trace, encoding: .utf8), "\(cwd)\n\(b.directory.path)\nauth\nstatus\n")
+    }
+
+    func testProxyListenerCheckUsesOnlyTheSelectedLoopbackPort() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &addr) {
+            try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
+                guard Darwin.bind(fd, ptr, len) == 0, getsockname(fd, ptr, &len) == 0 else {
+                    throw SafetyError("Cannot create temporary local test socket")
+                }
+            }
+        }
+        let proxy = try CLILoopbackProxy(host: "127.0.0.1", port: Int(UInt16(bigEndian: addr.sin_port)))
+        let start = DispatchTime.now()
+        XCTAssertThrowsError(try proxy.checkListener())
+        XCTAssertLessThan(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds, 1_500_000_000)
+        XCTAssertEqual(listen(fd, 1), 0)
+        XCTAssertNoThrow(try proxy.checkListener())
+    }
+
+    func testProxyFollowsSelectedAccountForStatusAndPromptWithoutSharedSettings() throws {
+        let trace = home.appendingPathComponent("proxy-trace")
+        for (account, port) in [(a!, 19765), (b!, 19766)] {
+            try publish(account)
+            let url = "http://127.0.0.1:\(port)"
+            try Data("HTTPSEnable : 1\nHTTPSProxy : localhost\nHTTPSPort : \(port)\n".utf8)
+                .write(to: home.appendingPathComponent("proxy"))
+            let stale = ["HTTP_PROXY": "old", "https_proxy": "old", "ALL_PROXY": "old",
+                         "all_proxy": "old", "NO_PROXY": "*", "no_proxy": "*", "PROXY_TRACE": "1"]
+            let result = try run(["-p", "test"], stale)
+            result.launched(account.choice == .isolated ? account.directory.path : "native")
+            let expected = "\(url) \(url) \(url) \(url) localhost,127.0.0.1,::1 localhost,127.0.0.1,::1 [][]\n"
+            XCTAssertEqual(try String(contentsOf: trace, encoding: .utf8), "auth " + expected + "-p " + expected)
+            try fm.removeItem(at: trace)
+            XCTAssertFalse(fm.fileExists(atPath: account.directory.appendingPathComponent("settings.json").path))
+        }
+    }
+
+    func testUnusableProxyAndDriftRejectWithoutFallback() throws {
+        try publish(b)
+        let path = home.appendingPathComponent("proxy")
+        let trace = home.appendingPathComponent("proxy-trace")
+        for value in ["", "HTTPSEnable : 0", "HTTPSEnable : 1\nHTTPSProxy : example.invalid\nHTTPSPort : 8080",
+                      "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 65536",
+                      "HTTPSEnable : 1\nHTTPEnable : 1\nHTTPProxy : localhost\nHTTPPort : 1082"] {
+            try Data(value.utf8).write(to: path)
+            try run(["-p"], ["PROXY_TRACE": "1"]).denied()
+            XCTAssertFalse(fm.fileExists(atPath: trace.path))
+        }
+        try Data("HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 12345".utf8).write(to: path)
+        try Data(#"printf 'HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 23456' > "$HOME/proxy""#.utf8)
+            .write(to: home.appendingPathComponent("mutate"))
+        let result = try run(["-p"], ["PROXY_TRACE": "1", "MUTATE": "1"])
+        result.denied()
+        XCTAssertEqual(try String(contentsOf: trace, encoding: .utf8).split(separator: "\n").count, 1)
+    }
+
+    func testUnmanagedDirectoriesAndAPIModeLeaveCallerNetworkAlone() throws {
+        try Data().write(to: home.appendingPathComponent("proxy"))
+        let trace = home.appendingPathComponent("proxy-trace")
+        let vars = ["PROXY_TRACE": "1", "HTTP_PROXY": "custom", "ALL_PROXY": "custom", "NO_PROXY": "*"]
+        try run(["-p"], vars.merging(["CLAUDE_CONFIG_DIR":"/explicit"]) { _,new in new }).launched("/explicit")
+        try CLIJSON.encode(["deploymentMode":"3p"]).write(to: mode)
+        try CLIPrivateFile.write(Data(try CLILaunchRoute.apiContents(home: home).utf8), to: route)
+        try run(["-p"],vars).launched("native")
+        let lines = try String(contentsOf: trace, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(lines.count, 2)
+        for line in lines {
+            XCTAssertTrue(line.hasPrefix("-p custom "))
+            XCTAssertTrue(line.hasSuffix("*  [custom][]"))
+        }
     }
 
     func testT3ExistingSettingsLinkOnlyAcceptsOriginalWithoutOverrides() throws {

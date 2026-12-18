@@ -59,9 +59,9 @@ enum CLITerminalLaunch {
                         selection: [String: String] = [:]) throws -> String {
         try binding.validate(home: home)
         func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let unset = (authOverrides + ["CLAUDE_CONFIG_DIR", "ALL_PROXY", "all_proxy"]).map { "-u " + $0 }.joined(separator: " ")
+        let unset = (authOverrides + ["CLAUDE_CONFIG_DIR"] + CLILoopbackProxy.removedCLIKeys).map { "-u " + $0 }.joined(separator: " ")
         let directory = binding.choice == .isolated ? "CLAUDE_CONFIG_DIR=" + quote(binding.directory.path) + " " : ""
-        let routing = proxy.environment([:], bypass: "localhost,127.0.0.1,::1", includeAllProxy: false).sorted { $0.key < $1.key }
+        let routing = proxy.cliEnvironment([:]).sorted { $0.key < $1.key }
             .map { $0.key + "=" + quote($0.value) + " " }.joined()
         let marker = selection.sorted { $0.key < $1.key }.map { quote($0.key + "=" + $0.value) + " " }.joined()
         return "/usr/bin/env " + unset + " " + directory + routing + marker + quote(executable.path)
@@ -162,8 +162,7 @@ enum CLITerminalLaunch {
         return lines.joined(separator: "\n") + "\n"
     }
     static func readSystemProxy() throws -> UsageQueryProxy {
-        let (status, proxyText) = try LocalCommand.run("/usr/sbin/scutil", ["--proxy"])
-        guard status == 0, let proxy = try? UsageQueryProxy.system(proxyText) else {
+        guard let proxy = try? CLILoopbackProxy.current() else {
             throw CLITerminalFailure.proxyUnavailable
         }
         return proxy

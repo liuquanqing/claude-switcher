@@ -1,42 +1,11 @@
 import Foundation
 import SwitcherCore
 
-/// One explicitly requested CLI read. Only this child may reach the selected
-/// loopback HTTP proxy; the user's terminals and system routing are untouched.
-struct UsageQueryProxy: Equatable {
-    let host: String
-    let port: Int
-    var url: String { "http://\(host):\(port)" }
+typealias UsageQueryProxy = CLILoopbackProxy
+
+extension CLILoopbackProxy {
     var sandbox: String {
         "(version 1) (allow default) (deny network*) (allow network-outbound (remote ip \"localhost:\(port)\"))"
-    }
-    init(host: String, port: Int) throws {
-        guard host == "127.0.0.1", (1...65535).contains(port) else {
-            throw SafetyError("额度查询需要本机 HTTP 代理，未发起请求。")
-        }
-        self.host = host; self.port = port
-    }
-    static func system(_ text: String) throws -> Self {
-        var fields: [String: String] = [:]
-        for line in text.split(separator: "\n") {
-            let pair = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            if pair.count == 2 { fields[pair[0]] = pair[1] }
-        }
-        for prefix in ["HTTPS", "HTTP"] where fields[prefix + "Enable"] == "1" {
-            if let host = fields[prefix + "Proxy"], let port = fields[prefix + "Port"].flatMap(Int.init) {
-                return try Self(host: host == "localhost" ? "127.0.0.1" : host, port: port)
-            }
-        }
-        throw SafetyError("未发现本机 HTTP 代理，保留原额度。")
-    }
-    func environment(_ inherited: [String: String], bypass: String = "", includeAllProxy: Bool = true) -> [String: String] {
-        var env = inherited
-        let keys = includeAllProxy
-            ? ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
-            : ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
-        for key in keys { env[key] = url }
-        for key in ["NO_PROXY", "no_proxy"] { env[key] = bypass }
-        return env
     }
 }
 

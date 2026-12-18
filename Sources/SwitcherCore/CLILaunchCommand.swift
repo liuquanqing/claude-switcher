@@ -6,7 +6,8 @@ import Foundation
 extension CLILaunchRoute {
     public static func runIfRequested() {
         guard CommandLine.arguments.dropFirst().first == "--switcher-cli-route" else { return }
-        run(version: installedVersion, settings: URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json"))
+        run(version: installedVersion, settings: URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json"),
+            proxy: CLILoopbackProxy.checked)
     }
 
     private static func refuse(_ message: String) -> Never {
@@ -18,7 +19,8 @@ extension CLILaunchRoute {
     /// Test driver supplies only the installed version and policy path. No environment switches
     /// in the shipped binary can turn off Desktop inspection or shorten the deadline.
     @_spi(LaunchFixture)
-    public static func run(version: () throws -> String, settings: URL?) -> Never {
+    public static func run(version: () throws -> String, settings: URL?,
+                           proxy: () throws -> CLILoopbackProxy) -> Never {
         let deadline = DispatchTime.now() + .seconds(5)
         // Bound the entire check, including unresponsive file reads. Never signal the official CLI.
         // Successful exec replaces this process and its timer. A late status cannot launch anything.
@@ -34,11 +36,20 @@ extension CLILaunchRoute {
             let home = URL(fileURLWithPath: rawHome, isDirectory: true)
             let executable = CommandLine.arguments[2]
             let target = try check(home: home, executable: executable, environment: env, version: version,
-                                   settings: settings)
+                                   settings: settings, proxy: proxy)
             for key in [selectionKey, managedKey, "CLAUDE_SWITCHER_ROUTE"] {
                 guard unsetenv(key) == 0 else { throw invalid }
             }
-            if let target {
+            if let (target, verifiedProxy) = target {
+                guard try proxy() == verifiedProxy else {
+                    throw SafetyError("系统代理已变化，请重试。")
+                }
+                for key in CLILoopbackProxy.removedCLIKeys {
+                    guard unsetenv(key) == 0 else { throw invalid }
+                }
+                for (key, value) in verifiedProxy.cliEnvironment([:]) {
+                    guard setenv(key, value, 1) == 0 else { throw invalid }
+                }
                 for (key, value) in try target.environment() {
                     guard setenv(key, value, 1) == 0 else { throw invalid }
                 }
@@ -57,7 +68,8 @@ extension CLILaunchRoute {
     }
 
     private static func check(home: URL, executable: String, environment env: [String: String],
-                              version: () throws -> String, settings: URL?) throws -> Inheritance? {
+                              version: () throws -> String, settings: URL?,
+                              proxy: () throws -> CLILoopbackProxy) throws -> (Inheritance, CLILoopbackProxy)? {
         let inherited = try Inheritance.read(env)
         let configured = env["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
         let fromClaude = env["CLAUDECODE"] == "1" || env["CLAUDE_CODE_SESSION_ID"] != nil
@@ -96,7 +108,10 @@ extension CLILaunchRoute {
         }
         let target = marker.target
         try target.validate(home: home)
-        var statusEnv = env
+        // Only managed subscription routes get a proxy. Explicit directories and API mode
+        // returned above and retain the caller's own network environment.
+        let selectedProxy = try proxy()
+        var statusEnv = selectedProxy.cliEnvironment(env)
         statusEnv["CLAUDE_CONFIG_DIR"] = target.configuration
         let before = try target.configurationState(home: home, environment: statusEnv, settings: settings)
         let status = try readStatus(executable: executable, environment: statusEnv)
@@ -113,7 +128,7 @@ extension CLILaunchRoute {
             try route.checkDesktop(home: home, version: version)
             guard try route.matches(file: file, home: home) else { throw changed }
         }
-        return marker
+        return (marker, selectedProxy)
     }
 
     private static func readStatus(executable: String, environment: [String: String]) throws -> CLIReportedStatus {

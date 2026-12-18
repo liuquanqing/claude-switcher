@@ -24,7 +24,7 @@ enum CLIStatusReader {
                 // The default directory is meant: never inherit a routed directory from a parent shell.
                 environment.removeValue(forKey: "CLAUDE_CONFIG_DIR")
             }
-            if let proxy { environment = proxy.environment(environment, bypass: "localhost,127.0.0.1,::1") }
+            if let proxy { environment = proxy.cliEnvironment(environment) }
             environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
             environment["DISABLE_AUTOUPDATER"] = "1"
             let result = try await StatusObservations.shared.run(

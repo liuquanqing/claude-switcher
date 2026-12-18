@@ -14,9 +14,9 @@ Accounts, usage, sessions and network checks meet in one place.
 [![License](https://img.shields.io/github/license/liuquanqing/claude-switcher)](LICENSE)
 [![macOS checks](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml)
 
-[![Download macOS DMG](https://img.shields.io/badge/macOS-Download_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/ClaudeSwitcher-1.3.12-arm64.dmg)
+[![Download macOS DMG](https://img.shields.io/badge/macOS-Download_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.13/ClaudeSwitcher-1.3.13-arm64.dmg)
 
-**1.3.12 Stable** · Apple Silicon · macOS 13+
+**1.3.13 Stable** · Apple Silicon · macOS 13+
 
 [Download](#download) · [Features](#features) · [Quick start](#quick-start) · [Scope](#scope) · [中文](README.md)
 
@@ -80,13 +80,13 @@ All account details in these screenshots are fictional. See [bilingual protectio
 
 ## Download
 
-Version 1.3.12 keeps measured exit-country readings visible when an existing desktop is unmanaged, syncs fresh background guard receipts into the diagnostic strip, and auto-refreshes stale diagnostics on drawer open. See [release notes](docs/releases/1.3.12.md).
+Version 1.3.13 adds local system proxy support for managed `claude` and `claude -p` launches and automatic personal skill sharing with isolated and custom modes. See [release notes](docs/releases/1.3.13.md).
 
-**[Download Claude Switcher 1.3.12 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/ClaudeSwitcher-1.3.12-arm64.dmg)**
+**[Download Claude Switcher 1.3.13 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.13/ClaudeSwitcher-1.3.13-arm64.dmg)**
 
 For **Apple Silicon (M1 or newer) · macOS 13+**. Open the DMG and drag the app to Applications. Users on `1.3.8`, `1.3.9`, `1.3.10`, or `1.3.11` can also upgrade directly via the built-in updater.
 
-[Release notes](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.12) · [SHA256 checksums](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/SHA256SUMS) · [All releases](https://github.com/liuquanqing/claude-switcher/releases)
+[Release notes](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.13) · [SHA256 checksums](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.13/SHA256SUMS) · [All releases](https://github.com/liuquanqing/claude-switcher/releases)
 
 This release is Developer ID signed, notarized and stapled by Apple. Normal first-open and Keychain prompts may still apply. See [the installation guide](docs/INSTALL.md).
 

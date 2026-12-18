@@ -14,9 +14,9 @@
 [![License](https://img.shields.io/github/license/liuquanqing/claude-switcher)](LICENSE)
 [![macOS checks](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml/badge.svg)](https://github.com/liuquanqing/claude-switcher/actions/workflows/ci.yml)
 
-[![下载 macOS DMG](https://img.shields.io/badge/macOS-%E4%B8%8B%E8%BD%BD_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/ClaudeSwitcher-1.3.12-arm64.dmg)
+[![下载 macOS DMG](https://img.shields.io/badge/macOS-%E4%B8%8B%E8%BD%BD_DMG-C66B4E?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.13/ClaudeSwitcher-1.3.13-arm64.dmg)
 
-**1.3.12 正式版** · Apple Silicon · macOS 13+
+**1.3.13 正式版** · Apple Silicon · macOS 13+
 
 [下载](#下载) · [核心能力](#核心能力) · [快速开始](#快速开始) · [边界与验证](#边界与验证) · [English](README.en.md)
 
@@ -125,13 +125,13 @@ English
 
 ## 下载
 
-1.3.12 修复未接管桌面时出口国家格被「此桌面未验证」覆盖的显示误导，并同步新鲜守卫回执与展开抽屉自动只读诊断，消除状态滞后。详见[本版说明](docs/releases/1.3.12.md)。
+1.3.13 为普通终端和 `claude -p` 增加本机系统代理跟随，支持个人技能自动继承、独立使用和自定义共享。详见[本版说明](docs/releases/1.3.13.md)。
 
-**[下载 Claude Switcher 1.3.12 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/ClaudeSwitcher-1.3.12-arm64.dmg)**
+**[下载 Claude Switcher 1.3.13 · macOS DMG](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.13/ClaudeSwitcher-1.3.13-arm64.dmg)**
 
 适用于 **Apple Silicon（M1 及更新芯片）· macOS 13+**。打开 DMG，将应用拖入“应用程序”。已在 `1.3.8`、`1.3.9`、`1.3.10` 或 `1.3.11` 的用户可直接在应用内点击「检查更新」一键升级；启用独立守卫的旧版本请先阅读[安装说明](docs/INSTALL.md)。
 
-[版本说明](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.12) · [SHA256 校验文件](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.12/SHA256SUMS) · [所有版本](https://github.com/liuquanqing/claude-switcher/releases)
+[版本说明](https://github.com/liuquanqing/claude-switcher/releases/tag/v1.3.13) · [SHA256 校验文件](https://github.com/liuquanqing/claude-switcher/releases/download/v1.3.13/SHA256SUMS) · [所有版本](https://github.com/liuquanqing/claude-switcher/releases)
 
 > 本版使用 Developer ID 签名并通过 Apple 公证与装订，仍可能需要正常的首次打开及钥匙串授权。升级、路由脚本安装与卸载见[安装说明](docs/INSTALL.md)。
 

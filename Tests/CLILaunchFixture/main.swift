@@ -9,4 +9,10 @@ guard CommandLine.arguments.dropFirst().first == "--switcher-cli-route",
 CLILaunchRoute.run(version: {
     if env["FIXTURE_WINDOWS"] == "2" { throw SafetyError("桌面实例冲突") }
     return env["FIXTURE_VERSION"] ?? "19.9903.1"
-}, settings: URL(fileURLWithPath: home).appendingPathComponent("policy.json"))
+}, settings: URL(fileURLWithPath: home).appendingPathComponent("policy.json"), proxy: {
+    let path = URL(fileURLWithPath: home).appendingPathComponent("proxy")
+    if FileManager.default.fileExists(atPath: path.path) {
+        return try CLILoopbackProxy.system(String(contentsOf: path, encoding: .utf8))
+    }
+    return try CLILoopbackProxy(host: "127.0.0.1", port: 9876)
+})
