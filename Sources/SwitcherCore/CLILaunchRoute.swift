@@ -88,6 +88,8 @@ public enum CLILaunchRoute {
         try Inheritance(generation: UUID(), parentPID: getpid(), target: Target(binding, home: home)).environment()
     }
 
+    /// `modeRevision` holds the mode signature, not a file revision: Desktop saves UI preferences into
+    /// the same file many times an hour, and that must not stop a launch.
     struct Desktop: Codable, Equatable {
         let profile: String
         let version: String
@@ -179,7 +181,7 @@ public enum CLILaunchRoute {
         // Desktop 19 uses the local schema checked below. An upgrade must still refresh
         // the exact version stamped in a selection before the next launch.
         guard let parsed = AppVersion(observedVersion), parsed.numbers.first == 19,
-              parsed.prerelease.isEmpty, mode.scope == .subscription, let revision = mode.revision,
+              parsed.prerelease.isEmpty, mode.scope == .subscription, let modeSignature = mode.modeSignature,
               ProfileTransaction.validName(profile), let name = try CLIPrivateFile.readDocument(marker),
               String(data: name, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == profile,
               let data = try CLIPrivateFile.readDocument(config), let object = try? CLIJSON.object(data),
@@ -192,7 +194,7 @@ public enum CLILaunchRoute {
             guard target.identity.samePrincipal(as: .init(accountID: account, organizationID: object[key] as? String,
                                                           email: nil)) else { throw desktopError }
         }
-        return Desktop(profile: profile, version: observedVersion, loginRevision: digest(Data(localLogin.utf8)), modeRevision: revision)
+        return Desktop(profile: profile, version: observedVersion, loginRevision: digest(Data(localLogin.utf8)), modeRevision: modeSignature)
     }
 
     public static func contents(binding: CLIBinding, profile: String, home: URL) throws -> String {
@@ -208,8 +210,8 @@ public enum CLILaunchRoute {
 
     public static func apiContents(home: URL) throws -> String {
         let mode = DesktopModeInspector.evidence(support: support(home))
-        guard mode.scope == .api, let revision = mode.revision else { throw desktopError }
+        guard mode.scope == .api, let modeSignature = mode.modeSignature else { throw desktopError }
         return try Selection(schema: 3, generation: UUID(), scope: .api, target: nil, desktop: nil,
-                             modeRevision: revision).published(home: home)
+                             modeRevision: modeSignature).published(home: home)
     }
 }

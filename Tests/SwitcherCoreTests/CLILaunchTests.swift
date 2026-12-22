@@ -320,6 +320,52 @@ extension CLILaunchTests {
         try duringStatus(#"echo '{"env":{"ANTHROPIC_API_KEY":"dummy"}}' > "$HOME/.claude/settings.json""#)
     }
 
+    /// Claude Desktop saves UI preferences into the same file that can carry the mode, many times an hour.
+    func testDesktopPreferenceWritesKeepTheVerifiedSelection() throws {
+        let explicit = support.appendingPathComponent("Claude-3p/claude_desktop_config.json")
+        try fm.createDirectory(at: explicit.deletingLastPathComponent(), withIntermediateDirectories: true)
+        func save(_ json: String, to file: URL) throws { try Data(json.utf8).write(to: file, options: .atomic) }
+        func preferences(_ value: String) throws { try save(#"{"preferences":{"sidebarMode":"\#(value)"}}"#, to: mode) }
+        // With and without the explicit mode file that only some installations have.
+        for hasExplicitMode in [false, true] {
+            if hasExplicitMode { try save(#"{"deploymentMode":"1p"}"#, to: explicit) }
+            try preferences("chat")
+            let original = try publish(b)
+            for value in ["code", "chat"] {
+                try preferences(value)
+                try run(["-p", "request"]).launched(b.directory.path)
+            }
+            XCTAssertEqual(try publish(b), original, "A preference write is not a new selection.")
+            try save(#"echo '{"preferences":{"sidebarMode":"late"}}' > "$HOME/Library/Application Support/Claude/claude_desktop_config.json""#,
+                     to: home.appendingPathComponent("mutate"))
+            try run(["-p", "request"], ["MUTATE": "1"]).launched(b.directory.path)
+        }
+
+        for changed in [#"{"deploymentMode":"3p"}"#, #"{"deploymentMode":null}"#, "not json"] {
+            for file in [mode, explicit] {
+                let saved = try Data(contentsOf: file)
+                try save(changed, to: file)
+                try run(["-p", "request"]).denied()
+                try saved.write(to: file, options: .atomic)
+                try run().launched(b.directory.path)
+            }
+        }
+        for file in [mode, explicit] {
+            let saved = try Data(contentsOf: file)
+            try fm.removeItem(at: file)
+            try run(["-p", "request"]).denied()
+            try saved.write(to: file)
+        }
+        // Both files agreeing on API is a different scope, never a preference write.
+        for file in [mode, explicit] { try save(#"{"deploymentMode":"3p"}"#, to: file) }
+        try run(["-p", "request"]).denied()
+        try CLIPrivateFile.write(Data(CLILaunchRoute.apiContents(home: home).utf8), to: route)
+        try save(#"{"deploymentMode":"3p","preferences":{"sidebarMode":"code"}}"#, to: mode)
+        try run().launched("native")
+        for file in [mode, explicit] { try save(#"{"deploymentMode":"1p"}"#, to: file) }
+        try run(["-p", "request"]).denied()
+    }
+
     func testT1WaitBoundaryAndLateCompletion() throws {
         try run([], ["DELAY": "1"]).launched("native")
         try run([], ["DELAY": "4.45"]).launched("native")

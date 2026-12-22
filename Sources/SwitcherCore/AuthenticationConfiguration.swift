@@ -213,8 +213,12 @@ public struct DesktopModeEvidence: Equatable, Sendable {
     public let scope: DesktopProtectionScope
     public let revision: String?
     public let subscriptionModeMarker: String?
-    public init(scope: DesktopProtectionScope, revision: String?, subscriptionModeMarker: String? = nil) {
+    /// Which mode files exist and the mode each selects. Preferences saved beside them do not count.
+    public let modeSignature: String?
+    public init(scope: DesktopProtectionScope, revision: String?, subscriptionModeMarker: String? = nil,
+                modeSignature: String? = nil) {
         self.scope = scope; self.revision = revision; self.subscriptionModeMarker = subscriptionModeMarker
+        self.modeSignature = modeSignature
     }
 }
 
@@ -242,6 +246,7 @@ public enum DesktopModeInspector {
     public static func evidence(support: URL) -> DesktopModeEvidence {
         var documents: [Data] = [], generations = Data()
         var primaryHasNoMode = false, subscriptionMarker: String?
+        var modes: [String] = []
         for root in ["Claude", "Claude-3p"] {
             let path = support.appendingPathComponent(root + "/claude_desktop_config.json")
             do {
@@ -261,6 +266,7 @@ public enum DesktopModeInspector {
                     return .init(scope: .unknown, revision: nil)
                 }
                 documents.append(data)
+                modes.append(root + "=" + classify([data]).rawValue)
                 var fileGeneration = Data((root + ":" + generation(after) + ":").utf8)
                 fileGeneration.append(contentsOf: SHA256.hash(data: data))
                 generations.append(fileGeneration)
@@ -273,6 +279,7 @@ public enum DesktopModeInspector {
             }
             catch let e as CocoaError where e.code == .fileReadNoSuchFile || e.code == .fileNoSuchFile {
                 generations.append(Data((root + ":absent;").utf8))
+                modes.append(root + "=absent")
             }
             catch { return .init(scope: .unknown, revision: nil) }
         }
@@ -282,6 +289,7 @@ public enum DesktopModeInspector {
         // revoking consent. Keep the complete generation of the explicit 1p
         // marker, including inode and timestamps, to detect an API round trip.
         return .init(scope: scope, revision: revision,
-                     subscriptionModeMarker: scope == .subscription && primaryHasNoMode ? subscriptionMarker : nil)
+                     subscriptionModeMarker: scope == .subscription && primaryHasNoMode ? subscriptionMarker : nil,
+                     modeSignature: scope == .unknown ? nil : modes.joined(separator: ";"))
     }
 }

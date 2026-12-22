@@ -94,7 +94,7 @@ extension CLILaunchRoute {
             let selected = try Selection.read(file)
             if selected.scope == .api {
                 let mode = DesktopModeInspector.evidence(support: support(home))
-                guard mode.scope == .api, mode.revision == selected.modeRevision, selected.target == nil,
+                guard mode.scope == .api, mode.modeSignature == selected.modeRevision, selected.target == nil,
                       selected.desktop == nil, try selected.matches(file: file, home: home) else { throw changed }
                 return nil
             }
