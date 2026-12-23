@@ -41,13 +41,33 @@ public struct NetworkObservation: Codable, Equatable {
     public var partialCountry: String?
     public var proxyStatusUnconfirmed: Bool?
     public var tunStatusUnconfirmed: Bool?
+    public var cloudflareChallenge: Bool
     public init(proxyConnected: Bool, tunOnline: Bool, country: String?, routesDisagree: Bool = false,
-                partialCountry: String? = nil, proxyStatusUnconfirmed: Bool? = nil, tunStatusUnconfirmed: Bool? = nil) {
+                partialCountry: String? = nil, proxyStatusUnconfirmed: Bool? = nil, tunStatusUnconfirmed: Bool? = nil,
+                cloudflareChallenge: Bool = false) {
         self.proxyConnected = proxyConnected; self.tunOnline = tunOnline; self.country = country
         self.routesDisagree = routesDisagree
         self.partialCountry = partialCountry
         self.proxyStatusUnconfirmed = proxyStatusUnconfirmed
         self.tunStatusUnconfirmed = tunStatusUnconfirmed
+        self.cloudflareChallenge = cloudflareChallenge
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case proxyConnected, tunOnline, country, routesDisagree, partialCountry
+        case proxyStatusUnconfirmed, tunStatusUnconfirmed, cloudflareChallenge
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        proxyConnected = try c.decode(Bool.self, forKey: .proxyConnected)
+        tunOnline = try c.decode(Bool.self, forKey: .tunOnline)
+        country = try c.decodeIfPresent(String.self, forKey: .country)
+        routesDisagree = try c.decodeIfPresent(Bool.self, forKey: .routesDisagree) ?? false
+        partialCountry = try c.decodeIfPresent(String.self, forKey: .partialCountry)
+        proxyStatusUnconfirmed = try c.decodeIfPresent(Bool.self, forKey: .proxyStatusUnconfirmed)
+        tunStatusUnconfirmed = try c.decodeIfPresent(Bool.self, forKey: .tunStatusUnconfirmed)
+        cloudflareChallenge = try c.decodeIfPresent(Bool.self, forKey: .cloudflareChallenge) ?? false
     }
 
     public static func sharedCountry(_ countries: [String?]) -> String? {
@@ -77,7 +97,7 @@ public struct NetworkObservation: Codable, Equatable {
 public enum SafetyReason: String, Codable, Sendable {
     case allowed, disabled, invalidConfig, proxyDisconnected, tunMissing, countryUnknown, countryMismatch
     case guardUnavailable, staleReceipt, terminationFailed, linkUnknown
-    case routesDisagree
+    case routesDisagree, cloudflareChallenge
     case unsupportedMode
 }
 
@@ -85,7 +105,7 @@ public struct SafetyDecision: Codable, Equatable, Sendable {
     public var reason: SafetyReason
     public var expectedCountry: String?
     public var observedCountry: String?
-    public var allowed: Bool { reason == .allowed }
+    public var allowed: Bool { reason == .allowed || reason == .cloudflareChallenge }
     public init(_ reason: SafetyReason, expected: String? = nil, observed: String? = nil) {
         self.reason = reason; self.expectedCountry = expected; self.observedCountry = observed
     }
@@ -103,6 +123,7 @@ public struct SafetyDecision: Codable, Equatable, Sendable {
         case .staleReceipt: return "守卫回执缺失或已过期，不能确认后台保护在线。"
         case .terminationFailed: return "网络检查失败，但未能关闭 Claude，请立即手动退出。"
         case .routesDisagree: return "Claude 各域名的出口国家不一致，已阻止打开。"
+        case .cloudflareChallenge: return "Claude.ai 人机校验未完成，已保留当前网络判断。"
         case .unsupportedMode: return "桌面配置为 API 或模式未确认；订阅保护入口不会接管该模式。"
         }
     }
@@ -120,6 +141,9 @@ public enum SafetyPolicy {
         }
         if let country, country != config.expectedCountry {
             return SafetyDecision(.countryMismatch, expected: config.expectedCountry, observed: country)
+        }
+        if network.cloudflareChallenge {
+            return SafetyDecision(.cloudflareChallenge, expected: config.expectedCountry, observed: country)
         }
         if network.proxyStatusUnconfirmed == true || network.tunStatusUnconfirmed == true {
             return SafetyDecision(.linkUnknown)

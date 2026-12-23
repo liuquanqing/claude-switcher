@@ -18,6 +18,32 @@ final class NetworkProbeTests: XCTestCase {
         XCTAssertNil(NetworkProbe.parseMacPacketProxy("MacPacket 123 user TCP 127.0.0.1:1082"))
     }
 
+    func testCloudflareChallengeIsSeparateFromUnknownExitAndDoesNotBlock() async {
+        let (probe, _) = fixture([.cloudflareChallenge, .cloudflareChallenge, .cloudflareChallenge])
+        let observation = await probe.observe(mode: .shadowrocket)
+        let decision = SafetyPolicy.evaluate(config, observation)
+        XCTAssertTrue(observation.cloudflareChallenge)
+        XCTAssertEqual(decision.reason, .cloudflareChallenge)
+        XCTAssertTrue(decision.allowed)
+    }
+
+    func testCloudflareChallengeWithKnownMatchingCountryKeepsTheCountry() async {
+        let (probe, _) = fixture([.country("SG"), .cloudflareChallenge, .cloudflareChallenge])
+        let observation = await probe.observe(mode: .shadowrocket)
+        let decision = SafetyPolicy.evaluate(config, observation)
+        XCTAssertTrue(observation.cloudflareChallenge)
+        XCTAssertEqual(observation.partialCountry, "SG")
+        XCTAssertEqual(decision.reason, .cloudflareChallenge)
+        XCTAssertTrue(decision.allowed)
+    }
+
+    func testCloudflareHeaderIsClassifiedSeparatelyFromExitUnknown() {
+        let response = HTTPURLResponse(url: URL(string: "https://claude.ai/cdn-cgi/trace")!,
+                                       statusCode: 403, httpVersion: nil,
+                                       headerFields: ["cf-mitigated": "challenge"])!
+        XCTAssertEqual(NetworkProbe.classifyTraceResponse(response, data: Data()), .cloudflareChallenge)
+    }
+
     private actor Calls {
         struct Entry {
             let endpoint: String

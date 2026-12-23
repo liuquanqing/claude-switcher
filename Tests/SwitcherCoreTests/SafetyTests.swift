@@ -22,6 +22,23 @@ final class SafetyTests: XCTestCase {
         ] { XCTAssertEqual(SafetyPolicy.evaluate(config, observation).reason, reason) }
         XCTAssertEqual(SafetyPolicy.evaluate(SafetyConfig(), good).reason, .disabled)
     }
+
+    func testCloudflareChallengeIsNonBlockingButExplicit() {
+        let observation = NetworkObservation(proxyConnected: true, tunOnline: true, country: nil,
+                                             cloudflareChallenge: true)
+        let decision = SafetyPolicy.evaluate(config, observation)
+        XCTAssertEqual(decision.reason, .cloudflareChallenge)
+        XCTAssertTrue(decision.allowed)
+        XCTAssertTrue(decision.message.contains("Claude.ai"))
+    }
+
+    func testCloudflareChallengeDoesNotStopManagedDesktop() async {
+        let observation = NetworkObservation(proxyConnected: true, tunOnline: true, country: nil,
+                                             cloudflareChallenge: true)
+        let receipt = await GuardEngine.tick(config: config, network: observation, stop: { "closed" })
+        XCTAssertEqual(receipt.decision.reason, .cloudflareChallenge)
+        XCTAssertEqual(receipt.termination, "not_needed")
+    }
     func testTraceCannotUseErrorPagesDuplicatesOrInvalidValues() {
         XCTAssertEqual(NetworkObservation.countryFromTrace("ip=203.0.113.1\nloc=SG\n", httpStatus: 200), "SG")
         for (text, code) in [("loc=SG", 403), ("loc=SG\nloc=JP", 200), ("loc=", 200), ("loc=sg", 200), ("loc=XX", 200), ("<html>error</html>", 200)] {

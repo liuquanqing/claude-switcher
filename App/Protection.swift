@@ -330,6 +330,7 @@ final class ProtectionController: ObservableObject {
 
     private static func effectiveDecision(for receipt: GuardReceipt, config: SafetyConfig) -> SafetyDecision {
         if receipt.termination == "failed" { return SafetyDecision(.terminationFailed) }
+        if receipt.decision.reason == .cloudflareChallenge { return receipt.decision }
         guard receipt.decision.allowed else { return receipt.decision }
         guard receipt.decision.expectedCountry == config.expectedCountry,
               let observed = receipt.decision.observedCountry, !observed.isEmpty else {
@@ -355,7 +356,9 @@ final class ProtectionController: ObservableObject {
         if decision.allowed {
             guard !hasUnsavedChanges else { return }
             if let existing = lastCheckReport, existing.checkedAt >= receipt.checkedAt { return }
-            let observation = NetworkObservation(proxyConnected: true, tunOnline: true, country: config.expectedCountry)
+            let observation = NetworkObservation(proxyConnected: true, tunOnline: true,
+                                                 country: decision.observedCountry,
+                                                 cloudflareChallenge: decision.reason == .cloudflareChallenge)
             publishReport(ManualNetworkCheck(checkedAt: receipt.checkedAt, targetCountry: config.expectedCountry,
                                              observation: observation, decision: decision,
                                              validationMessage: nil, origin: .guardReceipt,

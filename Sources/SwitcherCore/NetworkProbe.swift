@@ -20,7 +20,7 @@ public struct NetworkProbe {
                                         "https://api.anthropic.com/cdn-cgi/trace",
                                         "https://claude.com/cdn-cgi/trace"]
     enum TraceResult: Equatable, Sendable {
-        case country(String), timedOut, unavailable
+        case country(String), timedOut, unavailable, cloudflareChallenge
 
         var country: String? {
             if case .country(let value) = self { return value }
@@ -105,14 +105,15 @@ public struct NetworkProbe {
         return (vpn, tun)
     }
 
-    private static func observation(link: Link, countries: [String?]) -> NetworkObservation {
+    private static func observation(link: Link, countries: [String?], cloudflareChallenge: Bool = false) -> NetworkObservation {
         let known = Set(countries.compactMap { $0 })
         let complete = NetworkObservation.sharedCountry(countries)
         return NetworkObservation(proxyConnected: link.proxyConnected == true, tunOnline: link.tunOnline == true,
                                   country: complete, routesDisagree: known.count > 1,
                                   partialCountry: complete == nil && known.count == 1 ? known.first : nil,
                                   proxyStatusUnconfirmed: link.proxyConnected == nil ? true : nil,
-                                  tunStatusUnconfirmed: link.tunOnline == nil ? true : nil)
+                                  tunStatusUnconfirmed: link.tunOnline == nil ? true : nil,
+                                  cloudflareChallenge: cloudflareChallenge)
     }
 
     private static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval,
@@ -134,15 +135,22 @@ public struct NetworkProbe {
         guard let url = URL(string: endpoint) else { return .unavailable }
         do {
             let (data, response) = try await session.data(from: url)
-            guard let http = response as? HTTPURLResponse,
-                  let country = NetworkObservation.countryFromTrace(String(decoding: data, as: UTF8.self),
-                                                                     httpStatus: http.statusCode) else { return .unavailable }
-            return .country(country)
+            guard let http = response as? HTTPURLResponse else { return .unavailable }
+            return classifyTraceResponse(http, data: data)
         } catch let error as URLError where error.code == .timedOut {
             return .timedOut
         } catch {
             return .unavailable
         }
+    }
+
+    static func classifyTraceResponse(_ response: HTTPURLResponse, data: Data) -> TraceResult {
+        if response.value(forHTTPHeaderField: "cf-mitigated")?.lowercased() == "challenge" {
+            return .cloudflareChallenge
+        }
+        guard let country = NetworkObservation.countryFromTrace(String(decoding: data, as: UTF8.self),
+                                                                 httpStatus: response.statusCode) else { return .unavailable }
+        return .country(country)
     }
 
     public func observe(mode: ProxyMode, retrySingleTimeoutFor expectedCountry: String? = nil) async -> NetworkObservation {
@@ -176,6 +184,7 @@ public struct NetworkProbe {
             let outcome = retry.country ?? (retry == .timedOut ? "timeout" : "unconfirmed")
             Self.log.notice("Retested timed-out Claude route: \(host, privacy: .public); result: \(outcome, privacy: .public)")
         }
-        return Self.observation(link: link, countries: results.map { $0.1.country })
+        return Self.observation(link: link, countries: results.map { $0.1.country },
+                                cloudflareChallenge: results.contains { $0.1 == .cloudflareChallenge })
     }
 }

@@ -164,6 +164,10 @@ struct TerminalProtectionCard: View {
             return NetworkItem(title: t("protection.exitCountry"), value: t("protection.routesDisagree"), status: .failed,
                                help: t("protection.routesHelp"))
         }
+        if observation.cloudflareChallenge {
+            return NetworkItem(title: t("protection.exitCountry"), value: t("protection.cloudflareChallenge"),
+                               status: .unknown, help: t("protection.cloudflareChallengeHelp"))
+        }
         let measuredMismatch = report.decision.reason == .countryMismatch ? report.decision.observedCountry : nil
         guard let country = observation.country ?? measuredMismatch, !country.isEmpty else {
             // A missing country can't tell whether the request was skipped or ran and was then discarded,
@@ -192,6 +196,7 @@ struct TerminalProtectionCard: View {
                 "observed": decision.observedCountry ?? t("common.unknown"),
                 "expected": decision.expectedCountry ?? t("common.unknown")
             ])
+        case .cloudflareChallenge: return t("protection.cloudflareChallengeHelp")
         default:
             return t("protection.failedPrefix", arguments: ["message": AppLocalization.decision(decision, language: language)])
         }
@@ -500,7 +505,7 @@ struct TerminalProtectionCard: View {
 
     private var protectedDesktop: Bool {
         controller.desktopScope == .subscription && controller.desktopManaged &&
-            controller.guardOnline && controller.lastDecision.allowed && store.claudeRunning
+            controller.guardOnline && controller.lastDecision.allowed && controller.lastDecision.reason != .cloudflareChallenge && store.claudeRunning
     }
     private var desktopPendingTakeover: Bool {
         controller.desktopScope == .subscription && controller.guardOnline && controller.lastDecision.allowed &&
@@ -512,6 +517,7 @@ struct TerminalProtectionCard: View {
     private var statusColor: Color {
         if controller.working || !controller.enabled { return .sub }
         if !controller.guardOnline { return .warn }
+        if controller.lastDecision.reason == .cloudflareChallenge { return .warn }
         if controller.lastDecision.reason == .terminationFailed { return .bad }
         if controller.desktopScope == .api || controller.desktopScope == .unknown { return .sub }
         if desktopPendingTakeover { return .warn }
@@ -533,6 +539,7 @@ struct TerminalProtectionCard: View {
         }
         if !controller.enabled { return t("protection.disabled") }
         if !controller.guardOnline { return t("protection.unconfirmedStatus") }
+        if controller.lastDecision.reason == .cloudflareChallenge { return t("protection.cloudflareChallengeTitle") }
         if controller.lastDecision.reason == .terminationFailed { return t("protection.terminationFailed") }
         if controller.desktopScope == .unknown { return t("protection.scopeUnknown") }
         if desktopPendingTakeover { return t("protection.unmanaged") }
