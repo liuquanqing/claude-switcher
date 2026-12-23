@@ -38,6 +38,15 @@ final class NetworkProbeTests: XCTestCase {
         XCTAssertTrue(decision.allowed)
     }
 
+    func testCloudflareChallengeCannotBypassUnconfirmedLink() async {
+        let (probe, _) = fixture([.cloudflareChallenge, .cloudflareChallenge, .cloudflareChallenge],
+                                 links: [online, (nil, true)])
+        let observation = await probe.observe(mode: .shadowrocket)
+        let decision = SafetyPolicy.evaluate(config, observation)
+        XCTAssertEqual(decision.reason, .linkUnknown)
+        XCTAssertFalse(decision.allowed)
+    }
+
     func testCloudflareHeaderIsClassifiedSeparatelyFromExitUnknown() {
         let response = HTTPURLResponse(url: URL(string: "https://claude.ai/cdn-cgi/trace")!,
                                        statusCode: 403, httpVersion: nil,
@@ -80,6 +89,145 @@ final class NetworkProbeTests: XCTestCase {
         XCTAssertEqual(unconfirmedReceipt.decision.reason, .linkUnknown)
         XCTAssertEqual(unconfirmedReceipt.termination, "not_needed")
         XCTAssertEqual(stops, 0)
+    }
+
+    func testGuardTickPolicySkipsExternalProbeWithin20sWithoutForgingCheckedAt() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let cfg = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket, generation: "gen-1")
+        let full = GuardReceipt(checkedAt: t0, config: cfg,
+                                decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"),
+                                termination: "not_needed", desktopScope: .subscription, desktopManaged: true,
+                                heartbeatAt: t0, probeSequence: 1, fullVerifiedAt: t0)
+        // 10s later with same generation and online link -> skip external probe, preserve checkedAt.
+        let t10 = t0.addingTimeInterval(10)
+        XCTAssertTrue(GuardTickPolicy.shouldSkipExternalProbe(previous: full, config: cfg, proxyConnected: true, tunOnline: true, now: t10))
+        let beat = GuardTickPolicy.heartbeatReceipt(from: full, now: t10, desktopScope: .subscription, desktopManaged: true, sequence: 2)
+        XCTAssertEqual(beat.checkedAt, t0, "heartbeat must never forge checkedAt")
+        XCTAssertEqual(beat.heartbeatAt, t10)
+        XCTAssertEqual(beat.fullVerifiedAt, t0)
+        XCTAssertEqual(beat.probeSequence, 2)
+        XCTAssertTrue(beat.isFresh(for: cfg, now: t10))
+
+        // At 20s -> must run full external probe again.
+        XCTAssertFalse(GuardTickPolicy.shouldSkipExternalProbe(previous: beat, config: cfg, proxyConnected: true, tunOnline: true, now: t0.addingTimeInterval(20)))
+        // Different config generation -> never skip.
+        let cfg2 = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket, generation: "gen-2")
+        XCTAssertFalse(GuardTickPolicy.shouldSkipExternalProbe(previous: full, config: cfg2, proxyConnected: true, tunOnline: true, now: t10))
+        XCTAssertFalse(full.isFresh(for: cfg2, now: t10))
+        // Link dropped or unconfirmed -> never skip.
+        XCTAssertFalse(GuardTickPolicy.shouldSkipExternalProbe(previous: full, config: cfg, proxyConnected: false, tunOnline: true, now: t10))
+        XCTAssertFalse(GuardTickPolicy.shouldSkipExternalProbe(previous: full, config: cfg, proxyConnected: nil, tunOnline: true, now: t10))
+        // Future clock skew -> rejected.
+        XCTAssertFalse(GuardTickPolicy.shouldSkipExternalProbe(previous: full, config: cfg, proxyConnected: true, tunOnline: true, now: t0.addingTimeInterval(-1)))
+    }
+
+    func testRuntimeGraceAppliesOnlyOnceForTwoOfThreeTransientMissAndNeverBecomesAllowed() {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let cfg = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket, generation: "gen-1")
+        let full = GuardReceipt(checkedAt: t0, config: cfg,
+                                decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"),
+                                termination: "not_needed", desktopScope: .subscription, desktopManaged: true,
+                                heartbeatAt: t0, probeSequence: 1, fullVerifiedAt: t0)
+        let twoOfThree = GuardProbeOutcome(
+            observation: NetworkObservation(proxyConnected: true, tunOnline: true, country: nil, partialCountry: "SG"),
+            confirmedEndpoints: [NetworkProbe.traceEndpoints[0], NetworkProbe.traceEndpoints[2]],
+            timedOutEndpoints: [NetworkProbe.traceEndpoints[1]],
+            unavailableEndpoints: []
+        )
+        let rawMiss = GuardReceipt(checkedAt: t0.addingTimeInterval(20), config: cfg,
+                                   decision: SafetyDecision(.countryUnknown), termination: "not_needed",
+                                   desktopScope: .subscription, desktopManaged: true)
+        let grace = GuardTickPolicy.annotateReceipt(rawMiss, previous: full, outcome: twoOfThree, sequence: 2, now: t0.addingTimeInterval(20))
+        XCTAssertEqual(grace.runtimeGrace, true)
+        XCTAssertEqual(grace.decision.reason, .countryUnknown, "grace receipt must never forge .allowed")
+        XCTAssertFalse(grace.decision.allowed)
+        XCTAssertFalse(grace.hasConfirmedAllowedProof(for: cfg, now: t0.addingTimeInterval(20)))
+        XCTAssertEqual(grace.graceFailedEndpoints, [NetworkProbe.traceEndpoints[1]])
+        // LaunchGate MUST reject a runtime-grace receipt even when a live observation passes.
+        let goodObs = NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
+        XCTAssertEqual(LaunchGate.evaluate(config: cfg, registered: true, receipt: grace, network: goodObs, now: t0.addingTimeInterval(20)).reason, .countryUnknown)
+
+        // Second consecutive miss MUST drop grace immediately (no consecutive grace).
+        let second = GuardTickPolicy.annotateReceipt(rawMiss, previous: grace, outcome: twoOfThree, sequence: 3, now: t0.addingTimeInterval(30))
+        XCTAssertNil(second.runtimeGrace)
+        XCTAssertEqual(second.decision.reason, .countryUnknown)
+
+        // Permanent unavailable error (e.g., DNS/TLS) NEVER qualifies for grace.
+        let permErr = GuardProbeOutcome(
+            observation: NetworkObservation(proxyConnected: true, tunOnline: true, country: nil, partialCountry: "SG"),
+            confirmedEndpoints: [NetworkProbe.traceEndpoints[0], NetworkProbe.traceEndpoints[2]],
+            timedOutEndpoints: [],
+            unavailableEndpoints: [NetworkProbe.traceEndpoints[1]]
+        )
+        let noGracePerm = GuardTickPolicy.annotateReceipt(rawMiss, previous: full, outcome: permErr, sequence: 2, now: t0.addingTimeInterval(20))
+        XCTAssertNil(noGracePerm.runtimeGrace)
+
+        // Two routes failing (only 1/3 confirmed) NEVER qualifies for grace.
+        let oneOfThree = GuardProbeOutcome(
+            observation: NetworkObservation(proxyConnected: true, tunOnline: true, country: nil, partialCountry: "SG"),
+            confirmedEndpoints: [NetworkProbe.traceEndpoints[0]],
+            timedOutEndpoints: [NetworkProbe.traceEndpoints[1], NetworkProbe.traceEndpoints[2]],
+            unavailableEndpoints: []
+        )
+        let noGraceOne = GuardTickPolicy.annotateReceipt(rawMiss, previous: full, outcome: oneOfThree, sequence: 2, now: t0.addingTimeInterval(20))
+        XCTAssertNil(noGraceOne.runtimeGrace)
+
+        // Last full proof older than 60s NEVER qualifies for grace.
+        let noGraceStale = GuardTickPolicy.annotateReceipt(rawMiss, previous: full, outcome: twoOfThree, sequence: 2, now: t0.addingTimeInterval(61))
+        XCTAssertNil(noGraceStale.runtimeGrace)
+    }
+
+    func testGuardLockSerializesConcurrentWritersAndRejectsOverlappingExecution() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cs-lock-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let files = SafetyFiles(directory: dir)
+        let started = expectation(description: "holder acquired lock")
+        let holder = Task { () -> String? in
+            try await files.withGuardLock(timeout: 2) {
+                started.fulfill()
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                return "first"
+            }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        // A contending lock with short timeout fails cleanly while held.
+        let contended = try await files.withGuardLock(timeout: 0.1) { "second" }
+        XCTAssertNil(contended)
+        let first = try await holder.value
+        XCTAssertEqual(first, "first")
+        // Once released, lock can be acquired again immediately.
+        let after = try await files.withGuardLock(timeout: 1) { "third" }
+        XCTAssertEqual(after, "third")
+    }
+
+    func testLocalCommandTimeoutTerminatesChildAndThrows() {
+        let start = Date()
+        XCTAssertThrowsError(try LocalCommand.run("/bin/sleep", ["5"], timeout: 0.2))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0, "timed-out child must be terminated promptly")
+    }
+
+    func testGuardServiceEnableAndDisableMintDistinctGenerations() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cs-gen-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let helper = dir.appendingPathComponent("ClaudeGuard")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        let files = SafetyFiles(directory: dir.appendingPathComponent("state"))
+        let service = GuardService(files: files, helper: helper, launchAgents: dir.appendingPathComponent("LaunchAgents"),
+                                   legacyPlist: dir.appendingPathComponent("missing.plist"),
+                                   command: { _, args in (args.first == "print" ? 1 : 0, "") })
+        let first = try service.enable(SafetyConfig(enabled: true, expectedCountry: "SG"))
+        XCTAssertNotNil(first.generation)
+        let receipt = GuardReceipt(checkedAt: Date(), config: first,
+                                   decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"))
+        XCTAssertTrue(receipt.isFresh(for: first))
+        try service.disable()
+        let disabled = try files.loadConfig()
+        XCTAssertNotEqual(disabled.generation, first.generation)
+        let reenabled = try service.enable(SafetyConfig(enabled: true, expectedCountry: "SG"))
+        XCTAssertNotEqual(reenabled.generation, first.generation)
+        XCTAssertFalse(receipt.isFresh(for: reenabled), "old receipt must be rejected after disable/re-enable")
     }
 
     private actor Calls {

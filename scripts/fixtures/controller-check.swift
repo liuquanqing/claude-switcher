@@ -245,11 +245,15 @@ actor FixtureGuardWorker: GuardWorking {
   let files = SafetyFiles(directory: root.appendingPathComponent("state"))
   let config = SafetyConfig(enabled: true)
   let takeoverTime = Date()
-  var takeoverReceipt = GuardReceipt(checkedAt: takeoverTime, config: config, decision: SafetyDecision(.allowed))
+  var takeoverReceipt = GuardReceipt(checkedAt: takeoverTime, config: config,
+                                     decision: SafetyDecision(.allowed, expected: "SG", observed: "SG"))
   func canEnroll() -> Bool {
     ProtectionController.canProtectDesktop(receipt: takeoverReceipt, config: config, now: takeoverTime)
   }
   require(canEnroll(), "a fresh allowed subscription check permits explicit desktop protection")
+  takeoverReceipt.runtimeGrace = true
+  require(!canEnroll(), "runtime grace receipt cannot permit explicit desktop protection")
+  takeoverReceipt.runtimeGrace = nil
   takeoverReceipt.desktopScope = .api
   require(!canEnroll(), "API desktop cannot be enrolled")
   takeoverReceipt.desktopScope = .subscription

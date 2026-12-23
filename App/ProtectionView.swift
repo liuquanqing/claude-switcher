@@ -503,13 +503,16 @@ struct TerminalProtectionCard: View {
         }
     }
 
+    private var steadyGuardDisplay: Bool {
+        controller.lastDecision.allowed || (controller.guardOnline && controller.guardInRuntimeGrace)
+    }
     private var protectedDesktop: Bool {
         controller.desktopScope == .subscription && controller.desktopManaged &&
-            controller.guardOnline && controller.lastDecision.allowed && controller.lastDecision.reason != .cloudflareChallenge && store.claudeRunning
+            controller.guardOnline && steadyGuardDisplay && controller.lastDecision.reason != .cloudflareChallenge && store.claudeRunning
     }
     private var desktopPendingTakeover: Bool {
         controller.desktopScope == .subscription && controller.guardOnline && controller.lastDecision.allowed &&
-            store.claudeRunning && !controller.desktopManaged
+            !controller.guardInRuntimeGrace && store.claudeRunning && !controller.desktopManaged
     }
     private var offerDesktopProtection: Bool {
         desktopPendingTakeover && controller.enabled && !controller.working
@@ -522,7 +525,7 @@ struct TerminalProtectionCard: View {
         if controller.desktopScope == .api || controller.desktopScope == .unknown { return .sub }
         if desktopPendingTakeover { return .warn }
         if protectedDesktop { return .good }
-        if !store.claudeRunning && controller.lastDecision.allowed { return .good }
+        if !store.claudeRunning && steadyGuardDisplay { return .good }
         return .warn
     }
     /// Titles describe the guard against the desktop only. "Protected" always names the desktop, so it
@@ -543,7 +546,7 @@ struct TerminalProtectionCard: View {
         if controller.lastDecision.reason == .terminationFailed { return t("protection.terminationFailed") }
         if controller.desktopScope == .unknown { return t("protection.scopeUnknown") }
         if desktopPendingTakeover { return t("protection.unmanaged") }
-        if !controller.lastDecision.allowed { return t("protection.blocked") }
+        if !steadyGuardDisplay { return t("protection.blocked") }
         if !store.claudeRunning { return t("protection.ready") }
         if protectedDesktop { return t("protection.active") }
         return t("protection.unconfirmedStatus")
@@ -561,7 +564,7 @@ struct TerminalProtectionCard: View {
         case .unknown: return t("protection.unconfirmedNotProtected")
         case .subscription: break
         }
-        if !controller.lastDecision.allowed { return target }
+        if !steadyGuardDisplay { return target }
         if !store.claudeRunning { return target + " · " + t("desktop.stopped") }
         return target
     }
@@ -570,7 +573,7 @@ struct TerminalProtectionCard: View {
         if controller.working { return "arrow.triangle.2.circlepath" }
         if !controller.enabled { return "shield" }
         if !controller.guardOnline { return "exclamationmark.triangle.fill" }
-        if controller.desktopScope == .unknown || desktopPendingTakeover || !controller.lastDecision.allowed {
+        if controller.desktopScope == .unknown || desktopPendingTakeover || !steadyGuardDisplay {
             return "shield.lefthalf.filled"
         }
         return protectedDesktop ? "checkmark.shield.fill" : "shield"

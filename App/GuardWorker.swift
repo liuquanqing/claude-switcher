@@ -29,10 +29,14 @@ actor GuardWorker: GuardWorking {
         let files = service.files
         var expected = try config.validated(); expected.enabled = true
         let startedAt = Date()
-        if (try? files.loadConfig()) == expected, service.registeredHelper?.standardizedFileURL == helper.standardizedFileURL {
+        if let existing = try? files.loadConfig(), existing.samePolicy(as: expected),
+           service.registeredHelper?.standardizedFileURL == helper.standardizedFileURL {
+            expected = existing
             if !forceCheck, let receipt = files.loadReceipt(), receipt.isFresh(for: expected), receipt.supportsUnchangedModeMarker == true { return }
             try service.requestCheck()
-        } else { try service.enable(expected) }
+        } else {
+            expected = try service.enable(expected)
+        }
         try await GuardStartup.wait(config: expected, startedAt: startedAt,
             receipt: { files.loadReceipt() }, stillEnabled: { (try? files.loadConfig()) == expected })
     }

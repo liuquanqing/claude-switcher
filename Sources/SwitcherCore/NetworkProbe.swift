@@ -1,18 +1,83 @@
 import Foundation
 import CFNetwork
+import Darwin
 import OSLog
 
 public enum LocalCommand {
+    private final class CapturedBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<Data, Error> = .success(Data())
+        func set(_ value: Result<Data, Error>) { lock.lock(); result = value; lock.unlock() }
+        func get() -> Result<Data, Error> { lock.lock(); defer { lock.unlock() }; return result }
+    }
+
     public static func run(_ executable: String, _ arguments: [String]) throws -> (Int32, String) {
+        try run(executable, arguments, timeout: 4.0)
+    }
+
+    public static func run(_ executable: String, _ arguments: [String], timeout: TimeInterval) throws -> (Int32, String) {
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
         try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        let readHandle = output.fileHandleForReading
+        let writeHandle = output.fileHandleForWriting
+        // Close parent's copy of write end so EOF arrives promptly when the child exits.
+        try? writeHandle.close()
+        let reader = DispatchQueue(label: "dev.claudeswitcher.local-command")
+        let readDone = DispatchSemaphore(value: 0)
+        let buffer = CapturedBuffer()
+        reader.async {
+            do {
+                let data = try readHandle.readToEnd() ?? Data()
+                buffer.set(.success(data))
+            } catch {
+                buffer.set(.failure(error))
+            }
+            try? readHandle.close()
+            readDone.signal()
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            if done.wait(timeout: .now() + 0.3) == .timedOut, process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 1.0)
+            }
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 0.5)
+            }
+            try? readHandle.close()
+            if readDone.wait(timeout: .now() + 1.0) == .timedOut {
+                throw SafetyError("本地命令超时且输出回收超时：\(executable)")
+            }
+            throw SafetyError("本地命令超时：\(executable)")
+        }
+        guard readDone.wait(timeout: .now() + 1.0) == .success else {
+            try? readHandle.close()
+            throw SafetyError("本地命令输出读取超时：\(executable)")
+        }
+        let data = try buffer.get().get()
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}
+
+public struct GuardProbeOutcome: Equatable, Sendable {
+    public let observation: NetworkObservation
+    public let confirmedEndpoints: [String]
+    public let timedOutEndpoints: [String]
+    public let unavailableEndpoints: [String]
+
+    public init(observation: NetworkObservation, confirmedEndpoints: [String] = [],
+                timedOutEndpoints: [String] = [], unavailableEndpoints: [String] = []) {
+        self.observation = observation
+        self.confirmedEndpoints = confirmedEndpoints
+        self.timedOutEndpoints = timedOutEndpoints
+        self.unavailableEndpoints = unavailableEndpoints
     }
 }
 
@@ -104,6 +169,12 @@ public struct NetworkProbe {
         return shadowrocketVPN == false ? false : nil
     }
 
+    public static func inspectLocalLink(mode: ProxyMode) async -> (proxyConnected: Bool?, tunOnline: Bool?) {
+        await Task.detached(priority: .utility) {
+            Self.currentLink(mode)
+        }.value
+    }
+
     private static func currentLink(_ mode: ProxyMode) -> Link {
         func output(_ executable: String, _ arguments: [String]) -> String? {
             guard let (status, text) = try? LocalCommand.run(executable, arguments),
@@ -188,9 +259,13 @@ public struct NetworkProbe {
     }
 
     public func observe(mode: ProxyMode, retrySingleTimeoutFor expectedCountry: String? = nil) async -> NetworkObservation {
+        await observeDetailed(mode: mode, retrySingleTimeoutFor: expectedCountry).observation
+    }
+
+    public func observeDetailed(mode: ProxyMode, retrySingleTimeoutFor expectedCountry: String? = nil) async -> GuardProbeOutcome {
         var link = readLink(mode)
         guard link.proxyConnected == true, link.tunOnline == true else {
-            return Self.observation(link: link, countries: [])
+            return GuardProbeOutcome(observation: Self.observation(link: link, countries: []))
         }
         let proxy = proxyEndpoint(mode)
         let session = Self.makeSession(requestTimeout: 6, resourceTimeout: 8, proxy: proxy)
@@ -218,7 +293,12 @@ public struct NetworkProbe {
             let outcome = retry.country ?? (retry == .timedOut ? "timeout" : "unconfirmed")
             Self.log.notice("Retested timed-out Claude route: \(host, privacy: .public); result: \(outcome, privacy: .public)")
         }
-        return Self.observation(link: link, countries: results.map { $0.1.country },
-                                cloudflareChallenge: results.contains { $0.1 == .cloudflareChallenge })
+        let obs = Self.observation(link: link, countries: results.map { $0.1.country },
+                                   cloudflareChallenge: results.contains { $0.1 == .cloudflareChallenge })
+        let confirmed = results.compactMap { $0.1.country != nil ? $0.0 : nil }
+        let timedOut = results.compactMap { $0.1 == .timedOut ? $0.0 : nil }
+        let unavailable = results.compactMap { $0.1 == .unavailable ? $0.0 : nil }
+        return GuardProbeOutcome(observation: obs, confirmedEndpoints: confirmed,
+                                 timedOutEndpoints: timedOut, unavailableEndpoints: unavailable)
     }
 }

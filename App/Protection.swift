@@ -50,6 +50,7 @@ final class ProtectionController: ObservableObject {
         return now >= date && now.timeIntervalSince(date) < 3
     }
     @Published var lastDecision = SafetyDecision(.disabled)
+    @Published private(set) var guardInRuntimeGrace = false
     @Published private(set) var guardCheckedAt: Date?
     @Published private(set) var operationError: String?
     @Published private(set) var desktopScope: DesktopProtectionScope = .unknown
@@ -84,6 +85,7 @@ final class ProtectionController: ObservableObject {
 
     var guardStatusIssue: SafetyDecision? {
         guard enabled, !working, desktopScope != .api else { return nil }
+        if guardOnline && guardInRuntimeGrace { return nil }
         guard !guardOnline || !lastDecision.allowed else { return nil }
         if guardOnline, desktopScope != .subscription, lastDecision.reason == .unsupportedMode { return nil }
         if !guardOnline, lastDecision.allowed { return SafetyDecision(.guardUnavailable) }
@@ -235,7 +237,12 @@ final class ProtectionController: ObservableObject {
 
     static func canProtectDesktop(receipt: GuardReceipt?, config: SafetyConfig, now: Date = Date()) -> Bool {
         guard config.enabled, let receipt, receipt.isFresh(for: config, now: now) else { return false }
-        return receipt.desktopScope == .subscription && receipt.decision.allowed && receipt.termination != "failed"
+        return receipt.desktopScope == .subscription
+            && receipt.runtimeGrace != true
+            && receipt.decision.reason == .allowed
+            && receipt.decision.expectedCountry == config.expectedCountry
+            && receipt.decision.observedCountry == config.expectedCountry
+            && receipt.termination != "failed"
     }
 
     /// Only the explicit Protect This Desktop action can enroll an already running app.
@@ -285,7 +292,7 @@ final class ProtectionController: ObservableObject {
         // Expiry remains visible even if a service query is still waiting off the UI actor.
         if let config = try? files.loadConfig(), config.enabled,
            files.loadReceipt()?.isFresh(for: config) != true {
-            guardOnline = false; lastDecision = SafetyDecision(.staleReceipt); status = lastDecision.message
+            guardOnline = false; guardInRuntimeGrace = false; lastDecision = SafetyDecision(.staleReceipt); status = lastDecision.message
         }
         guard !refreshing, !working else { return }
         refreshing = true
@@ -305,26 +312,27 @@ final class ProtectionController: ObservableObject {
         guard latest == saved else { applySaved(latest); guardOnline = false; return }
         refreshScope(); applySaved(saved)
         guard let config = saved else {
-            enabled = registered; guardOnline = false
+            enabled = registered; guardOnline = false; guardInRuntimeGrace = false
             lastDecision = SafetyDecision(registered || FileManager.default.fileExists(atPath: files.configURL.path) ? .invalidConfig : .disabled)
             status = lastDecision.message; return
         }
         enabled = config.enabled
         guard config.enabled else {
-            guardOnline = false; lastDecision = SafetyDecision(.disabled); lastOperationRefused = false; status = lastDecision.message; return
+            guardOnline = false; guardInRuntimeGrace = false; lastDecision = SafetyDecision(.disabled); lastOperationRefused = false; status = lastDecision.message; return
         }
         guard registered else {
-            guardOnline = false; lastDecision = SafetyDecision(.guardUnavailable); status = lastDecision.message; return
+            guardOnline = false; guardInRuntimeGrace = false; lastDecision = SafetyDecision(.guardUnavailable); status = lastDecision.message; return
         }
         guard let receipt = files.loadReceipt(), receipt.isFresh(for: config) else {
-            guardOnline = false; lastDecision = SafetyDecision(.staleReceipt); status = lastDecision.message; return
+            guardOnline = false; guardInRuntimeGrace = false; lastDecision = SafetyDecision(.staleReceipt); status = lastDecision.message; return
         }
         guardOnline = true
         guardCheckedAt = receipt.checkedAt
         let effective = Self.effectiveDecision(for: receipt, config: config)
         lastDecision = effective
+        guardInRuntimeGrace = receipt.runtimeGrace == true && effective.reason == .countryUnknown
         if effective.allowed || effective.reason == .disabled { lastOperationRefused = false }
-        status = lastDecision.allowed ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
+        status = (lastDecision.allowed || guardInRuntimeGrace) ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
         syncDiagnosticFromFreshReceipt(receipt, decision: effective, config: config)
     }
 
@@ -364,6 +372,11 @@ final class ProtectionController: ObservableObject {
                                              validationMessage: nil, origin: .guardReceipt,
                                              proxyMode: config.proxyMode))
             lastCheckedAt = receipt.checkedAt
+            return
+        }
+        if receipt.runtimeGrace == true && decision.reason == .countryUnknown {
+            // One-tick transient grace preserves the recent passing diagnostic on screen without
+            // synthesizing a new passing report; a second consecutive miss drops grace and invalidates.
             return
         }
         let isNewFailure = lastFailedGuardReceiptAt.map { receipt.checkedAt > $0 } ?? true
@@ -512,6 +525,7 @@ final class ProtectionController: ObservableObject {
         func finish(_ decision: SafetyDecision) -> SafetyDecision {
             guard observe == nil else { return decision }
             lastDecision = decision; status = decision.message
+            if !decision.allowed { guardInRuntimeGrace = false }
             lastOperationRefused = !decision.allowed && decision.reason != .disabled
             let date = Date()
             lastCheckedAt = date; lastCheckSummary = decision.message
@@ -549,6 +563,7 @@ final class ProtectionController: ObservableObject {
         guard (try? files.loadConfig()) == config else { applySaved(nil); return finish(SafetyDecision(.invalidConfig)) }
         refreshScope()
         let registered = await worker.registered(), receipt = files.loadReceipt()
+        guard (try? files.loadConfig()) == config else { applySaved(nil); return finish(SafetyDecision(.invalidConfig)) }
         guardOnline = registered && receipt?.isFresh(for: config) == true
         return finish(LaunchGate.evaluate(config: config, registered: registered, receipt: receipt,
                                          network: network, target: target, desktopScope: desktopScope))

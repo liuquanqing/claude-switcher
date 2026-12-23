@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public enum ProxyMode: String, Codable, CaseIterable, Sendable {
     case shadowrocket, auto
@@ -8,13 +9,22 @@ public struct SafetyConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var expectedCountry: String
     public var proxyMode: ProxyMode
+    public var generation: String?
     public static let interval: TimeInterval = 10
+    public static let fullProbeInterval: TimeInterval = 20
     public static let maximumReceiptAge: TimeInterval = 30
+    public static let graceProofAge: TimeInterval = 60
 
-    public init(enabled: Bool = false, expectedCountry: String = "SG", proxyMode: ProxyMode = .shadowrocket) {
+    public init(enabled: Bool = false, expectedCountry: String = "SG", proxyMode: ProxyMode = .shadowrocket,
+                generation: String? = nil) {
         self.enabled = enabled
         self.expectedCountry = expectedCountry
         self.proxyMode = proxyMode
+        self.generation = generation
+    }
+
+    public func samePolicy(as other: SafetyConfig) -> Bool {
+        enabled == other.enabled && expectedCountry == other.expectedCountry && proxyMode == other.proxyMode
     }
 
     public func validated() throws -> SafetyConfig {
@@ -23,7 +33,7 @@ public struct SafetyConfig: Codable, Equatable, Sendable {
               Locale.Region.isoRegions.contains(where: { $0.identifier == country }) else {
             throw SafetyError("请输入有效的两位国家代码，例如 SG。")
         }
-        return SafetyConfig(enabled: enabled, expectedCountry: country, proxyMode: proxyMode)
+        return SafetyConfig(enabled: enabled, expectedCountry: country, proxyMode: proxyMode, generation: generation)
     }
 }
 
@@ -33,7 +43,7 @@ public struct SafetyError: LocalizedError {
     public var errorDescription: String? { message }
 }
 
-public struct NetworkObservation: Codable, Equatable {
+public struct NetworkObservation: Codable, Equatable, Sendable {
     public var proxyConnected: Bool
     public var tunOnline: Bool
     public var country: String?
@@ -142,11 +152,11 @@ public enum SafetyPolicy {
         if let country, country != config.expectedCountry {
             return SafetyDecision(.countryMismatch, expected: config.expectedCountry, observed: country)
         }
-        if network.cloudflareChallenge {
-            return SafetyDecision(.cloudflareChallenge, expected: config.expectedCountry, observed: country)
-        }
         if network.proxyStatusUnconfirmed == true || network.tunStatusUnconfirmed == true {
             return SafetyDecision(.linkUnknown)
+        }
+        if network.cloudflareChallenge {
+            return SafetyDecision(.cloudflareChallenge, expected: config.expectedCountry, observed: country)
         }
         guard network.country != nil, let country else { return SafetyDecision(.countryUnknown) }
         return SafetyDecision(.allowed, expected: config.expectedCountry, observed: country)
@@ -161,14 +171,126 @@ public struct GuardReceipt: Codable, Equatable {
     public var desktopScope: DesktopProtectionScope?
     public var desktopManaged: Bool?
     public var supportsUnchangedModeMarker: Bool?
+    public var heartbeatAt: Date?
+    public var probeSequence: UInt64?
+    public var fullVerifiedAt: Date?
+    public var runtimeGrace: Bool?
+    public var graceFailedEndpoints: [String]?
     public init(checkedAt: Date = Date(), config: SafetyConfig, decision: SafetyDecision, termination: String = "not_needed",
-                desktopScope: DesktopProtectionScope = .subscription, desktopManaged: Bool = false) {
+                desktopScope: DesktopProtectionScope = .subscription, desktopManaged: Bool = false,
+                heartbeatAt: Date? = nil, probeSequence: UInt64? = nil, fullVerifiedAt: Date? = nil,
+                runtimeGrace: Bool? = nil, graceFailedEndpoints: [String]? = nil) {
         self.checkedAt = checkedAt; self.config = config; self.decision = decision; self.termination = termination
         self.desktopScope = desktopScope; self.desktopManaged = desktopManaged
+        self.heartbeatAt = heartbeatAt; self.probeSequence = probeSequence; self.fullVerifiedAt = fullVerifiedAt
+        self.runtimeGrace = runtimeGrace; self.graceFailedEndpoints = graceFailedEndpoints
     }
     public func isFresh(for expected: SafetyConfig, now: Date = Date()) -> Bool {
         let age = now.timeIntervalSince(checkedAt)
-        return config == expected && age >= 0 && age <= SafetyConfig.maximumReceiptAge
+        guard config == expected, age >= 0, age <= SafetyConfig.maximumReceiptAge else { return false }
+        if let heartbeatAt {
+            let beatAge = now.timeIntervalSince(heartbeatAt)
+            guard beatAge >= 0, beatAge <= SafetyConfig.maximumReceiptAge else { return false }
+        }
+        return true
+    }
+    public func hasConfirmedAllowedProof(for expected: SafetyConfig, now: Date = Date()) -> Bool {
+        guard isFresh(for: expected, now: now),
+              termination != "failed",
+              runtimeGrace != true,
+              decision.reason == .allowed,
+              decision.expectedCountry == expected.expectedCountry,
+              decision.observedCountry == expected.expectedCountry else { return false }
+        if let fullVerifiedAt {
+            let fullAge = now.timeIntervalSince(fullVerifiedAt)
+            guard fullAge >= 0, fullAge <= SafetyConfig.maximumReceiptAge else { return false }
+        }
+        return true
+    }
+}
+
+public enum GuardTickPolicy {
+    public static func shouldSkipExternalProbe(previous: GuardReceipt?, config: SafetyConfig,
+                                               proxyConnected: Bool?, tunOnline: Bool?,
+                                               now: Date = Date()) -> Bool {
+        guard config.enabled, proxyConnected == true, tunOnline == true,
+              let previous, previous.hasConfirmedAllowedProof(for: config, now: now) else { return false }
+        let verifiedAt = previous.fullVerifiedAt ?? previous.checkedAt
+        let age = now.timeIntervalSince(verifiedAt)
+        return age >= 0 && age < SafetyConfig.fullProbeInterval
+    }
+
+    public static func heartbeatReceipt(from previous: GuardReceipt, now: Date,
+                                        desktopScope: DesktopProtectionScope, desktopManaged: Bool,
+                                        sequence: UInt64) -> GuardReceipt {
+        var next = GuardReceipt(checkedAt: previous.checkedAt, config: previous.config,
+                                decision: previous.decision, termination: "not_needed",
+                                desktopScope: desktopScope, desktopManaged: desktopManaged,
+                                heartbeatAt: now, probeSequence: sequence,
+                                fullVerifiedAt: previous.fullVerifiedAt ?? previous.checkedAt,
+                                runtimeGrace: nil, graceFailedEndpoints: nil)
+        next.supportsUnchangedModeMarker = true
+        return next
+    }
+
+    /// Runtime grace holds UI status steady for a single 10s tick when 2/3 Claude routes confirmed
+    /// the target country and exactly 1 route hit a transient timeout/proxy 503. The receipt's
+    /// decision stays `.countryUnknown` (never `.allowed`), so launches and takeover still block.
+    public static func qualifiesForRuntimeGrace(previous: GuardReceipt?, config: SafetyConfig,
+                                                decision: SafetyDecision, outcome: GuardProbeOutcome,
+                                                expectedEndpointCount: Int = NetworkProbe.traceEndpoints.count,
+                                                now: Date = Date()) -> Bool {
+        guard config.enabled,
+              decision.reason == .countryUnknown,
+              outcome.observation.proxyConnected, outcome.observation.tunOnline,
+              outcome.observation.proxyStatusUnconfirmed != true, outcome.observation.tunStatusUnconfirmed != true,
+              !outcome.observation.routesDisagree,
+              outcome.observation.partialCountry == config.expectedCountry,
+              outcome.unavailableEndpoints.isEmpty,
+              outcome.timedOutEndpoints.count == 1,
+              outcome.confirmedEndpoints.count == max(1, expectedEndpointCount - 1),
+              let previous,
+              previous.config == config,
+              previous.termination != "failed",
+              previous.runtimeGrace != true else { return false }
+        let lastFull: Date? = previous.fullVerifiedAt
+            ?? (previous.decision.reason == .allowed
+                && previous.decision.expectedCountry == config.expectedCountry
+                && previous.decision.observedCountry == config.expectedCountry
+                ? previous.checkedAt : nil)
+        guard let lastFull else { return false }
+        let fullAge = now.timeIntervalSince(lastFull)
+        return fullAge >= 0 && fullAge <= SafetyConfig.graceProofAge
+    }
+
+    public static func annotateReceipt(_ receipt: GuardReceipt, previous: GuardReceipt?,
+                                       outcome: GuardProbeOutcome, sequence: UInt64,
+                                       expectedEndpointCount: Int = NetworkProbe.traceEndpoints.count,
+                                       now: Date = Date()) -> GuardReceipt {
+        var next = receipt
+        next.heartbeatAt = now
+        next.probeSequence = sequence
+        next.supportsUnchangedModeMarker = true
+        if next.decision.reason == .allowed,
+           next.decision.expectedCountry == next.config.expectedCountry,
+           next.decision.observedCountry == next.config.expectedCountry,
+           next.termination != "failed" {
+            next.fullVerifiedAt = now
+            next.runtimeGrace = nil
+            next.graceFailedEndpoints = nil
+            return next
+        }
+        if qualifiesForRuntimeGrace(previous: previous, config: next.config, decision: next.decision,
+                                    outcome: outcome, expectedEndpointCount: expectedEndpointCount, now: now) {
+            next.fullVerifiedAt = previous?.fullVerifiedAt ?? previous?.checkedAt
+            next.runtimeGrace = true
+            next.graceFailedEndpoints = outcome.timedOutEndpoints.sorted()
+        } else {
+            next.fullVerifiedAt = nil
+            next.runtimeGrace = nil
+            next.graceFailedEndpoints = nil
+        }
+        return next
     }
 }
 
@@ -180,6 +302,7 @@ public enum LaunchGate {
         guard registered else { return SafetyDecision(.guardUnavailable) }
         guard receipt?.isFresh(for: config, now: now) == true else { return SafetyDecision(.staleReceipt) }
         guard receipt?.termination != "failed" else { return SafetyDecision(.terminationFailed) }
+        guard receipt?.runtimeGrace != true else { return SafetyDecision(.countryUnknown) }
         let scope = desktopScope ?? receipt?.desktopScope ?? .unknown
         if target == .subscriptionUsage && scope == .unknown { return SafetyDecision(.unsupportedMode) }
         if target == .desktop {
@@ -230,6 +353,8 @@ public struct SafetyFiles: Sendable {
     public var configURL: URL { directory.appendingPathComponent("protection.json") }
     public var receiptURL: URL { directory.appendingPathComponent("guard-status.json") }
     public var managedDesktopURL: URL { directory.appendingPathComponent("managed-desktop.json") }
+    public var guardLockURL: URL { directory.appendingPathComponent("guard.lock") }
+    public var commitLockURL: URL { directory.appendingPathComponent("guard-commit.lock") }
     public init(directory: URL) { self.directory = directory }
     public func loadConfig() throws -> SafetyConfig {
         try JSONDecoder().decode(SafetyConfig.self, from: Data(contentsOf: configURL)).validated()
@@ -251,5 +376,43 @@ public struct SafetyFiles: Sendable {
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         try JSONEncoder().encode(value).write(to: url, options: .atomic)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    /// Short synchronous critical-section lock shared between GuardService config writes
+    /// and GuardMain's final config-generation recheck + terminate/receipt commit.
+    public func withCommitLock<T>(_ body: () throws -> T) throws -> T {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let fd = open(commitLockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw SafetyError("无法打开守卫提交锁。") }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw SafetyError("无法获取守卫提交锁。") }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    /// Acquires an exclusive advisory lock across overlapping guard invocations without blocking
+    /// the Swift cooperative thread pool. Uses monotonic time and propagates task cancellation.
+    public func withGuardLock<T>(timeout: TimeInterval = 12, _ body: () async throws -> T) async throws -> T? {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let fd = open(guardLockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        let timeoutNs = UInt64(max(0, timeout) * 1_000_000_000)
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        while true {
+            try Task.checkCancellation()
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                defer { _ = flock(fd, LOCK_UN) }
+                return try await body()
+            }
+            if errno != EWOULDBLOCK && errno != EAGAIN { return nil }
+            let elapsed = DispatchTime.now().uptimeNanoseconds &- startNs
+            if elapsed >= timeoutNs { return nil }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
     }
 }
