@@ -30,7 +30,7 @@ struct ClaudeGuard {
                                         desktopScope: scope, desktopManaged: isManaged(session, support: support)), to: files.receiptURL)
             exit(1)
         }
-        let retryCountry = config.enabled && !readOnly && isManaged(session, support: support) ? config.expectedCountry : nil
+        let retryCountry = config.enabled && !readOnly ? config.expectedCountry : nil
         let network = config.enabled ? await NetworkProbe().observe(mode: config.proxyMode, retrySingleTimeoutFor: retryCountry)
             : NetworkObservation(proxyConnected: false, tunOnline: false, country: nil)
         if readOnly {

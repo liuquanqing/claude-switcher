@@ -1,4 +1,5 @@
 import Foundation
+import CFNetwork
 import OSLog
 
 public enum LocalCommand {
@@ -93,6 +94,16 @@ public struct NetworkProbe {
         return parseMacPacketProxy(text)
     }
 
+    static func resolveProxyConnection(mode: ProxyMode, tun: Bool?, proxy: CLILoopbackProxy?,
+                                       shadowrocketVPN: Bool?) -> Bool? {
+        guard mode == .shadowrocket else { return tun }
+        if proxy != nil { return true }
+        // Only a confirmed VPN disconnect triggers proxyDisconnected (which closes a managed desktop).
+        // If VPN is still connected or unreadable when the local listener check missed, report
+        // unconfirmed so new launches still fail closed without force-closing an open desktop.
+        return shadowrocketVPN == false ? false : nil
+    }
+
     private static func currentLink(_ mode: ProxyMode) -> Link {
         func output(_ executable: String, _ arguments: [String]) -> String? {
             guard let (status, text) = try? LocalCommand.run(executable, arguments),
@@ -100,9 +111,12 @@ public struct NetworkProbe {
             return text
         }
         let tun = output("/sbin/ifconfig", []).map(NetworkObservation.hasSupportedTUN)
+        guard mode == .shadowrocket else { return (tun, tun) }
         let proxy = Self.currentProxy(mode)
-        let vpn = mode == .auto ? tun : proxy != nil
-        return (vpn, tun)
+        let shadowrocketVPN = proxy == nil
+            ? output("/usr/sbin/scutil", ["--nc", "list"]).map(NetworkObservation.shadowrocketConnected)
+            : nil
+        return (resolveProxyConnection(mode: mode, tun: tun, proxy: proxy, shadowrocketVPN: shadowrocketVPN), tun)
     }
 
     private static func observation(link: Link, countries: [String?], cloudflareChallenge: Bool = false) -> NetworkObservation {
@@ -131,16 +145,36 @@ public struct NetworkProbe {
         return URLSession(configuration: configuration)
     }
 
+    static func classifyTraceError(_ error: Error, depth: Int = 0) -> TraceResult {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain,
+           nsError.code == URLError.timedOut.rawValue || nsError.code == URLError.networkConnectionLost.rawValue {
+            return .timedOut
+        }
+        // Shadowrocket's loopback HTTP proxy returns HTTP/1.1 503 after ~5s on transient upstream
+        // timeouts, which CFNetwork surfaces as kCFErrorHTTPProxyConnectionFailure (310) or
+        // kCFErrorHTTPSProxyConnectionFailure (311) rather than URLError.timedOut.
+        if nsError.domain == (kCFErrorDomainCFNetwork as String),
+           nsError.code == Int(CFNetworkErrors.cfErrorHTTPProxyConnectionFailure.rawValue)
+            || nsError.code == Int(CFNetworkErrors.cfErrorHTTPSProxyConnectionFailure.rawValue)
+            || nsError.code == URLError.timedOut.rawValue
+            || nsError.code == URLError.networkConnectionLost.rawValue {
+            return .timedOut
+        }
+        if depth < 4, let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return classifyTraceError(underlying, depth: depth + 1)
+        }
+        return .unavailable
+    }
+
     private static func fetchTrace(_ endpoint: String, session: URLSession) async -> TraceResult {
         guard let url = URL(string: endpoint) else { return .unavailable }
         do {
             let (data, response) = try await session.data(from: url)
             guard let http = response as? HTTPURLResponse else { return .unavailable }
             return classifyTraceResponse(http, data: data)
-        } catch let error as URLError where error.code == .timedOut {
-            return .timedOut
         } catch {
-            return .unavailable
+            return classifyTraceError(error)
         }
     }
 

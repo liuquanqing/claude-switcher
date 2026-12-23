@@ -1,4 +1,5 @@
 import Foundation
+import CFNetwork
 import XCTest
 @testable import SwitcherCore
 
@@ -42,6 +43,43 @@ final class NetworkProbeTests: XCTestCase {
                                        statusCode: 403, httpVersion: nil,
                                        headerFields: ["cf-mitigated": "challenge"])!
         XCTAssertEqual(NetworkProbe.classifyTraceResponse(response, data: Data()), .cloudflareChallenge)
+    }
+
+    func testProxyConnect503AndTransientDropsAreRetryableWhilePermanentErrorsStayUnavailable() {
+        let proxy503 = NSError(domain: kCFErrorDomainCFNetwork as String,
+                               code: Int(CFNetworkErrors.cfErrorHTTPProxyConnectionFailure.rawValue))
+        let httpsProxyFail = NSError(domain: kCFErrorDomainCFNetwork as String,
+                                     code: Int(CFNetworkErrors.cfErrorHTTPSProxyConnectionFailure.rawValue))
+        let wrappedProxy503 = NSError(domain: NSURLErrorDomain, code: URLError.unknown.rawValue,
+                                      userInfo: [NSUnderlyingErrorKey: proxy503])
+        XCTAssertEqual(NetworkProbe.classifyTraceError(URLError(.timedOut)), .timedOut)
+        XCTAssertEqual(NetworkProbe.classifyTraceError(URLError(.networkConnectionLost)), .timedOut)
+        XCTAssertEqual(NetworkProbe.classifyTraceError(proxy503), .timedOut)
+        XCTAssertEqual(NetworkProbe.classifyTraceError(httpsProxyFail), .timedOut)
+        XCTAssertEqual(NetworkProbe.classifyTraceError(wrappedProxy503), .timedOut)
+        XCTAssertEqual(NetworkProbe.classifyTraceError(URLError(.cannotFindHost)), .unavailable)
+        XCTAssertEqual(NetworkProbe.classifyTraceError(URLError(.serverCertificateUntrusted)), .unavailable)
+        XCTAssertEqual(NetworkProbe.classifyTraceError(URLError(.notConnectedToInternet)), .unavailable)
+    }
+
+    func testResolveProxyConnectionPreventsFalseDisconnectWhenVPNIsStillConnectedOrUnreadable() async throws {
+        let proxy = try CLILoopbackProxy(host: "127.0.0.1", port: 1082)
+        XCTAssertEqual(NetworkProbe.resolveProxyConnection(mode: .shadowrocket, tun: true, proxy: proxy, shadowrocketVPN: false), true)
+        XCTAssertEqual(NetworkProbe.resolveProxyConnection(mode: .shadowrocket, tun: true, proxy: nil, shadowrocketVPN: false), false)
+        XCTAssertNil(NetworkProbe.resolveProxyConnection(mode: .shadowrocket, tun: true, proxy: nil, shadowrocketVPN: true))
+        XCTAssertNil(NetworkProbe.resolveProxyConnection(mode: .shadowrocket, tun: true, proxy: nil, shadowrocketVPN: nil))
+        XCTAssertEqual(NetworkProbe.resolveProxyConnection(mode: .auto, tun: true, proxy: nil, shadowrocketVPN: false), true)
+        XCTAssertEqual(NetworkProbe.resolveProxyConnection(mode: .auto, tun: false, proxy: proxy, shadowrocketVPN: true), false)
+        XCTAssertNil(NetworkProbe.resolveProxyConnection(mode: .auto, tun: nil, proxy: proxy, shadowrocketVPN: true))
+
+        // End-to-end check: unconfirmed proxy link blocks launches but does not stop a running managed desktop.
+        var stops = 0
+        let (unconfirmedProbe, _) = fixture([.country("SG"), .country("SG"), .country("SG")], links: [(nil, true)])
+        let unconfirmedObs = await unconfirmedProbe.observe(mode: .shadowrocket, retrySingleTimeoutFor: "SG")
+        let unconfirmedReceipt = await GuardEngine.tick(config: config, network: unconfirmedObs, stop: { stops += 1; return "closed" })
+        XCTAssertEqual(unconfirmedReceipt.decision.reason, .linkUnknown)
+        XCTAssertEqual(unconfirmedReceipt.termination, "not_needed")
+        XCTAssertEqual(stops, 0)
     }
 
     private actor Calls {

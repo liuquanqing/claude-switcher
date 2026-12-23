@@ -542,8 +542,9 @@ final class ProtectionController: ObservableObject {
         if target == .subscriptionUsage && desktopScope == .unknown { return finish(SafetyDecision(.unsupportedMode)) }
         guard await worker.registered() else { guardOnline = false; return finish(SafetyDecision(.guardUnavailable)) }
         guardOnline = files.loadReceipt()?.isFresh(for: config) == true
-        // Regular launch/switch preflight keeps the strict no-retry probe contract.
-        let network = await (observe.map { custom in { mode, _ in await custom(mode) } } ?? observeNetwork)(config.proxyMode, nil)
+        // Allow one bounded 3s retest when two routes already confirm the target country and a single
+        // route hits a transient timeout/proxy 503; all three routes must still confirm target to pass.
+        let network = await (observe.map { custom in { mode, _ in await custom(mode) } } ?? observeNetwork)(config.proxyMode, config.expectedCountry)
         checkedNetwork = network
         guard (try? files.loadConfig()) == config else { applySaved(nil); return finish(SafetyDecision(.invalidConfig)) }
         refreshScope()
