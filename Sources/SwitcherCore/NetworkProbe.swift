@@ -34,22 +34,63 @@ public struct NetworkProbe {
     private let endpoints: [String]
     private let readLink: (ProxyMode) -> Link
     private let trace: Trace
+    private let proxyEndpoint: (ProxyMode) -> CLILoopbackProxy?
 
     public init() {
-        self.init(readLink: Self.currentLink, trace: { await Self.fetchTrace($0, session: $1) })
+        self.init(readLink: Self.currentLink, trace: { await Self.fetchTrace($0, session: $1) },
+                  proxyEndpoint: Self.currentProxy)
     }
 
     public init(endpoints: [String], fetchCountry: @escaping @Sendable (String) async -> String?) {
         self.init(endpoints: endpoints, readLink: Self.currentLink, trace: { endpoint, _ in
             guard let country = await fetchCountry(endpoint) else { return .unavailable }
             return .country(country)
-        })
+        }, proxyEndpoint: Self.currentProxy)
     }
 
-    init(endpoints: [String] = NetworkProbe.traceEndpoints, readLink: @escaping (ProxyMode) -> Link, trace: @escaping Trace) {
+    init(endpoints: [String] = NetworkProbe.traceEndpoints, readLink: @escaping (ProxyMode) -> Link,
+         trace: @escaping Trace, proxyEndpoint: @escaping (ProxyMode) -> CLILoopbackProxy? = { _ in nil }) {
         self.endpoints = endpoints
         self.readLink = readLink
         self.trace = trace
+        self.proxyEndpoint = proxyEndpoint
+    }
+
+    /// Parses a loopback listener owned by Shadowrocket's MacPacket process.
+    /// This is used only when macOS has lost its scutil proxy registration.
+    static func parseMacPacketProxy(_ text: String) -> CLILoopbackProxy? {
+        for line in text.split(whereSeparator: \.isNewline) {
+            guard line.contains("(LISTEN)") else { continue }
+            let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard let listenIndex = fields.firstIndex(of: "(LISTEN)"), listenIndex > 0 else { continue }
+            let address = String(fields[listenIndex - 1])
+            let host: String
+            let portText: Substring
+            if address.hasPrefix("[") {
+                guard let end = address.firstIndex(of: "]"), address[end...].first == ":" else { continue }
+                host = String(address[address.index(after: address.startIndex)..<end])
+                portText = address[address.index(end, offsetBy: 2)...]
+            } else {
+                let parts = address.split(separator: ":", omittingEmptySubsequences: false)
+                guard parts.count == 2 else { continue }
+                host = String(parts[0]); portText = parts[1]
+            }
+            guard host == "127.0.0.1" || host == "localhost" || host == "::1",
+                  let port = Int(portText), let proxy = try? CLILoopbackProxy(host: "127.0.0.1", port: port),
+                  (try? proxy.checkListener()) != nil else { continue }
+            return proxy
+        }
+        return nil
+    }
+
+    private static func currentProxy(_ mode: ProxyMode) -> CLILoopbackProxy? {
+        guard mode == .shadowrocket else { return nil }
+        if let proxy = try? CLILoopbackProxy.current(), (try? proxy.checkListener()) != nil {
+            return proxy
+        }
+        guard let (status, text) = try? LocalCommand.run("/usr/sbin/lsof", ["-nP", "-a", "-c", "MacPacket", "-iTCP", "-sTCP:LISTEN"]),
+              status == 0 else { return nil }
+        return parseMacPacketProxy(text)
     }
 
     private static func currentLink(_ mode: ProxyMode) -> Link {
@@ -59,7 +100,8 @@ public struct NetworkProbe {
             return text
         }
         let tun = output("/sbin/ifconfig", []).map(NetworkObservation.hasSupportedTUN)
-        let vpn = mode == .auto ? tun : output("/usr/sbin/scutil", ["--nc", "list"]).map(NetworkObservation.shadowrocketConnected)
+        let proxy = Self.currentProxy(mode)
+        let vpn = mode == .auto ? tun : proxy != nil
         return (vpn, tun)
     }
 
@@ -73,11 +115,18 @@ public struct NetworkProbe {
                                   tunStatusUnconfirmed: link.tunOnline == nil ? true : nil)
     }
 
-    private static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
+    private static func makeSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval,
+                                    proxy: CLILoopbackProxy?) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = requestTimeout
         configuration.timeoutIntervalForResource = resourceTimeout
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if let proxy {
+            configuration.connectionProxyDictionary = [
+                "HTTPEnable": 1, "HTTPProxy": proxy.host, "HTTPPort": proxy.port,
+                "HTTPSEnable": 1, "HTTPSProxy": proxy.host, "HTTPSPort": proxy.port,
+            ]
+        }
         return URLSession(configuration: configuration)
     }
 
@@ -101,7 +150,8 @@ public struct NetworkProbe {
         guard link.proxyConnected == true, link.tunOnline == true else {
             return Self.observation(link: link, countries: [])
         }
-        let session = Self.makeSession(requestTimeout: 6, resourceTimeout: 8)
+        let proxy = proxyEndpoint(mode)
+        let session = Self.makeSession(requestTimeout: 6, resourceTimeout: 8, proxy: proxy)
         defer { session.invalidateAndCancel() }
         var results = await withTaskGroup(of: (String, TraceResult).self, returning: [(String, TraceResult)].self) { group in
             for endpoint in endpoints {
@@ -117,7 +167,7 @@ public struct NetworkProbe {
            let index = timeouts.first,
            results.indices.allSatisfy({ $0 == index || results[$0].1 == .country(expectedCountry) }) {
             let endpoint = results[index].0
-            let retrySession = Self.makeSession(requestTimeout: 3, resourceTimeout: 3)
+            let retrySession = Self.makeSession(requestTimeout: 3, resourceTimeout: 3, proxy: proxy)
             defer { retrySession.invalidateAndCancel() }
             let retry = await trace(endpoint, retrySession)
             results[index].1 = retry

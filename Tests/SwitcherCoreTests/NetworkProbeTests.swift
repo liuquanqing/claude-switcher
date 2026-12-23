@@ -3,6 +3,21 @@ import XCTest
 @testable import SwitcherCore
 
 final class NetworkProbeTests: XCTestCase {
+    func testMacPacketListenerFallbackFindsLoopbackHTTPProxy() throws {
+        let text = """
+        COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+        MacPacket 123 user 15u IPv4 0x0 0t0 TCP 127.0.0.1:1082 (LISTEN)
+        """
+        let proxy = NetworkProbe.parseMacPacketProxy(text)
+        XCTAssertEqual(proxy?.host, "127.0.0.1")
+        XCTAssertEqual(proxy?.port, 1082)
+    }
+
+    func testMacPacketListenerFallbackRejectsNonLoopbackOrNonListener() throws {
+        XCTAssertNil(NetworkProbe.parseMacPacketProxy("MacPacket 123 user TCP 192.168.1.10:1082 (LISTEN)"))
+        XCTAssertNil(NetworkProbe.parseMacPacketProxy("MacPacket 123 user TCP 127.0.0.1:1082"))
+    }
+
     private actor Calls {
         struct Entry {
             let endpoint: String
