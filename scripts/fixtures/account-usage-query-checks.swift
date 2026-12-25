@@ -224,27 +224,17 @@ import SwitcherCore
         _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
         preconditionFailure("bad route must not query desktop usage")
     } catch { require(events.isEmpty, "bad route stops before credential access or HTTP calls") }
-    // A brand-new desktop account: its identity must survive a rate-limited quota request.
+    // Only a complete query saves an identity, so a failed one can never publish a terminal route.
     revokeBeforeCommit = false
     desktop.profiles[0].snapshot = nil
-    newSignIn()
-    var changeDuringQuota = true
     prepared = .init(context: prepared.context, authorizeRoute: {}, readAccess: prepared.readAccess, get: { endpoint, _ in
-        if endpoint == .usage, changeDuringQuota { revision = "three" }
         guard endpoint == .profile else { throw DesktopUsageHTTPFailure(status: 429, retryAfter: nil) }
         return try CLIJSON.encode(["account": ["uuid": owner.accountID!], "organization": ["uuid": owner.organizationID!]])
     })
-    _ = try? await desktop.refreshCurrentDesktopUsage(operations: prepared)
-    require(desktop.active?.snapshot == nil, "an identity is not saved once the desktop login changed during the quota request")
-    changeDuringQuota = false
     do {
         _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
         preconditionFailure("a rate-limited quota request is still a failure")
-    } catch {
-        require(desktop.active?.snapshot?.identity.samePrincipal(as: owner) == true
-                && desktop.active?.snapshot?.session == nil && !desktop.terminalSignIn.awaitsDesktopIdentity,
-                "a verified first identity is kept without inventing quota when the quota request is rate limited")
-    }
+    } catch { require(desktop.active?.snapshot == nil, "a rate-limited first query saves no identity") }
     do {
         _ = try DesktopUsageHTTP.body("HTTP/2 429\r\nRetry-After: 120\r\n\r\n{}", now: desktopTime)
         preconditionFailure("429 cannot be considered usage")
