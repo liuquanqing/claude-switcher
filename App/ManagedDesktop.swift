@@ -4,7 +4,7 @@ import SwitcherCore
 @MainActor func managedDesktopApplication(_ files: SafetyFiles, evidence: DesktopModeEvidence? = nil) -> NSRunningApplication? {
     guard let session = files.loadManagedDesktop() else { return nil }
     let observed = evidence ?? DesktopModeInspector.evidence(support: files.directory.deletingLastPathComponent())
-    guard session.authorizes(observed, allowUnchangedModeMarker: files.guardSupportsUnchangedModeMarker()) else { return nil }
+    guard session.authorizes(observed, allowUnchangedModeMarker: files.guardSupportsExplicitPrimaryMode()) else { return nil }
     return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
         session.matches(pid: $0.processIdentifier, launchedAt: $0.launchDate)
     }

@@ -430,6 +430,8 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                     : nil
             case .different:
                 let failure = operations.lastLoginDiagnostic() ?? previousFailure
+                // Read before its files go: a launcher that never ran has not used the automatic offer.
+                if !operations.signInStarted() { signInIsAutomatic = false }
                 operations.clearSignInAttempt()
                 lastFailureReason = failure
                 mismatchedDirectory = targetBinding.directory; phase = .mismatched

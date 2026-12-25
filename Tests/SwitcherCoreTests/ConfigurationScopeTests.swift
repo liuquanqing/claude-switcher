@@ -282,13 +282,18 @@ final class ConfigurationScopeTests: FixtureTest {
         try files.save(config, to: files.configURL)
         var receipt = GuardReceipt(config: config, decision: SafetyDecision(.allowed))
         try files.save(receipt, to: files.receiptURL)
-        XCTAssertFalse(files.guardSupportsUnchangedModeMarker(), "legacy receipts cannot enable the new rule")
-        receipt.supportsUnchangedModeMarker = true
+        XCTAssertFalse(files.guardSupportsExplicitPrimaryMode(), "legacy receipts cannot enable the new rule")
+        var earlier = try CLIJSON.object(try Data(contentsOf: files.receiptURL))
+        earlier["supportsUnchangedModeMarker"] = true
+        try CLIJSON.encode(earlier).write(to: files.receiptURL)
+        XCTAssertNotNil(files.loadReceipt())
+        XCTAssertFalse(files.guardSupportsExplicitPrimaryMode(), "a guard from before Desktop 20 still revokes the record")
+        receipt.supportsExplicitPrimaryMode = true
         try files.save(receipt, to: files.receiptURL)
-        XCTAssertTrue(files.guardSupportsUnchangedModeMarker())
+        XCTAssertTrue(files.guardSupportsExplicitPrimaryMode())
         receipt.checkedAt = Date().addingTimeInterval(-SafetyConfig.maximumReceiptAge - 1)
         try files.save(receipt, to: files.receiptURL)
-        XCTAssertFalse(files.guardSupportsUnchangedModeMarker())
+        XCTAssertFalse(files.guardSupportsExplicitPrimaryMode())
     }
 }
 

@@ -32,7 +32,7 @@ actor GuardWorker: GuardWorking {
         if let existing = try? files.loadConfig(), existing.samePolicy(as: expected),
            service.registeredHelper?.standardizedFileURL == helper.standardizedFileURL {
             expected = existing
-            if !forceCheck, let receipt = files.loadReceipt(), receipt.isFresh(for: expected), receipt.supportsUnchangedModeMarker == true { return }
+            if !forceCheck, let receipt = files.loadReceipt(), receipt.isFresh(for: expected), receipt.supportsExplicitPrimaryMode == true { return }
             try service.requestCheck()
         } else {
             expected = try service.enable(expected)

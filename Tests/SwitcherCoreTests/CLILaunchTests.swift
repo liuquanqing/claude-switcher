@@ -269,16 +269,16 @@ final class CLILaunchTests: XCTestCase {
         try run([], ["FIXTURE_VERSION":"19.9903.2"]).denied()
         try CLIPrivateFile.write(Data(next.utf8), to: route)
         try run([], ["FIXTURE_VERSION":"19.9903.2"]).launched("native")
-        // A new major version is accepted on the same evidence: the fields below must still be there.
-        for newer in ["20.3155.1", "21.0.0"] {
-            let upgraded = try CLILaunchRoute.contents(binding: a, profile: "A", home: home, version: { newer })
-            try run([], ["FIXTURE_VERSION": newer]).denied()
-            try CLIPrivateFile.write(Data(upgraded.utf8), to: route)
-            try run([], ["FIXTURE_VERSION": newer]).launched("native")
+        let upgraded = try CLILaunchRoute.contents(binding: a, profile: "A", home: home, version: { "20.3155.1" })
+        try run([], ["FIXTURE_VERSION":"20.3155.1"]).denied()
+        try CLIPrivateFile.write(Data(upgraded.utf8), to: route)
+        try run([], ["FIXTURE_VERSION":"20.3155.1"]).launched("native")
+        for unsupported in ["18.9.9", "20.0.0-beta.1", "21.0.0"] {
+            XCTAssertThrowsError(try CLILaunchRoute.contents(binding: a, profile: "A", home: home, version: { unsupported })) {
+                XCTAssertTrue($0.localizedDescription.contains(unsupported), "the user can tell a version problem from a login problem")
+            }
         }
-        for unsupported in ["18.9.9", "20.0.0-beta.1", "unknown"] {
-            XCTAssertThrowsError(try CLILaunchRoute.contents(binding: a, profile: "A", home: home, version: { unsupported }))
-        }
+        XCTAssertThrowsError(try CLILaunchRoute.contents(binding: a, profile: "A", home: home, version: { "unknown" }))
         try Data("{}".utf8).write(to: config)
         for version in ["19.9903.2", "20.3155.1"] {
             XCTAssertThrowsError(try CLILaunchRoute.contents(binding: a, profile: "A", home: home, version: { version }))

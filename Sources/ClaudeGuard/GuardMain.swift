@@ -53,7 +53,7 @@ struct ClaudeGuard {
             var receipt = GuardReceipt(config: fallback, decision: SafetyDecision(.invalidConfig), termination: action,
                                        desktopScope: scope, desktopManaged: managed,
                                        heartbeatAt: Date(), probeSequence: seq)
-            receipt.supportsUnchangedModeMarker = true
+            receipt.supportsExplicitPrimaryMode = true
             try? files.withCommitLock {
                 // Only commit invalidConfig receipt if config is still invalid.
                 if (try? files.loadConfig()) == nil {

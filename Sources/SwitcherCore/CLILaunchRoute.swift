@@ -8,6 +8,7 @@ public enum CLILaunchRoute {
     static let selectionKey = "CLAUDE_SWITCHER_SELECTION"
     static let managedKey = "CLAUDE_SWITCHER_MANAGED"
     static let desktopError = SafetyError("桌面档案、登录或版本未确认，请在 Switcher 中检查，或指定账号启动。")
+    static let verifiedDesktopVersions = 19...20
     static let changed = SafetyError("账号或配置已变化，请重试。")
     static let invalid = SafetyError("终端选择尚未确认，请在 Switcher 中检查账号或重新设置 claude-switcher-route。")
 
@@ -178,11 +179,14 @@ public enum CLILaunchRoute {
         let marker = support.appendingPathComponent("Claude-Profiles/.current")
         let config = support.appendingPathComponent("Claude/config.json")
         let observedVersion = try version()
-        // Desktop 19 introduced the local schema checked below. Desktop updates itself, so a later
-        // version is accepted while every field is still there; one that moves them stops here.
+        // Desktop 19 and 20 use the local schema checked below. A later version may leave these fields
+        // behind without updating them, so it waits for a check of its own and says so by name.
         // An upgrade must still refresh the exact version stamped in a selection before the next launch.
-        guard let parsed = AppVersion(observedVersion), let major = parsed.numbers.first, major >= 19,
-              parsed.prerelease.isEmpty, mode.scope == .subscription, let modeSignature = mode.modeSignature,
+        guard let parsed = AppVersion(observedVersion) else { throw desktopError }
+        guard let major = parsed.numbers.first, verifiedDesktopVersions.contains(major), parsed.prerelease.isEmpty else {
+            throw SafetyError("Switcher 尚未适配当前的 Claude 桌面版本 \(observedVersion)，请更新 Switcher，或指定账号启动。")
+        }
+        guard mode.scope == .subscription, let modeSignature = mode.modeSignature,
               ProfileTransaction.validName(profile), let name = try CLIPrivateFile.readDocument(marker),
               String(data: name, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == profile,
               let data = try CLIPrivateFile.readDocument(config), let object = try? CLIJSON.object(data),
