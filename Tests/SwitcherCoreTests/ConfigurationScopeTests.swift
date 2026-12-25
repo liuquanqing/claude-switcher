@@ -315,6 +315,13 @@ final class ConfigurationScopeTests: FixtureTest {
         try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: target)
         let linked = DesktopModeInspector.evidence(support: folder)
         XCTAssertTrue(linked.subscriptionModeMarker != nil && !session(linked, launchedAt: launchedAt).startedInSubscriptionMode(linked))
+        let directory = marker.deletingLastPathComponent(), elsewhere = folder.appendingPathComponent("linked-directory")
+        try FileManager.default.removeItem(at: marker)
+        try FileManager.default.moveItem(at: target, to: marker)
+        try FileManager.default.moveItem(at: directory, to: elsewhere)
+        try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: elsewhere)
+        let redirected = DesktopModeInspector.evidence(support: folder), later = Date().addingTimeInterval(1)
+        XCTAssertTrue(redirected.subscriptionModeMarker != nil && !session(redirected, launchedAt: later).startedInSubscriptionMode(redirected))
     }
 
     /// The app must agree with the guard that is running, which may come from an earlier version.

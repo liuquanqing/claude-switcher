@@ -739,7 +739,9 @@ struct TerminalProtectionCard: View {
     }
 
     private var guardReason: String {
-        if offerDesktopProtection { return t("protection.takeoverHint") }
+        if offerDesktopProtection {
+            return t(controller.automaticProtectionPending ? "protection.automaticPendingHint" : "protection.takeoverHint")
+        }
         if !controller.enabled { return t("protection.disabled") }
         if controller.enabled, !controller.guardOnline { return t("protection.unconfirmedStatus") }
         if !controller.lastDecision.allowed { return failureText(controller.lastDecision) }

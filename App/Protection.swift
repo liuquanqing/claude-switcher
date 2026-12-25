@@ -267,23 +267,41 @@ final class ProtectionController: ObservableObject {
         refreshStatus()
     }
 
+    enum AutomaticProof { case confirmed, awaitingCheck, refused }
+
+    /// A receipt stays valid for longer than one guard tick, but enrolling on an old pass could put a
+    /// desktop under a guard that is about to find the wrong country and quit it.
+    static func automaticProof(receipt: GuardReceipt, launchedAt: Date, report: ManualNetworkCheck?,
+                               config: SafetyConfig, now: Date = Date()) -> AutomaticProof {
+        let verifiedAt = receipt.fullVerifiedAt ?? receipt.checkedAt
+        if let report, !report.passed, report.checkedAt > verifiedAt,
+           report.targetCountry == config.expectedCountry, report.proxyMode == config.proxyMode { return .refused }
+        let age = now.timeIntervalSince(verifiedAt)
+        return verifiedAt > launchedAt && age >= 0 && age <= 10 ? .confirmed : .awaitingCheck
+    }
+
     /// Enrolls a desktop opened outside Switcher. Anything uncertain is left to the Protect This
     /// Desktop button: enrolling is what lets the guard quit the app on a later network mismatch.
-    private func protectDesktopAutomatically(config: SafetyConfig, receipt: GuardReceipt) {
-        automaticProtectionPending = false
-        guard !demo, protectsDesktopAutomatically, !desktopManaged, !working, !checking, enabled, guardOnline,
+    /// Returns true while only the guard's next network check is missing.
+    private func protectDesktopAutomatically(config: SafetyConfig, receipt: GuardReceipt, afterOperation: Bool) -> Bool {
+        guard !demo, protectsDesktopAutomatically, !desktopManaged, !working || afterOperation, !checking, enabled, guardOnline,
               desktopScope == .subscription, lastDecision.allowed, !automaticProtectionBlocked(),
               Self.canProtectDesktop(receipt: receipt, config: config),
-              let record = try? runningDesktop() else { return }
+              let record = try? runningDesktop() else { return false }
         let evidence = DesktopModeInspector.evidence(support: files.directory.deletingLastPathComponent())
-        guard record.startedInSubscriptionMode(evidence), files.guardKeepsRecord(for: evidence) else { return }
-        // An earlier pass may describe a network that changed before this launch.
-        guard (receipt.fullVerifiedAt ?? receipt.checkedAt) > record.launchedAt else {
-            automaticProtectionPending = true; return
+        guard record.startedInSubscriptionMode(evidence), files.guardKeepsRecord(for: evidence) else { return false }
+        switch Self.automaticProof(receipt: receipt, launchedAt: record.launchedAt, report: lastCheckReport, config: config) {
+        case .refused: return false
+        case .awaitingCheck: return true
+        case .confirmed: break
         }
-        guard (try? files.loadConfig()) == config,
-              (try? files.save(record, to: files.managedDesktopURL)) != nil else { return }
+        // The guard commits its receipt under the same lock, so a newer failure cannot slip in between.
+        try? files.withCommitLock {
+            guard (try? files.loadConfig()) == config, files.loadReceipt() == receipt else { return }
+            try files.save(record, to: files.managedDesktopURL)
+        }
         refreshScope()
+        return false
     }
 
     /// The explicit action also covers a running app whose starting mode cannot be proven.
@@ -352,6 +370,8 @@ final class ProtectionController: ObservableObject {
         guard !working || afterOperation else { return }
         let latest = try? files.loadConfig()
         guard latest == saved else { applySaved(latest); guardOnline = false; return }
+        var pending = false
+        defer { if automaticProtectionPending != pending { automaticProtectionPending = pending } }
         refreshScope(); applySaved(saved)
         guard let config = saved else {
             enabled = registered; guardOnline = false; guardInRuntimeGrace = false
@@ -376,7 +396,8 @@ final class ProtectionController: ObservableObject {
         if effective.allowed || effective.reason == .disabled { lastOperationRefused = false }
         status = (lastDecision.allowed || guardInRuntimeGrace) ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
         syncDiagnosticFromFreshReceipt(receipt, decision: effective, config: config)
-        protectDesktopAutomatically(config: config, receipt: receipt)
+        pending = protectDesktopAutomatically(config: config, receipt: receipt, afterOperation: afterOperation)
+        if pending { desktopScopeDetail = "正在等待网络检查，通过后自动保护；也可以现在点“保护此桌面”。" }
     }
 
     private static func effectiveDecision(for receipt: GuardReceipt, config: SafetyConfig) -> SafetyDecision {

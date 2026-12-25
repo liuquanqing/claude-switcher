@@ -297,7 +297,7 @@ public enum DesktopModeInspector {
                     // A primary file without a mode keeps the rule every earlier guard already applies.
                     else if object["deploymentMode"] as? String == "1p", !(primaryNamesMode && isSymbolicLink(path)) {
                         subscriptionMarker = SHA256.hash(data: fileGeneration).map { String(format: "%02x", $0) }.joined()
-                        if !isSymbolicLink(path) {
+                        if !isSymbolicLink(path), !isSymbolicLink(support.appendingPathComponent(root)) {
                             // The status-change time also moves when a file is renamed into place or its times are set.
                             settledAt = [after.st_mtimespec, after.st_ctimespec].map {
                                 Date(timeIntervalSince1970: Double($0.tv_sec) + Double($0.tv_nsec) / 1_000_000_000)

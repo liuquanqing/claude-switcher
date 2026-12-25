@@ -402,9 +402,10 @@ actor FixtureGuardWorker: GuardWorking {
     try enrollFiles.save(receipt, to: enrollFiles.receiptURL)
   }
   try enrollReceipt()
+  var enrollCountry = "SG"
   let enrollController = ProtectionController(testFiles: enrollFiles, worker: FixtureGuardWorker(files: enrollFiles),
                                             preferences: enrollPreferences, runningDesktop: { enrollRecord() }, observeNetwork: { _ in
-    NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
+    NetworkObservation(proxyConnected: true, tunOnline: true, country: enrollCountry)
   })
   var enrollBlocked = false
   enrollController.automaticProtectionBlocked = { enrollBlocked }
@@ -418,6 +419,7 @@ actor FixtureGuardWorker: GuardWorking {
   }
   require(enrollController.protectsDesktopAutomatically, "automatic protection starts on")
   await enrollController.enable()
+  require(enrollFiles.loadManagedDesktop() == enrollRecord(), "turning the guard on enrolls the desktop without a further wait")
   try enrollReceipt()
   try await settleAutomatic(true, "a proven subscription desktop is enrolled without a click")
   try enrollReceipt(verified: enrollLaunchedAt.addingTimeInterval(-1))
@@ -430,6 +432,19 @@ actor FixtureGuardWorker: GuardWorking {
   try await settleAutomatic(false, "an unknown country never enrolls a desktop")
   try enrollReceipt(explicit: false)
   try await settleAutomatic(false, "an earlier guard that would drop the record is left to the button")
+  enrollCountry = "JP"; try enrollReceipt(); await enrollController.checkNow()
+  try? FileManager.default.removeItem(at: enrollFiles.managedDesktopURL)
+  try await settleAutomatic(false, "a newer failed check outweighs the guard's earlier pass")
+  require(!enrollController.automaticProtectionPending, "a failed check is not reported as waiting")
+  enrollCountry = "SG"; try enrollReceipt()
+  try await settleAutomatic(true, "the guard's next pass enrolls the desktop")
+  let proofReceipt = enrollFiles.loadReceipt()!, proofAt = proofReceipt.fullVerifiedAt!
+  func proof(_ age: TimeInterval) -> ProtectionController.AutomaticProof {
+    ProtectionController.automaticProof(receipt: proofReceipt, launchedAt: enrollLaunchedAt, report: nil, config: enrollConfig,
+                                        now: proofAt.addingTimeInterval(age))
+  }
+  require(proof(9) == .confirmed && proof(11) == .awaitingCheck && proof(-1) == .awaitingCheck,
+          "a pass from an earlier guard tick waits for the next check")
   enrollBlocked = true; try enrollReceipt()
   try await settleAutomatic(false, "an account switch is not interrupted by enrollment")
   enrollBlocked = false
