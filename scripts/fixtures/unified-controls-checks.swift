@@ -505,6 +505,14 @@ private extension CLIConnectionOperations {
     await following.continueWithTerminalSignIn()
     require(link.phase != .waitingForLogin, "a fresh quota sample is not an identity check")
     following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount, revision: "demo") }
+    let followed = CLIBinding(identity: following.active!.snapshot!.identity, choice: .isolated, directory: fakeHome.appendingPathComponent("fixture-terminal"))
+    try following.requireCurrentDesktopLogin(for: followed)
+    following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount, revision: "an earlier desktop login") }
+    do {
+        try following.requireCurrentDesktopLogin(for: followed)
+        preconditionFailure("a desktop login that changed after the decision must stop the automatic window")
+    } catch CLITerminalFailure.statusUnconfirmed { checks += 1 }
+    following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount, revision: "demo") }
     following.cliRouteError = "fixture leftover account text"
     require(following.followPrompt == .login, "leftover account text does not turn sign-in into a recheck")
     following.cliRouteError = nil

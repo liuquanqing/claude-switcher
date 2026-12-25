@@ -48,6 +48,12 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
         if pending == Self.key(account) { verifiedRevision = revision }
     }
 
+    /// Whether the request still rests on the desktop login that is on disk right now.
+    public func isVerified(account: String?, revision: String?) -> Bool {
+        guard let account, let revision else { return false }
+        return pending == Self.key(account) && verifiedRevision == revision
+    }
+
     /// `revision` identifies the desktop login on disk right now.
     public mutating func next(account: String?, revision: String?, terminal: Terminal, now: Date = Date()) -> Step {
         guard let pending else { return .none }

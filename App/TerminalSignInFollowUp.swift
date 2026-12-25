@@ -35,6 +35,14 @@ import SwitcherCore
         isDemo ? "demo" : try? DesktopUsageContext.read(profile: current, directory: liveDir).loginRevision
     }
 
+    /// Last check before a window opens by itself: network and status checks ran since the decision.
+    /// Failing here leaves the request waiting for the desktop's new login to be confirmed.
+    func requireCurrentDesktopLogin(for binding: CLIBinding) throws {
+        guard terminalSignIn.isVerified(account: binding.identity.accountID, revision: desktopLoginRevision) else {
+            throw CLITerminalFailure.statusUnconfirmed
+        }
+    }
+
     /// Terminal accepting the launcher is not yet an authorization page. The one automatic offer is
     /// used up only when the official sign-in has really started.
     @discardableResult private func recordStartedSignIn() -> Bool {

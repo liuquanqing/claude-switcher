@@ -245,7 +245,11 @@ enum CLITerminalLaunch {
         guard !updating else { throw SafetyError("应用正在更新，请稍后打开 CLI。") }
         if isDemo {
             return CLIConnectionAccess(status: { $0.choice == .defaultLogin ? .different : .notLoggedIn },
-                                       launch: { _, _ in })
+                                       launch: { [weak self] binding, intent in
+                if intent == .signIn, let self, self.cliConnection.signInIsAutomatic {
+                    try self.requireCurrentDesktopLogin(for: binding)
+                }
+            })
         }
         let config = try protection.files.loadConfig()
         let proxy = try await checkedCLIProxy()
@@ -280,6 +284,7 @@ enum CLITerminalLaunch {
                   self.cliConfiguration().allowsSubscriptionMutation else {
                 throw SafetyError("账号或保护配置已变化，未打开终端。")
             }
+            if intent == .signIn, self.cliConnection.signInIsAutomatic { try self.requireCurrentDesktopLogin(for: binding) }
             let launchedProfile = self.current
             let generation = self.cliStatusGeneration
             let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()

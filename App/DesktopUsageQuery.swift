@@ -193,15 +193,18 @@ struct DesktopUsageContext: Equatable {
         try assertCurrent()
         // `assertCurrent` ties this identity to the login on disk right now, whatever the quota request returns.
         if name == selected, let account = identity.accountID {
-            // A first identity is useful on its own; a rate-limited quota request must not discard it.
-            if saved?.identity.isComplete != true {
-                try applyVerifiedDesktopIdentity(name: name, identity: identity, tokenDigest: digest, plan: plan)
-            }
             updateTerminalSignIn { $0.didVerifyDesktop(account: account, revision: before.loginRevision) }
         }
         lastRefreshDiagnostics?.desktopUsageStages.append("readingDesktopUsage")
         lastRefreshDiagnostics?.freshQuotaRequests += 1
-        let sample = try SubscriptionUsageSample.read(await ops.get(.usage, access))
+        let sample: SubscriptionUsageSample
+        do { sample = try SubscriptionUsageSample.read(await ops.get(.usage, access)) } catch {
+            // A first identity is useful without quota, but only while the same desktop login is still there.
+            if name == selected, saved?.identity.isComplete != true, (try? assertCurrent()) != nil {
+                try? applyVerifiedDesktopIdentity(name: name, identity: identity, tokenDigest: digest, plan: plan)
+            }
+            throw error
+        }
         try assertCurrent()
         guard let index = profiles.firstIndex(where: { $0.name == name }) else {
             throw SafetyError("查询期间订阅账号已变化，未采纳旧额度。")

@@ -69,6 +69,10 @@ final class TerminalSignInFollowUpTests: XCTestCase {
         XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now), .wait)
         flow.didVerifyDesktop(account: "ACCT-A", revision: "r1")
         XCTAssertFalse(flow.awaitsDesktopIdentity)
+        XCTAssertTrue(flow.isVerified(account: "ACCT-A", revision: "r1"))
+        XCTAssertFalse(flow.isVerified(account: "acct-a", revision: "r2"))
+        XCTAssertFalse(flow.isVerified(account: "acct-a", revision: nil))
+        XCTAssertFalse(flow.isVerified(account: "acct-b", revision: "r1"))
         XCTAssertEqual(flow.next(account: "acct-a", revision: "r2", terminal: .signedOut, now: now), .wait,
                        "another desktop login under the same account ID needs its own check")
         XCTAssertTrue(flow.awaitsDesktopIdentity)

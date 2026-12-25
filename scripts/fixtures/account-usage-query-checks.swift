@@ -228,10 +228,15 @@ import SwitcherCore
     revokeBeforeCommit = false
     desktop.profiles[0].snapshot = nil
     newSignIn()
+    var changeDuringQuota = true
     prepared = .init(context: prepared.context, authorizeRoute: {}, readAccess: prepared.readAccess, get: { endpoint, _ in
+        if endpoint == .usage, changeDuringQuota { revision = "three" }
         guard endpoint == .profile else { throw DesktopUsageHTTPFailure(status: 429, retryAfter: nil) }
         return try CLIJSON.encode(["account": ["uuid": owner.accountID!], "organization": ["uuid": owner.organizationID!]])
     })
+    _ = try? await desktop.refreshCurrentDesktopUsage(operations: prepared)
+    require(desktop.active?.snapshot == nil, "an identity is not saved once the desktop login changed during the quota request")
+    changeDuringQuota = false
     do {
         _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
         preconditionFailure("a rate-limited quota request is still a failure")
