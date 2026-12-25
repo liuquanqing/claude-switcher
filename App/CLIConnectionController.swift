@@ -63,7 +63,8 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     private var signInReplaces = false
     var isBusy: Bool { phase == .checking || phase == .opening }
     var startedAutomaticSignIn: String? {
-        guard signInIsAutomatic, phase == .waitingForLogin, operations.signInStarted() else { return nil }
+        // A failed check does not undo a page that did open; only a finished login settles it.
+        guard signInIsAutomatic, !isBusy, phase != .matched, operations.signInStarted() else { return nil }
         return context?.identity.accountID
     }
     private let operations: CLIConnectionOperations

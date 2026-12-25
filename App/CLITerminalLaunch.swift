@@ -66,8 +66,8 @@ enum CLITerminalLaunch {
         let marker = selection.sorted { $0.key < $1.key }.map { quote($0.key + "=" + $0.value) + " " }.joined()
         return "/usr/bin/env " + unset + " " + directory + routing + marker + quote(executable.path)
     }
-    /// The exact desktop login an automatic window was prepared for.
-    struct DesktopLoginPin { let config: URL; let revision: String }
+    /// The exact desktop login an automatic window was prepared for, inside the desktop's support folder.
+    struct DesktopLoginPin { let support: URL; let revision: String }
 
     static func script(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy,
                        intent: CLITerminalIntent = .open, authorizationInstructions: String = "",
@@ -125,11 +125,20 @@ enum CLITerminalLaunch {
             // Terminal may start long after the app's checks, or after the app has quit. Nobody clicked for
             // this window, so the launcher itself goes on only while this directory is still signed out and
             // the desktop still holds the login it was prepared for. The credential stays inside one pipe.
+            // Mode files follow DesktopModeInspector: absent, "1p" or no mode at all is a subscription.
+            lines.append("__cs_mode=ok")
+            lines.append("for __cs_file in " + ["Claude", "Claude-3p"].map {
+                quote(desktopLogin.support.appendingPathComponent($0 + "/claude_desktop_config.json").path)
+            }.joined(separator: " ") + "; do")
+            lines.append("  [[ -e \"$__cs_file\" || -L \"$__cs_file\" ]] || continue")
+            lines.append("  __cs_value=\"$(/usr/bin/plutil -extract deploymentMode raw -n -o - \"$__cs_file\" 2>&1)\"")
+            lines.append("  [[ \"$__cs_value\" == 1p || \"$__cs_value\" == *'No value at that key path'* ]] || __cs_mode=changed")
+            lines.append("done")
             lines.append("__cs_state=\"$(" + launch + " --setting-sources '' auth status --json 2>/dev/null </dev/null)\"")
             lines.append("__cs_state=\"${__cs_state//[[:space:]]/}\"")
-            lines.append("__cs_desktop=\"$(/usr/bin/plutil -extract 'oauth:tokenCacheV2' raw -n -o - " + quote(desktopLogin.config.path)
+            lines.append("__cs_desktop=\"$(/usr/bin/plutil -extract 'oauth:tokenCacheV2' raw -n -o - " + quote(desktopLogin.support.appendingPathComponent("Claude/config.json").path)
                 + " 2>/dev/null | /usr/bin/shasum -a 256)\"")
-            lines.append("if [[ \"${__cs_desktop%% *}\" != " + quote(desktopLogin.revision)
+            lines.append("if [[ $__cs_mode != ok || \"${__cs_desktop%% *}\" != " + quote(desktopLogin.revision)
                 + " || \"$__cs_state\" != *'\"loggedIn\":false'* || ( \"$__cs_state\" != *'\"authMethod\":\"none\"'* && \"$__cs_state\" != *'\"authMethod\":\"claude.ai\"'* ) ]]; then")
             lines.append("  printf '%s\\n' " + quote(english ? "The desktop or terminal sign-in changed. Nothing was started; check it in Claude Switcher."
                                                           : "桌面或终端登录已变化，未发起登录。请在 Claude Switcher 中查看。") + " >&2")

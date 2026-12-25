@@ -659,16 +659,29 @@ private extension CLIConnectionOperations {
                 && !FileManager.default.fileExists(atPath: failLauncher.path),
             "a called-back launcher never runs the official sign-in")
     // An automatic launcher checks the desktop login and the official CLI again, however late it runs.
-    let pinnedConfig = root.appendingPathComponent("desktop config'fixture.json")
-    let pin = CLITerminalLaunch.DesktopLoginPin(config: pinnedConfig, revision: desktopTokenDigest("djEwfixture+/=="))
+    let pinnedSupport = root.appendingPathComponent("desktop support'fixture")
+    let pinnedConfig = pinnedSupport.appendingPathComponent("Claude/config.json")
+    for name in ["Claude", "Claude-3p"] {
+        try FileManager.default.createDirectory(at: pinnedSupport.appendingPathComponent(name), withIntermediateDirectories: true)
+    }
+    let pin = CLITerminalLaunch.DesktopLoginPin(support: pinnedSupport, revision: desktopTokenDigest("djEwfixture+/=="))
     let empty = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}", kept: String? = "djEwfixture+/=="
-    let guardedCases: [(String, String?, Bool)] = [
-        (empty, kept, true),
-        ("{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", kept, false),
-        ("{\"loggedIn\":false,\"authMethod\":\"api_key\"}", kept, false), ("", kept, false),
-        (empty, "djEwanother-login", false), (empty, nil, false)]
+    let sub = "{\"deploymentMode\":\"1p\"}", api = "{\"deploymentMode\":\"3p\"}"
+    let guardedCases: [(String, String?, [String?], Bool)] = [
+        (empty, kept, [nil, nil], true), (empty, kept, ["{\"theme\":\"dark\"}", sub], true), (empty, kept, [sub, nil], true),
+        (empty, kept, [api, nil], false), (empty, kept, [sub, api], false), (empty, kept, ["{broken", nil], false),
+        ("{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", kept, [nil, nil], false),
+        ("{\"loggedIn\":false,\"authMethod\":\"api_key\"}", kept, [nil, nil], false), ("", kept, [nil, nil], false),
+        (empty, "djEwanother-login", [nil, nil], false), (empty, nil, [nil, nil], false)]
     for (index, item) in guardedCases.enumerated() {
-        let (state, desktopToken, goesOn) = item
+        let (state, desktopToken, modes, goesOn) = item
+        for (name, mode) in zip(["Claude", "Claude-3p"], modes) {
+            let file = pinnedSupport.appendingPathComponent(name + "/claude_desktop_config.json")
+            try? FileManager.default.removeItem(at: file)
+            if let mode { try mode.write(to: file, atomically: true, encoding: .utf8) }
+        }
+        let inspected = DesktopModeInspector.read(support: pinnedSupport) == .subscription
+        require(inspected || !goesOn, "fixture: the launcher is never looser than the app about the desktop mode (\(index))")
         try? FileManager.default.removeItem(at: ranMarker); try? FileManager.default.removeItem(at: pinnedConfig)
         if let desktopToken { try CLIJSON.encode(["oauth:tokenCacheV2": desktopToken]).write(to: pinnedConfig) }
         let guarded = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-guarded-\(index)")
@@ -781,6 +794,9 @@ private extension CLIConnectionOperations {
     leavingFails = true
     await leaving.confirmLogin()
     require(leaving.phase == .failed, "fixture: a check fails while the automatic window is still queued")
+    launcherRan = true
+    require(leaving.startedAutomaticSignIn == identity.accountID, "a page that opened after a failed check still counts")
+    launcherRan = false
     movedClears = 0; leavingFails = false
     leaving.recallUnstartedSignIn()
     require(leaving.phase == .unconfirmed && movedClears == 1 && !leaving.signInIsAutomatic,

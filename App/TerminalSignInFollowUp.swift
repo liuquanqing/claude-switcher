@@ -43,7 +43,7 @@ import SwitcherCore
               terminalSignIn.isVerified(account: binding.identity.accountID, revision: revision) else {
             throw CLITerminalFailure.statusUnconfirmed
         }
-        return .init(config: liveDir.appendingPathComponent("config.json"), revision: revision)
+        return .init(support: support, revision: revision)
     }
 
     /// Terminal accepting the launcher is not yet an authorization page. The one automatic offer is
