@@ -412,6 +412,7 @@ final class Store: ObservableObject {
     init() {
         isDemo = false
         protection = ProtectionController()
+        protection.automaticProtectionBlocked = { [weak self] in self?.busy != nil }
         observeCLIStatusScope()
         appLanguage = Self.loadApplicationLanguage(from: .standard)
         allowBackgroundCLIRenewal = UserDefaults.standard.bool(forKey: "allowBackgroundCLIRenewal")

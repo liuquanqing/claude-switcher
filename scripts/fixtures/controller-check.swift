@@ -374,6 +374,76 @@ actor FixtureGuardWorker: GuardWorking {
   demo.country = "ZZ"; await demo.checkNow()
   require(demo.lastCheckReport?.observation == nil && demo.lastCheckReport?.validationMessage != nil, "invalid diagnostic has no fake observation")
 
+  // A desktop opened outside Switcher is enrolled only with proof of its mode and a later network pass.
+  let enrollSupport = root.appendingPathComponent("automatic-protection")
+  let enrollFiles = SafetyFiles(directory: enrollSupport.appendingPathComponent("ClaudeSwitcher"))
+  for name in ["Claude", "Claude-3p"] {
+    try FileManager.default.createDirectory(at: enrollSupport.appendingPathComponent(name), withIntermediateDirectories: true)
+    try Data(#"{"deploymentMode":"1p"}"#.utf8).write(to: enrollSupport.appendingPathComponent(name + "/claude_desktop_config.json"))
+  }
+  let enrollConfig = SafetyConfig(enabled: true, expectedCountry: "SG", proxyMode: .shadowrocket)
+  let enrollSuite = "claude-switcher-automatic-protection-check-\(UUID().uuidString)"
+  let enrollPreferences = UserDefaults(suiteName: enrollSuite)!
+  defer { enrollPreferences.removePersistentDomain(forName: enrollSuite) }
+  try await Task.sleep(nanoseconds: 20_000_000)
+  var enrollLaunchedAt = Date()
+  func enrollRecord() -> ManagedDesktopSession {
+    let evidence = DesktopModeInspector.evidence(support: enrollSupport)
+    return ManagedDesktopSession(pid: 987_654, launchedAt: enrollLaunchedAt, modeRevision: evidence.revision,
+                                 subscriptionModeMarker: evidence.subscriptionModeMarker)
+  }
+  func enrollReceipt(_ decision: SafetyDecision = SafetyDecision(.allowed, expected: "SG", observed: "SG"), verified: Date = Date(),
+                   explicit: Bool = true) throws {
+    try? FileManager.default.removeItem(at: enrollFiles.managedDesktopURL)
+    var receipt = GuardReceipt(checkedAt: verified, config: enrollConfig, decision: decision, termination: "not_needed",
+                               desktopScope: .subscription, desktopManaged: false)
+    receipt.heartbeatAt = Date(); receipt.fullVerifiedAt = decision.allowed ? verified : nil
+    receipt.supportsUnchangedModeMarker = true; receipt.supportsExplicitPrimaryMode = explicit
+    try enrollFiles.save(receipt, to: enrollFiles.receiptURL)
+  }
+  try enrollReceipt()
+  let enrollController = ProtectionController(testFiles: enrollFiles, worker: FixtureGuardWorker(files: enrollFiles),
+                                            preferences: enrollPreferences, runningDesktop: { enrollRecord() }, observeNetwork: { _ in
+    NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
+  })
+  var enrollBlocked = false
+  enrollController.automaticProtectionBlocked = { enrollBlocked }
+  func settleAutomatic(_ expected: Bool, _ message: String) async throws {
+    if expected {
+      try await waitUntil(message) { enrollController.refreshStatus(); return enrollFiles.loadManagedDesktop() == enrollRecord() }
+    } else {
+      for _ in 0..<12 { enrollController.refreshStatus(); try await Task.sleep(nanoseconds: 25_000_000) }
+      require(enrollFiles.loadManagedDesktop() == nil, message)
+    }
+  }
+  require(enrollController.protectsDesktopAutomatically, "automatic protection starts on")
+  await enrollController.enable()
+  try enrollReceipt()
+  try await settleAutomatic(true, "a proven subscription desktop is enrolled without a click")
+  try enrollReceipt(verified: enrollLaunchedAt.addingTimeInterval(-1))
+  try await settleAutomatic(false, "a network pass from before the launch does not enroll it")
+  require(enrollController.automaticProtectionPending, "the panel says the first check is still due")
+  try enrollReceipt(SafetyDecision(.countryMismatch, expected: "SG", observed: "JP"))
+  try await settleAutomatic(false, "a wrong country never enrolls a desktop the guard would then close")
+  require(!enrollController.automaticProtectionPending, "a refused network is not reported as about to be protected")
+  try enrollReceipt(SafetyDecision(.countryUnknown, expected: "SG"))
+  try await settleAutomatic(false, "an unknown country never enrolls a desktop")
+  try enrollReceipt(explicit: false)
+  try await settleAutomatic(false, "an earlier guard that would drop the record is left to the button")
+  enrollBlocked = true; try enrollReceipt()
+  try await settleAutomatic(false, "an account switch is not interrupted by enrollment")
+  enrollBlocked = false
+  let currentLaunch = enrollLaunchedAt; enrollLaunchedAt = Date().addingTimeInterval(-3600)
+  try enrollReceipt()
+  try await settleAutomatic(false, "a desktop started before its mode marker is left to the button")
+  enrollLaunchedAt = currentLaunch
+  enrollController.setProtectsDesktopAutomatically(false); try enrollReceipt()
+  try await settleAutomatic(false, "turning the preference off stops automatic enrollment")
+  require(!ProtectionController(testFiles: enrollFiles, worker: FixtureGuardWorker(files: enrollFiles), preferences: enrollPreferences).protectsDesktopAutomatically,
+          "the preference survives a restart")
+  enrollController.setProtectsDesktopAutomatically(true)
+  try await settleAutomatic(true, "turning it back on enrolls the desktop again")
+
   // Fresh passing guard receipt syncs into lastCheckReport; newer failing or inconsistent receipts
   // immediately invalidate older green reports; drawer auto-refresh skips only fresh live observations
   // and never overwrites concurrent operation reports or cancels manual exit confirmation early.

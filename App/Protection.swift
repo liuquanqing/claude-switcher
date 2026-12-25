@@ -56,6 +56,14 @@ final class ProtectionController: ObservableObject {
     @Published private(set) var desktopScope: DesktopProtectionScope = .unknown
     @Published private(set) var desktopScopeDetail: String?
     @Published private(set) var desktopManaged = false
+    @Published private(set) var protectsDesktopAutomatically: Bool
+    /// Only the guard's first network check after the desktop started is still missing.
+    @Published private(set) var automaticProtectionPending = false
+    /// The desktop may be about to quit or start, for example during an account switch.
+    var automaticProtectionBlocked: () -> Bool = { false }
+    private static let automaticProtectionKey = "protectsDesktopAutomatically"
+    private let preferences: UserDefaults
+    private let runningDesktop: @MainActor () throws -> ManagedDesktopSession
     @Published private(set) var apiConfiguration: APIConfigurationStatus = .unconfirmed
     private let demo: Bool
     private var demoNetwork = NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
@@ -93,9 +101,15 @@ final class ProtectionController: ObservableObject {
     }
 
     init(demo: Bool = false, testFiles: SafetyFiles? = nil, worker: (any GuardWorking)? = nil,
-         demoScope: DesktopProtectionScope? = nil,
+         demoScope: DesktopProtectionScope? = nil, preferences: UserDefaults = .standard,
+         runningDesktop: (@MainActor () throws -> ManagedDesktopSession)? = nil,
          observeNetwork: ((ProxyMode) async -> NetworkObservation)? = nil) {
         self.demo = demo
+        self.preferences = preferences
+        protectsDesktopAutomatically = demo || preferences.object(forKey: Self.automaticProtectionKey) as? Bool ?? true
+        // Test files never look at the desktop that is really running.
+        self.runningDesktop = runningDesktop ?? (testFiles == nil ? { try currentSubscriptionDesktopRecord() }
+                                                                 : { throw SafetyError("测试未提供桌面进程。") })
         files = testFiles ?? SafetyFiles(directory: FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/ClaudeSwitcher"))
         service = GuardService(files: files, helper: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ClaudeGuard"))
@@ -245,7 +259,34 @@ final class ProtectionController: ObservableObject {
             && receipt.termination != "failed"
     }
 
-    /// Only the explicit Protect This Desktop action can enroll an already running app.
+    func setProtectsDesktopAutomatically(_ value: Bool) {
+        guard value != protectsDesktopAutomatically else { return }
+        protectsDesktopAutomatically = value
+        if !demo { preferences.set(value, forKey: Self.automaticProtectionKey) }
+        automaticProtectionPending = false
+        refreshStatus()
+    }
+
+    /// Enrolls a desktop opened outside Switcher. Anything uncertain is left to the Protect This
+    /// Desktop button: enrolling is what lets the guard quit the app on a later network mismatch.
+    private func protectDesktopAutomatically(config: SafetyConfig, receipt: GuardReceipt) {
+        automaticProtectionPending = false
+        guard !demo, protectsDesktopAutomatically, !desktopManaged, !working, !checking, enabled, guardOnline,
+              desktopScope == .subscription, lastDecision.allowed, !automaticProtectionBlocked(),
+              Self.canProtectDesktop(receipt: receipt, config: config),
+              let record = try? runningDesktop() else { return }
+        let evidence = DesktopModeInspector.evidence(support: files.directory.deletingLastPathComponent())
+        guard record.startedInSubscriptionMode(evidence), files.guardKeepsRecord(for: evidence) else { return }
+        // An earlier pass may describe a network that changed before this launch.
+        guard (receipt.fullVerifiedAt ?? receipt.checkedAt) > record.launchedAt else {
+            automaticProtectionPending = true; return
+        }
+        guard (try? files.loadConfig()) == config,
+              (try? files.save(record, to: files.managedDesktopURL)) != nil else { return }
+        refreshScope()
+    }
+
+    /// The explicit action also covers a running app whose starting mode cannot be proven.
     func protectCurrentDesktop() async {
         guard !working, !checking, !desktopManaged, enabled, guardOnline,
               desktopScope == .subscription, lastDecision.allowed else { return }
@@ -255,6 +296,7 @@ final class ProtectionController: ObservableObject {
         }
         working = true; defer { working = false }
         do {
+            automaticProtectionPending = false
             let record = try currentSubscriptionDesktopRecord()
             guard let config = try? files.loadConfig(), config.enabled,
                   await worker.registered(), enabled, guardOnline, !desktopManaged, !checking,
@@ -334,6 +376,7 @@ final class ProtectionController: ObservableObject {
         if effective.allowed || effective.reason == .disabled { lastOperationRefused = false }
         status = (lastDecision.allowed || guardInRuntimeGrace) ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
         syncDiagnosticFromFreshReceipt(receipt, decision: effective, config: config)
+        protectDesktopAutomatically(config: config, receipt: receipt)
     }
 
     private static func effectiveDecision(for receipt: GuardReceipt, config: SafetyConfig) -> SafetyDecision {

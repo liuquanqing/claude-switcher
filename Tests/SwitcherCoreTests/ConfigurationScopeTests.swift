@@ -284,6 +284,39 @@ final class ConfigurationScopeTests: FixtureTest {
         XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)))
     }
 
+    /// Enrolling a running app without asking needs proof of how it was started, not just today's files.
+    func testAutomaticEnrollmentNeedsAMarkerOlderThanTheLaunch() throws {
+        let preferences = folder.appendingPathComponent("Claude/claude_desktop_config.json")
+        let marker = folder.appendingPathComponent("Claude-3p/claude_desktop_config.json")
+        try writeJSON(["deploymentMode": "1p"], preferences)
+        try writeJSON(["deploymentMode": "1p"], marker)
+        func session(_ evidence: DesktopModeEvidence, launchedAt: Date) -> ManagedDesktopSession {
+            .init(pid: 123, launchedAt: launchedAt, modeRevision: evidence.revision, subscriptionModeMarker: evidence.subscriptionModeMarker)
+        }
+        let settled = DesktopModeInspector.evidence(support: folder), launchedAt = Date().addingTimeInterval(1)
+        XCTAssertTrue(session(settled, launchedAt: launchedAt).startedInSubscriptionMode(settled))
+        XCTAssertFalse(session(settled, launchedAt: Date().addingTimeInterval(-60)).startedInSubscriptionMode(settled),
+                       "the desktop may have started in API mode before the marker was written")
+        // Backdating the contents does not hide that the file was replaced after the launch.
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: marker.path)
+        let backdated = DesktopModeInspector.evidence(support: folder)
+        XCTAssertFalse(session(backdated, launchedAt: Date().addingTimeInterval(-60)).startedInSubscriptionMode(backdated))
+        // A later preferences save leaves the proof intact.
+        try CLIJSON.encode(["deploymentMode": "1p", "preferences": ["width": 2]]).write(to: preferences, options: .atomic)
+        let saved = DesktopModeInspector.evidence(support: folder)
+        XCTAssertTrue(session(backdated, launchedAt: launchedAt).startedInSubscriptionMode(saved))
+        XCTAssertFalse(session(settled, launchedAt: launchedAt).startedInSubscriptionMode(saved), "another marker is another generation")
+        // Without the marker, or through a link, nothing is proven; the button still works.
+        let target = folder.appendingPathComponent("linked-marker.json")
+        try FileManager.default.moveItem(at: marker, to: target)
+        let absent = DesktopModeInspector.evidence(support: folder)
+        XCTAssertTrue(absent.scope == .subscription && !session(absent, launchedAt: launchedAt).startedInSubscriptionMode(absent))
+        try CLIJSON.encode(["locale": "en"]).write(to: preferences, options: .atomic)
+        try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: target)
+        let linked = DesktopModeInspector.evidence(support: folder)
+        XCTAssertTrue(linked.subscriptionModeMarker != nil && !session(linked, launchedAt: launchedAt).startedInSubscriptionMode(linked))
+    }
+
     /// The app must agree with the guard that is running, which may come from an earlier version.
     func testAppIsOnlyAsLenientAsTheRunningGuard() throws {
         let files = SafetyFiles(directory: folder)

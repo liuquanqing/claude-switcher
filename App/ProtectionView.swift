@@ -728,7 +728,9 @@ struct TerminalProtectionCard: View {
     private var guardTitle: String {
         if controller.desktopScope != .subscription { return statusTitle }
         if controller.working { return statusTitle }
-        if offerDesktopProtection { return t("guard.unmanagedShort") }
+        if offerDesktopProtection {
+            return t(controller.automaticProtectionPending ? "guard.automaticPending" : "guard.unmanagedShort")
+        }
         if !controller.enabled { return t("guard.pausedShort") }
         if !controller.guardOnline || controller.lastDecision.reason == .terminationFailed { return statusTitle }
         if !controller.lastDecision.allowed { return statusTitle }

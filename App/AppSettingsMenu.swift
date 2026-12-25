@@ -5,9 +5,11 @@ import AppKit
 struct AppSettingsMenu: View {
     @ObservedObject var store: Store
     @ObservedObject private var connection: CLIConnectionController
+    @ObservedObject private var protection: ProtectionController
 
     init(store: Store) {
         self.store = store
+        self.protection = store.protection
         self.connection = store.cliConnection
     }
     @ObservedObject private var updater = ApplicationUpdater.shared
@@ -17,6 +19,11 @@ struct AppSettingsMenu: View {
 
     private func t(_ key: String) -> String {
         appText(key, language: language)
+    }
+
+    private var automaticProtectionBinding: Binding<Bool> {
+        Binding(get: { protection.protectsDesktopAutomatically },
+                set: { protection.setProtectsDesktopAutomatically($0) })
     }
 
     private var openAtLoginBinding: Binding<Bool> {
@@ -97,6 +104,11 @@ struct AppSettingsMenu: View {
             }
             .help(t("settings.cliSharingHelp"))
             Divider()
+            Toggle(isOn: automaticProtectionBinding) {
+                Label(t("settings.automaticProtection"), systemImage: "checkmark.shield")
+            }
+                .toggleStyle(.checkbox)
+                .help(t("settings.automaticProtectionHelp"))
             Toggle(isOn: openAtLoginBinding) {
                 Label(t("settings.openAtLogin"), systemImage: "arrow.up.forward.app")
             }

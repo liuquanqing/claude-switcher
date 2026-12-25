@@ -29,6 +29,13 @@ public struct ManagedDesktopSession: Codable, Equatable, Sendable {
         return modeRevision == observedRevision || (allowUnchangedModeMarker &&
             subscriptionModeMarker != nil && subscriptionModeMarker == evidence.subscriptionModeMarker)
     }
+    /// Today's configuration alone does not say how a running app was started. API mode needs both
+    /// mode files, so a 1p marker untouched since before the launch rules that mode out.
+    public func startedInSubscriptionMode(_ evidence: DesktopModeEvidence) -> Bool {
+        guard authorizes(evidence), subscriptionModeMarker != nil,
+              let settledAt = evidence.subscriptionModeSettledAt else { return false }
+        return settledAt < launchedAt
+    }
 }
 
 public struct CLIIdentity: Codable, Equatable, Sendable {

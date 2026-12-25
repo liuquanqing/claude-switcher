@@ -225,8 +225,11 @@ public struct DesktopModeEvidence: Equatable, Sendable {
     public let modeSignature: String?
     /// The preferences file itself says which mode is selected.
     public let primaryNamesMode: Bool
+    /// When the explicit 1p marker last changed; nil when that cannot be told, such as through a link.
+    public let subscriptionModeSettledAt: Date?
     public init(scope: DesktopProtectionScope, revision: String?, subscriptionModeMarker: String? = nil,
-                modeSignature: String? = nil, primaryNamesMode: Bool = false) {
+                modeSignature: String? = nil, primaryNamesMode: Bool = false, subscriptionModeSettledAt: Date? = nil) {
+        self.subscriptionModeSettledAt = subscriptionModeSettledAt
         self.primaryNamesMode = primaryNamesMode
         self.scope = scope; self.revision = revision; self.subscriptionModeMarker = subscriptionModeMarker
         self.modeSignature = modeSignature
@@ -260,7 +263,7 @@ public enum DesktopModeInspector {
     /// from API to 1p does not silently re-authorize an old process record.
     public static func evidence(support: URL) -> DesktopModeEvidence {
         var documents: [Data] = [], generations = Data()
-        var primaryIsSubscription = false, primaryNamesMode = false, subscriptionMarker: String?
+        var primaryIsSubscription = false, primaryNamesMode = false, subscriptionMarker: String?, settledAt: Date?
         var modes: [String] = []
         for root in ["Claude", "Claude-3p"] {
             let path = support.appendingPathComponent(root + "/claude_desktop_config.json")
@@ -294,6 +297,12 @@ public enum DesktopModeInspector {
                     // A primary file without a mode keeps the rule every earlier guard already applies.
                     else if object["deploymentMode"] as? String == "1p", !(primaryNamesMode && isSymbolicLink(path)) {
                         subscriptionMarker = SHA256.hash(data: fileGeneration).map { String(format: "%02x", $0) }.joined()
+                        if !isSymbolicLink(path) {
+                            // The status-change time also moves when a file is renamed into place or its times are set.
+                            settledAt = [after.st_mtimespec, after.st_ctimespec].map {
+                                Date(timeIntervalSince1970: Double($0.tv_sec) + Double($0.tv_nsec) / 1_000_000_000)
+                            }.max()
+                        }
                     }
                 }
             }
@@ -309,9 +318,11 @@ public enum DesktopModeInspector {
         // 1p in it (Desktop 20 writes one). That alone does not revoke consent: API mode needs
         // both files, so the complete generation of the explicit 1p marker, including inode
         // and timestamps, still detects a round trip.
+        let explicit = scope == .subscription && primaryIsSubscription
         return .init(scope: scope, revision: revision,
-                     subscriptionModeMarker: scope == .subscription && primaryIsSubscription ? subscriptionMarker : nil,
+                     subscriptionModeMarker: explicit ? subscriptionMarker : nil,
                      modeSignature: scope == .unknown ? nil : modes.joined(separator: ";"),
-                     primaryNamesMode: primaryNamesMode)
+                     primaryNamesMode: primaryNamesMode,
+                     subscriptionModeSettledAt: explicit ? settledAt : nil)
     }
 }
