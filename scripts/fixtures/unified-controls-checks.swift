@@ -504,7 +504,7 @@ private extension CLIConnectionOperations {
     following.profiles[0].snapshot?.fetchedAt = Date()
     await following.continueWithTerminalSignIn()
     require(link.phase != .waitingForLogin, "a fresh quota sample is not an identity check")
-    following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount) }
+    following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount, revision: "demo") }
     following.cliRouteError = "fixture leftover account text"
     require(following.followPrompt == .login, "leftover account text does not turn sign-in into a recheck")
     following.cliRouteError = nil
@@ -515,7 +515,7 @@ private extension CLIConnectionOperations {
     require(link.phase == .waitingForLogin && !following.accountSwitchLocked, "checking an unfinished automatic page keeps the account list free")
     link.cancelWaiting()
     newDesktopSignIn()
-    following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount) }
+    following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount, revision: "demo") }
     await following.continueWithTerminalSignIn()
     require(link.phase != .waitingForLogin, "a dismissed page is not opened again by itself")
     await link.reSignInIsolated(for: .init(profile: following.current, identity: following.active!.snapshot!.identity))
@@ -750,6 +750,15 @@ private extension CLIConnectionOperations {
     isoStatus = .different
     await isoRecovery.retryWaitingSignIn()
     require(isoRecovery.phase == .mismatched && isoLaunches == [.signIn], "retrying an ordinary sign-in still never replaces another account")
+    isoLaunches = []
+    await isoRecovery.reSignInIsolated(for: isoExpected)
+    require(isoLaunches == [.signIn], "an explicit re-sign-in may replace the other account")
+    isoRecovery.cancelWaiting(); isoStatus = .notLoggedIn; isoLaunches = []
+    await isoRecovery.choose(.isolated)
+    isoStatus = .different
+    await isoRecovery.retryWaitingSignIn()
+    require(isoRecovery.phase == .mismatched && isoLaunches == [.signIn],
+            "an earlier re-sign-in lends no permission to replace to a later ordinary one")
     isoLaunches = []
     await isoRecovery.reSignInIsolated(for: isoExpected)
     require(isoRecovery.phase == .waitingForLogin && isoLaunches == [.signIn] && isoSaves == 0 && isoStoredBinding == nil,

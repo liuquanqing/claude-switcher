@@ -15,9 +15,9 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
     private struct Desktop: Equatable, Sendable { let account: String?; let signedIn: Bool }
     private var pendingSince = Date.distantPast
     /// A saved identity may name an organization the desktop has since left, even when the account ID
-    /// is unchanged. It counts only once the desktop's current login has confirmed it after the event.
-    private var identityVerified = false
-    public var awaitsDesktopIdentity: Bool { pending != nil && !identityVerified }
+    /// is unchanged. It counts only for the exact desktop login that confirmed it after the event.
+    private var verifiedRevision: String?
+    public var awaitsDesktopIdentity: Bool { pending != nil && verifiedRevision == nil }
     /// Accounts already offered automatic sign-in. Cleared by a verified terminal login,
     /// so an ignored or cancelled page is never reopened by itself.
     public private(set) var offered: Set<String>
@@ -40,19 +40,21 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
         guard !previous.signedIn || previous.account != id, !offered.contains(id) else { return }
         pending = id
         pendingSince = now
-        identityVerified = false
+        verifiedRevision = nil
     }
 
-    /// The desktop's current login was just confirmed to belong to `account`.
-    public mutating func didVerifyDesktop(account: String) {
-        if pending == Self.key(account) { identityVerified = true }
+    /// The desktop login identified by `revision` was just confirmed to belong to `account`.
+    public mutating func didVerifyDesktop(account: String, revision: String) {
+        if pending == Self.key(account) { verifiedRevision = revision }
     }
 
-    public mutating func next(account: String?, terminal: Terminal, now: Date = Date()) -> Step {
+    /// `revision` identifies the desktop login on disk right now.
+    public mutating func next(account: String?, revision: String?, terminal: Terminal, now: Date = Date()) -> Step {
         guard let pending else { return .none }
         guard now.timeIntervalSince(pendingSince) <= Self.lifetime else { self.pending = nil; return .none }
         // The verified desktop identity can lag behind the sign-in that produced it.
-        guard let account, Self.key(account) == pending, identityVerified else { return .wait }
+        if verifiedRevision != revision { verifiedRevision = nil }
+        guard let account, Self.key(account) == pending, verifiedRevision != nil else { return .wait }
         switch terminal {
         case .unknown: return .wait
         case .signedOut: return .start

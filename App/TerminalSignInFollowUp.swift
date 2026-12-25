@@ -31,6 +31,10 @@ import SwitcherCore
         updateTerminalSignIn { $0.observeDesktop(account: seen.desktopAccountID, signedIn: seen.desktopSignedIn, switched: true) }
     }
 
+    private var desktopLoginRevision: String? {
+        isDemo ? "demo" : try? DesktopUsageContext.read(profile: current, directory: liveDir).loginRevision
+    }
+
     /// Terminal accepting the launcher is not yet an authorization page. The one automatic offer is
     /// used up only when the official sign-in has really started.
     @discardableResult private func recordStartedSignIn() -> Bool {
@@ -50,7 +54,7 @@ import SwitcherCore
         let identity = active?.snapshot?.identity
         let confirmed = identity.map { $0.isComplete && (isDemo || desktopMatchesCLI($0)) } ?? false
         guard terminalSignIn.next(account: confirmed ? identity?.accountID : nil,
-                                  terminal: terminalSignInState) == .start,
+                                  revision: desktopLoginRevision, terminal: terminalSignInState) == .start,
               !terminalSelectionBusy, let identity, let account = identity.accountID,
               // Sign in exactly where the status was read: the routed directory, or the account's own
               // directory when only leftover account text blocks its route.

@@ -224,6 +224,22 @@ import SwitcherCore
         _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
         preconditionFailure("bad route must not query desktop usage")
     } catch { require(events.isEmpty, "bad route stops before credential access or HTTP calls") }
+    // A brand-new desktop account: its identity must survive a rate-limited quota request.
+    revokeBeforeCommit = false
+    desktop.profiles[0].snapshot = nil
+    newSignIn()
+    prepared = .init(context: prepared.context, authorizeRoute: {}, readAccess: prepared.readAccess, get: { endpoint, _ in
+        guard endpoint == .profile else { throw DesktopUsageHTTPFailure(status: 429, retryAfter: nil) }
+        return try CLIJSON.encode(["account": ["uuid": owner.accountID!], "organization": ["uuid": owner.organizationID!]])
+    })
+    do {
+        _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
+        preconditionFailure("a rate-limited quota request is still a failure")
+    } catch {
+        require(desktop.active?.snapshot?.identity.samePrincipal(as: owner) == true
+                && desktop.active?.snapshot?.session == nil && !desktop.terminalSignIn.awaitsDesktopIdentity,
+                "a verified first identity is kept without inventing quota when the quota request is rate limited")
+    }
     do {
         _ = try DesktopUsageHTTP.body("HTTP/2 429\r\nRetry-After: 120\r\n\r\n{}", now: desktopTime)
         preconditionFailure("429 cannot be considered usage")

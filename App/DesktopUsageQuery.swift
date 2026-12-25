@@ -192,7 +192,13 @@ struct DesktopUsageContext: Equatable {
         }
         try assertCurrent()
         // `assertCurrent` ties this identity to the login on disk right now, whatever the quota request returns.
-        if name == selected, let account = identity.accountID { updateTerminalSignIn { $0.didVerifyDesktop(account: account) } }
+        if name == selected, let account = identity.accountID {
+            // A first identity is useful on its own; a rate-limited quota request must not discard it.
+            if saved?.identity.isComplete != true {
+                try applyVerifiedDesktopIdentity(name: name, identity: identity, tokenDigest: digest, plan: plan)
+            }
+            updateTerminalSignIn { $0.didVerifyDesktop(account: account, revision: before.loginRevision) }
+        }
         lastRefreshDiagnostics?.desktopUsageStages.append("readingDesktopUsage")
         lastRefreshDiagnostics?.freshQuotaRequests += 1
         let sample = try SubscriptionUsageSample.read(await ops.get(.usage, access))

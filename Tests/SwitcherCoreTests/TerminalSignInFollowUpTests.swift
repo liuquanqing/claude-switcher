@@ -8,17 +8,17 @@ final class TerminalSignInFollowUpTests: XCTestCase {
         var flow = TerminalSignInFollowUp(offered: offered)
         flow.observeDesktop(account: nil, signedIn: false, now: now)
         flow.observeDesktop(account: account, signedIn: true, now: now)
-        flow.didVerifyDesktop(account: account)
+        flow.didVerifyDesktop(account: account, revision: "r1")
         return flow
     }
 
     func testNewDesktopSignInStartsOnceTheTerminalIsKnownToBeSignedOut() {
         var flow = signedIn("ACCT-A")
-        XCTAssertEqual(flow.next(account: nil, terminal: .unknown, now: now), .wait)
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .unknown, now: now), .wait)
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now), .start)
+        XCTAssertEqual(flow.next(account: nil, revision: "r1", terminal: .unknown, now: now), .wait)
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .unknown, now: now), .wait)
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now), .start)
         flow.didAttempt(account: "acct-a", opened: true)
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now), .none)
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now), .none)
     }
 
     func testStateFoundAtLaunchAndTokenRefreshAreNotSignIns() {
@@ -46,9 +46,9 @@ final class TerminalSignInFollowUpTests: XCTestCase {
         XCTAssertEqual(flow.pending, "acct-b")
         flow.didAttempt(account: "acct-a", opened: false)
         XCTAssertEqual(flow.pending, "acct-b", "a late result for the old account keeps the new request")
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now), .wait)
-        flow.didVerifyDesktop(account: "acct-b")
-        XCTAssertEqual(flow.next(account: "acct-b", terminal: .signedOut, now: now), .start)
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now), .wait)
+        flow.didVerifyDesktop(account: "acct-b", revision: "r1")
+        XCTAssertEqual(flow.next(account: "acct-b", revision: "r1", terminal: .signedOut, now: now), .start)
         flow.observeDesktop(account: nil, signedIn: false, now: now)
         XCTAssertNil(flow.pending)
     }
@@ -59,17 +59,21 @@ final class TerminalSignInFollowUpTests: XCTestCase {
         flow.observeDesktop(account: "acct-a", signedIn: false, now: now)
         flow.observeDesktop(account: "acct-a", signedIn: true, now: now)
         XCTAssertTrue(flow.awaitsDesktopIdentity)
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now), .wait)
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now), .wait)
         flow.observeDesktop(account: "acct-b", signedIn: true, switched: true, now: now)
-        flow.didVerifyDesktop(account: "acct-b")
-        XCTAssertEqual(flow.next(account: "acct-b", terminal: .signedOut, now: now), .start)
+        flow.didVerifyDesktop(account: "acct-b", revision: "r1")
+        XCTAssertEqual(flow.next(account: "acct-b", revision: "r1", terminal: .signedOut, now: now), .start)
         flow.observeDesktop(account: "acct-a", signedIn: true, switched: true, now: now)
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now), .wait)
-        flow.didVerifyDesktop(account: "acct-b")
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now), .wait)
-        flow.didVerifyDesktop(account: "ACCT-A")
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now), .wait)
+        flow.didVerifyDesktop(account: "acct-b", revision: "r1")
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now), .wait)
+        flow.didVerifyDesktop(account: "ACCT-A", revision: "r1")
         XCTAssertFalse(flow.awaitsDesktopIdentity)
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now), .start)
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r2", terminal: .signedOut, now: now), .wait,
+                       "another desktop login under the same account ID needs its own check")
+        XCTAssertTrue(flow.awaitsDesktopIdentity)
+        flow.didVerifyDesktop(account: "acct-a", revision: "r1")
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now), .start)
     }
 
     func testASwitchByThisAppIsAnEventEvenWithoutAReadableBaseline() {
@@ -109,15 +113,15 @@ final class TerminalSignInFollowUpTests: XCTestCase {
     func testSignedInOrForeignTerminalIsLeftAlone() {
         for terminal in [TerminalSignInFollowUp.Terminal.signedIn, .notOurs] {
             var flow = signedIn()
-            XCTAssertEqual(flow.next(account: "acct-a", terminal: terminal, now: now), .none)
+            XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: terminal, now: now), .none)
             XCTAssertNil(flow.pending)
         }
     }
 
     func testAnUnmetRequestLapses() {
         var flow = signedIn()
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now.addingTimeInterval(900)), .start)
-        XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now.addingTimeInterval(901)), .none)
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now.addingTimeInterval(900)), .start)
+        XCTAssertEqual(flow.next(account: "acct-a", revision: "r1", terminal: .signedOut, now: now.addingTimeInterval(901)), .none)
         XCTAssertNil(flow.pending)
     }
 

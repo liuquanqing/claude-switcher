@@ -360,7 +360,8 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         }
     }
     private func complete(_ status: CLIBindingStatus, binding: CLIBinding, access: CLIConnectionAccess,
-                          context: CLIConnectionContext, generation: Int) async throws {
+                          context: CLIConnectionContext, generation: Int, replacing: Bool = false) async throws {
+        signInReplaces = replacing // Permission belongs to this one sign-in; every other entry resets it.
         if status == .matched, binding.choice == .defaultLogin {
             restoreBlockedFor.remove(context.profile)
             await backupDefaultLogin(context, generation: generation)
@@ -462,7 +463,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         contextDidChange()
         guard !isBusy, let context, context == expected, context.identity.isComplete else { return }
         let generation = self.generation
-        phase = .checking; clearFeedback(); signInIsAutomatic = false; signInReplaces = replacing
+        phase = .checking; clearFeedback(); signInIsAutomatic = false
         do {
             let candidate = try retry ?? (binding?.choice == .isolated ? binding : nil)
                 ?? operations.make(.isolated, context.identity)
@@ -495,7 +496,8 @@ enum CLITerminalIntent: Equatable { case open, signIn }
             } else {
                 pendingLoginBinding = nil
             }
-            try await complete(.notLoggedIn, binding: candidate, access: access, context: context, generation: generation)
+            try await complete(.notLoggedIn, binding: candidate, access: access, context: context, generation: generation,
+                               replacing: replacing)
         } catch {
             guard stillCurrent(context, generation: generation) else { return }
             recordFailure(error)
@@ -508,7 +510,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         contextDidChange()
         guard !isBusy, phase != .waitingForLogin, let context, context == expected, context.identity.isComplete else { return }
         let generation = self.generation
-        phase = .checking; clearFeedback(); signInReplaces = false
+        phase = .checking; clearFeedback()
         pendingLoginBinding = nil
         do {
             let candidate = try binding.flatMap { $0.choice == choice ? $0 : nil } ?? operations.make(choice, context.identity)
