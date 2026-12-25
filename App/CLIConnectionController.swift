@@ -41,7 +41,10 @@ enum CLITerminalIntent: Equatable { case open, signIn }
 
 @MainActor final class CLIConnectionController: ObservableObject {
     enum Phase { case unlinked, checking, choosing, opening, waitingForLogin, matched, mismatched, unconfirmed, failed }
-    @Published private(set) var phase: Phase = .unlinked
+    @Published private(set) var phase: Phase = .unlinked {
+        // A finished login settles the automatic sign-in; nothing later may count it again.
+        didSet { if phase == .matched { signInIsAutomatic = false } }
+    }
     @Published private(set) var choice: CLIBindingChoice?
     @Published private(set) var detail: String?
     @Published private(set) var routeDecision: SafetyDecision?
@@ -64,7 +67,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     var isBusy: Bool { phase == .checking || phase == .opening }
     var startedAutomaticSignIn: String? {
         // A failed check does not undo a page that did open; only a finished login settles it.
-        guard signInIsAutomatic, !isBusy, phase != .matched, operations.signInStarted() else { return nil }
+        guard signInIsAutomatic, !isBusy, operations.signInStarted() else { return nil }
         return context?.identity.accountID
     }
     private let operations: CLIConnectionOperations

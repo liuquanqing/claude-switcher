@@ -182,9 +182,10 @@ public struct AuthenticationConfiguration: Equatable, Sendable {
         return Self(otherAuthentication: other, unsupportedStorage: custom, malformed: bad,
                     fileCredentialsPresent: fallbackPresent, customDirectory: custom)
     }
-    /// Returns classification only. No key, provider URL or settings contents are logged.
-    public static func read(home: URL, cwd: URL, environment: [String: String],
-                            managedSettings: URL? = URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json")) -> Self {
+    public static let managedSettingsFile = URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json")
+
+    /// Every settings file `read` consults, without duplicates.
+    public static func settingsFiles(home: URL, cwd: URL, managedSettings: URL? = managedSettingsFile) -> [URL] {
         var paths = [home.appendingPathComponent(".claude/settings.json")]
         if let managedSettings { paths.append(managedSettings) }
         var directory = cwd.standardizedFileURL
@@ -194,8 +195,15 @@ public struct AuthenticationConfiguration: Equatable, Sendable {
             if directory == home.standardizedFileURL || directory.path == "/" { break }
             directory.deleteLastPathComponent()
         }
-        var seen = Set<String>(), documents: [Data] = [], unreadable = false
-        for path in paths where seen.insert(path.path).inserted {
+        var seen = Set<String>()
+        return paths.filter { seen.insert($0.path).inserted }
+    }
+
+    /// Returns classification only. No key, provider URL or settings contents are logged.
+    public static func read(home: URL, cwd: URL, environment: [String: String],
+                            managedSettings: URL? = managedSettingsFile) -> Self {
+        var documents: [Data] = [], unreadable = false
+        for path in settingsFiles(home: home, cwd: cwd, managedSettings: managedSettings) {
             do { documents.append(try Data(contentsOf: path)) }
             catch let e as CocoaError where e.code == .fileReadNoSuchFile { continue }
             catch { unreadable = true }

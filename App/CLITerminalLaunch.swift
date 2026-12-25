@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwitcherCore
 
 enum CLITerminalFailure: LocalizedError {
@@ -67,7 +68,19 @@ enum CLITerminalLaunch {
         return "/usr/bin/env " + unset + " " + directory + routing + marker + quote(executable.path)
     }
     /// The exact desktop login an automatic window was prepared for, inside the desktop's support folder.
-    struct DesktopLoginPin { let support: URL; let revision: String }
+    struct DesktopLoginPin {
+        let support: URL
+        let revision: String
+        let settings: [(file: URL, digest: String)]
+
+        init(support: URL, revision: String, settingsFiles: [URL]) throws {
+            self.support = support; self.revision = revision
+            settings = try settingsFiles.map { file in
+                do { return (file, SHA256.hash(data: try Data(contentsOf: file)).map { String(format: "%02x", $0) }.joined()) }
+                catch let error as CocoaError where error.code == .fileReadNoSuchFile { return (file, "absent") }
+            }
+        }
+    }
 
     static func script(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy,
                        intent: CLITerminalIntent = .open, authorizationInstructions: String = "",
@@ -125,6 +138,9 @@ enum CLITerminalLaunch {
             // Terminal may start long after the app's checks, or after the app has quit. Nobody clicked for
             // this window, so the launcher itself goes on only while this directory is still signed out and
             // the desktop still holds the login it was prepared for. The credential stays inside one pipe.
+            lines.append("__cs_state=\"$(" + launch + " --setting-sources '' auth status --json 2>/dev/null </dev/null)\"")
+            lines.append("__cs_state=\"${__cs_state//[[:space:]]/}\"")
+            // The query above may be slow, so everything read from disk comes after it.
             // Mode files follow DesktopModeInspector: absent, "1p" or no mode at all is a subscription.
             lines.append("__cs_mode=ok")
             lines.append("for __cs_file in " + ["Claude", "Claude-3p"].map {
@@ -134,8 +150,12 @@ enum CLITerminalLaunch {
             lines.append("  __cs_value=\"$(/usr/bin/plutil -extract deploymentMode raw -n -o - \"$__cs_file\" 2>&1)\"")
             lines.append("  [[ \"$__cs_value\" == 1p || \"$__cs_value\" == *'No value at that key path'* ]] || __cs_mode=changed")
             lines.append("done")
-            lines.append("__cs_state=\"$(" + launch + " --setting-sources '' auth status --json 2>/dev/null </dev/null)\"")
-            lines.append("__cs_state=\"${__cs_state//[[:space:]]/}\"")
+            // Settings that passed the app's authentication check must be the very same files.
+            for item in desktopLogin.settings {
+                lines.append("if [[ -e " + quote(item.file.path) + " || -L " + quote(item.file.path) + " ]]; then __cs_value=\"$(/usr/bin/shasum -a 256 < "
+                    + quote(item.file.path) + " 2>/dev/null)\"; else __cs_value=absent; fi")
+                lines.append("[[ \"${__cs_value%% *}\" == " + quote(item.digest) + " ]] || __cs_mode=changed")
+            }
             lines.append("__cs_desktop=\"$(/usr/bin/plutil -extract 'oauth:tokenCacheV2' raw -n -o - " + quote(desktopLogin.support.appendingPathComponent("Claude/config.json").path)
                 + " 2>/dev/null | /usr/bin/shasum -a 256)\"")
             lines.append("if [[ $__cs_mode != ok || \"${__cs_desktop%% *}\" != " + quote(desktopLogin.revision)

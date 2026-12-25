@@ -664,7 +664,9 @@ private extension CLIConnectionOperations {
     for name in ["Claude", "Claude-3p"] {
         try FileManager.default.createDirectory(at: pinnedSupport.appendingPathComponent(name), withIntermediateDirectories: true)
     }
-    let pin = CLITerminalLaunch.DesktopLoginPin(support: pinnedSupport, revision: desktopTokenDigest("djEwfixture+/=="))
+    let pinnedSettings = [root.appendingPathComponent("pinned settings.json"), root.appendingPathComponent("pinned-absent.json")]
+    try "{\"theme\":\"dark\"}".write(to: pinnedSettings[0], atomically: true, encoding: .utf8)
+    let pin = try CLITerminalLaunch.DesktopLoginPin(support: pinnedSupport, revision: desktopTokenDigest("djEwfixture+/=="), settingsFiles: pinnedSettings)
     let empty = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}", kept: String? = "djEwfixture+/=="
     let sub = "{\"deploymentMode\":\"1p\"}", api = "{\"deploymentMode\":\"3p\"}"
     let guardedCases: [(String, String?, [String?], Bool)] = [
@@ -702,6 +704,33 @@ private extension CLIConnectionOperations {
         require(FileManager.default.fileExists(atPath: ranMarker.path) == goesOn && run.status == (goesOn ? 0 : 78),
                 "an automatic launcher signs in only for the same desktop login and an empty directory (\(index))")
         CLILoginDiagnostics.cleanupAttemptFiles(guarded)
+    }
+    // Changes made while the official status query is still running are seen as well.
+    let modeFile = pinnedSupport.appendingPathComponent("Claude-3p/claude_desktop_config.json").path
+    for (index, change) in [":", "printf '%s' '\(api)' > \"$MODE\"", "printf '{}' > '\(pinnedSettings[0].path)'",
+                            "printf '{}' > '\(pinnedSettings[1].path)'", "rm '\(pinnedSettings[0].path)'"].enumerated() {
+        try? FileManager.default.removeItem(at: ranMarker); try? FileManager.default.removeItem(atPath: modeFile)
+        try? FileManager.default.removeItem(at: pinnedSettings[1])
+        try "{\"theme\":\"dark\"}".write(to: pinnedSettings[0], atomically: true, encoding: .utf8)
+        try CLIJSON.encode(["oauth:tokenCacheV2": "djEwfixture+/=="]).write(to: pinnedConfig)
+        let slow = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-slow-\(index)")
+        try """
+        #!/bin/sh
+        MODE="\(modeFile)"
+        case "$*" in
+          *"auth status --json") \(change); printf '%s' '\(empty)'; exit 1 ;;
+          *"auth login --claudeai") : > '\(ranMarker.path)'; exit 0 ;;
+        esac
+        """.write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+        try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy, intent: .signIn,
+                                    authorizationInstructions: directions, attempt: slow, english: false, desktopLogin: pin)
+            .write(to: failLauncher, atomically: true, encoding: .utf8)
+        let run = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
+            arguments: [failLauncher.path], inherited: ["HOME": quotedHome.path], timeoutSeconds: 5, graceSeconds: 1)
+        require(FileManager.default.fileExists(atPath: ranMarker.path) == (index == 0) && run.status == (index == 0 ? 0 : 78),
+                "a change during the status query stops the automatic launcher (\(index))")
+        CLILoginDiagnostics.cleanupAttemptFiles(slow)
     }
     // On success, both raw debug log, result file, and launcher script are cleaned up.
     let attemptOk = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-ok")
@@ -820,6 +849,12 @@ private extension CLIConnectionOperations {
     await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
     require(automatic.phase == .waitingForLogin && automatic.signInIsAutomatic && isoLaunches == [.signIn] && isoSaves == 0,
             "automatic sign-in opens one official page and saves nothing before verification")
+    isoStatus = .matched
+    await automatic.confirmLogin()
+    require(automatic.phase == .matched && !automatic.signInIsAutomatic && automatic.startedAutomaticSignIn == nil,
+            "a finished automatic login can never use up a later offer")
+    automatic.resetChoice(); isoStatus = .notLoggedIn; isoLaunches = []; isoSaves = 0; isoStoredBinding = nil
+    await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
     await automatic.retryWaitingSignIn()
     require(automatic.phase == .waitingForLogin && !automatic.signInIsAutomatic, "a retry click makes the sign-in the user's own")
     isoStatus = .notLoggedIn; isoLaunches = []; isoCleared = 0

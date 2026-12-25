@@ -43,7 +43,12 @@ import SwitcherCore
               terminalSignIn.isVerified(account: binding.identity.accountID, revision: revision) else {
             throw CLITerminalFailure.statusUnconfirmed
         }
-        return .init(support: support, revision: revision)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let pin = try CLITerminalLaunch.DesktopLoginPin(support: support, revision: revision,
+            settingsFiles: isDemo ? [] : AuthenticationConfiguration.settingsFiles(home: home, cwd: home))
+        // Pin first, then check: the approved settings are exactly the pinned ones or newer, never older.
+        guard isDemo || cliConfiguration().allowsSubscriptionMutation else { throw CLITerminalFailure.statusUnconfirmed }
+        return pin
     }
 
     /// Terminal accepting the launcher is not yet an authorization page. The one automatic offer is
