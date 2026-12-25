@@ -239,6 +239,8 @@ final class ConfigurationScopeTests: FixtureTest {
         try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: target)
         let linked = DesktopModeInspector.evidence(support: folder)
         XCTAssertTrue(linked.scope == .subscription && linked.subscriptionModeMarker == nil)
+        try CLIJSON.encode(["locale": "en"]).write(to: preferences, options: .atomic)
+        XCTAssertNotNil(DesktopModeInspector.evidence(support: folder).subscriptionModeMarker, "earlier guards keep this record, so the app must too")
     }
 
     func testMarkerChangeAndAPIRoundTripNeverReuseTheStableMarker() throws {

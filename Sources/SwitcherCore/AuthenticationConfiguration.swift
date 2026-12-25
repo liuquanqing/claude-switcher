@@ -291,7 +291,8 @@ public enum DesktopModeInspector {
                         primaryNamesMode = object["deploymentMode"] != nil
                     }
                     // The generation above follows a link to its target, so a redirected link would not show.
-                    else if object["deploymentMode"] as? String == "1p", !isSymbolicLink(path) {
+                    // A primary file without a mode keeps the rule every earlier guard already applies.
+                    else if object["deploymentMode"] as? String == "1p", !(primaryNamesMode && isSymbolicLink(path)) {
                         subscriptionMarker = SHA256.hash(data: fileGeneration).map { String(format: "%02x", $0) }.joined()
                     }
                 }
