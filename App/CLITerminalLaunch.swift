@@ -448,6 +448,8 @@ enum CLITerminalLaunch {
                 choice == .defaultLogin ? home.appendingPathComponent(".claude.json") : directory.appendingPathComponent(".claude.json")
             }
             let defaultSignedOut = self.cliStatus == .needsLogin && self.cliStatusCheckedAt != nil
+            // With routing on, the published status describes this account's own directory.
+            let isolatedSignedOut = defaultSignedOut && self.cliRoutingEnabled
             do {
                 if let binding {
                     if binding.choice == .defaultLogin && defaultSignedOut { return .notPrepared }
@@ -455,7 +457,8 @@ enum CLITerminalLaunch {
                     if binding.choice == .defaultLogin, record == nil { return .notPrepared }
                     return CLILocalRecordPolicy.assess(binding: binding,
                         bindingMetadata: record,
-                        defaultMetadata: nil, isolatedMetadata: nil, expected: identity)
+                        defaultMetadata: nil, isolatedMetadata: nil, expected: identity,
+                        isolatedSignedOut: isolatedSignedOut)
                 }
                 var isolated: CLIIdentity?
                 let candidate = try CLIBinding.directory(for: .isolated, identity: identity, home: home)
@@ -466,7 +469,7 @@ enum CLITerminalLaunch {
                 let defaultMeta = defaultSignedOut ? nil : try metadata(home.appendingPathComponent(".claude.json"))
                 return CLILocalRecordPolicy.assess(binding: nil, bindingMetadata: nil,
                     defaultMetadata: defaultMeta,
-                    isolatedMetadata: isolated, expected: identity)
+                    isolatedMetadata: isolated, expected: identity, isolatedSignedOut: isolatedSignedOut)
             } catch { return .unconfirmed }
         }, hasRecoverableBackup: { [weak self] expected in
             guard let self, !self.isDemo, !self.cliRoutingEnabled, self.current == expected.profile,

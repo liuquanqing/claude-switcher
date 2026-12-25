@@ -472,6 +472,48 @@ private extension CLIConnectionOperations {
     require(gated.cliShimInstalled == installed && gated.terminalChangeLocked, "status check disables settings and one-shot open")
     gated.cliStatusRefreshing = false
     require(!gated.terminalChangeLocked, "controls unlock after the status check")
+
+    // A new desktop sign-in continues with the terminal once, and never blocks changing accounts.
+    let following = Store(demo: true)
+    following.cliShimInstalled = true
+    let desktopAccount = following.active!.snapshot!.identity.accountID!
+    func desktop(_ account: String?, _ signedIn: Bool) -> LocalAccountObservation {
+        LocalAccountObservation(desktopAccountID: account, fingerprint: "fixture-\(account ?? "none")-\(signedIn)",
+                                desktopSignedIn: signedIn)
+    }
+    var pagesOpened = 0
+    let openPage: () async -> Void = {
+        pagesOpened += 1
+        await following.cliConnection.reSignInIsolated(for: .init(profile: following.current,
+                                                                  identity: following.active!.snapshot!.identity))
+    }
+    following.cliStatus = .needsLogin; following.cliStatusCheckedAt = Date()
+    _ = following.applyLocalAccountObservation(desktop(desktopAccount, true))
+    await following.continueWithTerminalSignIn(open: openPage)
+    require(pagesOpened == 0, "a login that already existed at launch never opens a page")
+    _ = following.applyLocalAccountObservation(desktop(nil, false))
+    _ = following.applyLocalAccountObservation(desktop(desktopAccount, true))
+    following.cliStatus = .unverified; following.cliStatusCheckedAt = nil
+    await following.continueWithTerminalSignIn(open: openPage)
+    require(pagesOpened == 0 && following.terminalSignIn.pending != nil, "an unknown terminal status waits instead of guessing")
+    following.cliStatus = .needsLogin; following.cliStatusCheckedAt = Date()
+    require(following.followPrompt == .login, "a checked signed-out terminal asks for sign-in")
+    following.cliRouteError = "fixture leftover account text"
+    require(following.followPrompt == .login, "leftover account text does not turn sign-in into a recheck")
+    following.cliRouteError = nil
+    await following.continueWithTerminalSignIn(open: openPage)
+    require(pagesOpened == 1 && following.cliConnection.phase == .waitingForLogin,
+            "a new desktop sign-in opens the terminal authorization page")
+    require(following.terminalChangeLocked && !following.accountSwitchLocked,
+            "an automatic page never locks the account list")
+    following.cliConnection.cancelWaiting()
+    await following.continueWithTerminalSignIn(open: openPage)
+    _ = following.applyLocalAccountObservation(desktop(nil, false))
+    _ = following.applyLocalAccountObservation(desktop(desktopAccount, true))
+    await following.continueWithTerminalSignIn(open: openPage)
+    require(pagesOpened == 1 && !following.terminalSignInIsAutomatic, "a dismissed page is not opened again by itself")
+    await openPage()
+    require(following.accountSwitchLocked, "a sign-in the user started still protects its account")
     let env = CLITerminalLaunch.environment(home: fakeHome, directory: fakeHome.appendingPathComponent(".claude"), inherited: ["CLAUDE_CONFIG_DIR": "/other", "ANTHROPIC_API_KEY": "fictional", "CLAUDE_ENV_FILE": "/fixture/previous-session-env", "HTTPS_PROXY": "http://fixture.invalid:1234"])
     require(env["CLAUDE_CONFIG_DIR"] == nil && env["ANTHROPIC_API_KEY"] == nil && env["CLAUDE_ENV_FILE"] == nil && env["HTTPS_PROXY"] != nil,
             "the explicit subscription launcher selects the probed directory and retains proxy routing")

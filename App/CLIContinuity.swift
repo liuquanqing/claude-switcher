@@ -50,6 +50,12 @@ import SwitcherCore
             return report
         }
         guard let route, let identity = active?.snapshot?.identity, desktopMatchesCLI(identity) else {
+            // Leftover account text blocks the route either way. Ask the official CLI whether
+            // anyone is signed in there, so a signed-out terminal is not reported as another account.
+            if let blocked = conflictingIsolatedBinding(), (try? routeBindings.permits(blocked)) == true,
+               let read = try? await readReportedCLIStatus(configuration: config, directory: blocked.directory,
+                                                           timeoutSeconds: 5, graceSeconds: 1).presentation,
+               read.status == .needsLogin { return read }
             return CLIStatusPresentation(detail: cliRouteError)
         }
         let primary = CLIBinding(identity: identity, choice: route.choice, directory: route.directory)
@@ -66,6 +72,15 @@ import SwitcherCore
             // The user's retry is check-only; it never opens a terminal or starts a login.
             return CLIStatusPresentation(detail: "登录状态暂未确认，请稍后重试。")
         }
+    }
+
+    /// The current account's own directory when its saved account text names somebody else.
+    func conflictingIsolatedBinding() -> CLIBinding? {
+        guard let identity = active?.snapshot?.identity, desktopMatchesCLI(identity),
+              case .failure(.identityConflict(let directory, _, _))? = currentCLIRouteDetailed(),
+              directory.standardizedFileURL != routeBindings.home.appendingPathComponent(".claude").standardizedFileURL
+        else { return nil }
+        return CLIBinding(identity: identity, choice: .isolated, directory: directory)
     }
 
     func commitCLIObservation(_ result: inout CLIStatusPresentation) {
@@ -102,6 +117,9 @@ import SwitcherCore
             try cliConnection.confirmObservedLogin(checked)
             result.profile = current
             verifiedRoute = checked
+            if let account = checked.identity.accountID {
+                updateTerminalSignIn { $0.didVerifyTerminal(account: account) }
+            }
         } catch {
             result = CLIStatusPresentation(detail: error.localizedDescription)
         }
@@ -128,6 +146,11 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
         terminalSelectionBusy || cliConnection.phase == .waitingForLogin
     }
 
+    /// A page this app opened by itself must never hold the account list hostage.
+    var accountSwitchLocked: Bool {
+        terminalSelectionBusy || (cliConnection.phase == .waitingForLogin && !terminalSignInIsAutomatic)
+    }
+
     var followsInPanel: Bool { cliRoutingEnabled || (isDemo && cliShimInstalled) }
 
     var followPrompt: CLIFollowPrompt? {
@@ -135,6 +158,7 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
         if cliStatus == .otherAuthentication || cliStatus == .unsupportedStorage { return nil }
         if cliConnection.phase == .mismatched || cliStatus == .different ||
            cliConnection.localRecord == .differentAccount { return .mismatch }
+        if cliStatus == .needsLogin && cliStatusCheckedAt != nil { return .login }
         if cliRouteError != nil || (cliStatus == .unverified && cliStatusCheckedAt != nil) { return .recheck }
         if cliStatus == .needsLogin { return .login }
         if cliDeadlineWarning { return .expiry }

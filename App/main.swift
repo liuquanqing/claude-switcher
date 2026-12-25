@@ -230,6 +230,10 @@ final class Store: ObservableObject {
     private var desktopObservation: DesktopLifecycleObservation?
     private var accountRefreshTimer: Timer?
     var localAccountObservation: LocalAccountObservation?
+    var terminalSignIn = TerminalSignInFollowUp()
+    var terminalSignInContinuing = false
+    /// True while the pending authorization page was opened by the app, not by a click.
+    @Published var terminalSignInIsAutomatic = false
     var usageRefreshPolicy = UsageRefreshPolicy()
     var desktopManualUsagePolicy = UsageRefreshPolicy()
     var automaticRefreshInProgress = false
@@ -415,6 +419,7 @@ final class Store: ObservableObject {
         allowBackgroundCLIRenewal = UserDefaults.standard.bool(forKey: "allowBackgroundCLIRenewal")
         openAtLogin = SMAppService.mainApp.status == .enabled
         try? fm.createDirectory(at: parkDir, withIntermediateDirectories: true)
+        terminalSignIn = TerminalSignInFollowUp(offered: Set(UserDefaults.standard.stringArray(forKey: Self.terminalSignInOfferedKey) ?? []))
         if !fm.fileExists(atPath: currentFile.path) {
             try? defaultProfiles[0].write(to: currentFile, atomically: true, encoding: .utf8)
         }
@@ -602,7 +607,7 @@ final class Store: ObservableObject {
     }
 
     func switchTo(_ target: String) async {
-        guard !terminalChangeLocked else { return }
+        guard !accountSwitchLocked else { return }
         desktopOnlyOffer = nil
         banner = nil
         if isDemo {

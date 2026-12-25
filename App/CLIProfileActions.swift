@@ -71,8 +71,9 @@ import SwitcherCore
             }
             guard desktopMatchesCLI(expected) else { return }
             guard let route = updateCLIRoute() else {
-                if allowSignIn, cliConnection.localRecord == .differentAccount,
-                   cliConnection.currentBinding?.choice == .isolated {
+                let leftover = cliStatus == .needsLogin && conflictingIsolatedBinding() != nil
+                if allowSignIn, leftover || (cliConnection.localRecord == .differentAccount
+                                             && cliConnection.currentBinding?.choice == .isolated) {
                     await cliConnection.reSignInIsolated(for: .init(profile: current, identity: expected))
                 } else { banner = cliRouteError }
                 return

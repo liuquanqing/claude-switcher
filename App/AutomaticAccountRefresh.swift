@@ -7,6 +7,7 @@ struct LocalAccountObservation: Equatable {
     let fingerprint: String
     var cliIdentityFingerprint: String? = nil
     var desktopFingerprint: String? = nil
+    var desktopSignedIn = false
 
     static func read(desktop: URL, cli: URL, profile: String, scope: DesktopProtectionScope) -> Self {
         // Select auth metadata only: quota-cache or unrelated preference writes are not a login change.
@@ -22,7 +23,8 @@ struct LocalAccountObservation: Equatable {
         let cliData = (try? JSONSerialization.data(withJSONObject: ["identity": document?["oauthAccount"] ?? NSNull()], options: .sortedKeys)) ?? Data()
         return Self(desktopAccountID: account, fingerprint: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
                     cliIdentityFingerprint: SHA256.hash(data: cliData).map { String(format: "%02x", $0) }.joined(),
-                    desktopFingerprint: SHA256.hash(data: desktopData).map { String(format: "%02x", $0) }.joined())
+                    desktopFingerprint: SHA256.hash(data: desktopData).map { String(format: "%02x", $0) }.joined(),
+                    desktopSignedIn: account?.isEmpty == false && (config?["oauth:tokenCacheV2"] as? String)?.isEmpty == false)
     }
 }
 
@@ -41,6 +43,12 @@ struct LocalAccountObservation: Equatable {
         }
         let cliChanged = previous != nil && previous?.cliIdentityFingerprint != observation.cliIdentityFingerprint
         localAccountObservation = observation
+        if protection.desktopScope == .subscription {
+            updateTerminalSignIn {
+                $0.observeDesktop(previous: previous.map { ($0.desktopAccountID, $0.desktopSignedIn) },
+                                  account: observation.desktopAccountID, signedIn: observation.desktopSignedIn)
+            }
+        }
         if desktopChanged { usageRefreshPolicy.credentialsChanged(profile: current); usageCatchUpPending = true }
         if cliChanged {
             resetCurrentCLIRecoveryObservation()
@@ -90,6 +98,11 @@ struct LocalAccountObservation: Equatable {
     }
 
     func automaticRefresh(forceCLICheck: Bool = false, trigger: UsageRefreshPolicy.Trigger = .periodic) async {
+        await refreshAccountState(forceCLICheck: forceCLICheck, trigger: trigger)
+        await continueWithTerminalSignIn()
+    }
+
+    private func refreshAccountState(forceCLICheck: Bool, trigger: UsageRefreshPolicy.Trigger) async {
         guard !isDemo, !updating, busy == nil, !refreshing, !cliStatusRefreshing, !automaticRefreshInProgress, !statusRefreshInProgress else { return }
         automaticRefreshInProgress = true
         defer { automaticRefreshInProgress = false }

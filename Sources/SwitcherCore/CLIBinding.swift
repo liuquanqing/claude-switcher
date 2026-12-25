@@ -99,13 +99,20 @@ public enum CLILocalRecord: Equatable, Sendable {
 public enum CLILocalRecordPolicy {
     public static func assess(binding: CLIBinding?, bindingMetadata: CLIIdentity?,
                               defaultMetadata: CLIIdentity?, isolatedMetadata: CLIIdentity?,
-                              expected: CLIIdentity) -> CLILocalRecord {
+                              expected: CLIIdentity, isolatedSignedOut: Bool = false) -> CLILocalRecord {
         guard expected.isComplete else { return .unconfirmed }
+        // A signed-out directory can still name the account that used it before. That is
+        // leftover text, not another account's login.
+        func leftover(_ metadata: CLIIdentity?) -> Bool {
+            isolatedSignedOut && metadata?.isComplete == true && metadata?.samePrincipal(as: expected) == false
+        }
         if let binding {
             guard binding.identity.samePrincipal(as: expected) else { return .unconfirmed }
             guard let bindingMetadata, bindingMetadata.isComplete else { return .unconfirmed }
+            if binding.choice == .isolated, leftover(bindingMetadata) { return .notPrepared }
             return bindingMetadata.samePrincipal(as: expected) ? .sameAccount(binding.choice) : .differentAccount
         }
+        let isolatedMetadata = leftover(isolatedMetadata) ? nil : isolatedMetadata
         if isolatedMetadata?.samePrincipal(as: expected) == true { return .sameAccount(.isolated) }
         if defaultMetadata?.samePrincipal(as: expected) == true { return .sameAccount(.defaultLogin) }
         if isolatedMetadata != nil && isolatedMetadata?.isComplete != true { return .unconfirmed }

@@ -2381,7 +2381,7 @@ struct Panel: View {
                 let isSaved = p.name == store.current
                 let subscription = protection.desktopScope == .subscription
                 ProfileCard(p: p, active: isSaved && subscription, savedOnly: isSaved && !subscription,
-                            busy: store.terminalChangeLocked) {
+                            busy: store.accountSwitchLocked) {
                     Task { await store.switchTo(p.name) }
                 }
                 .contextMenu {
