@@ -233,6 +233,12 @@ final class ConfigurationScopeTests: FixtureTest {
         try original.write(to: marker, options: .atomic)
         try CLIJSON.encode(["deploymentMode": "1p"]).write(to: preferences, options: .atomic)
         XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)), "a round trip needs a fresh confirmation")
+        // A link can be pointed elsewhere and back without changing its target.
+        let target = folder.appendingPathComponent("linked-marker.json")
+        try FileManager.default.moveItem(at: marker, to: target)
+        try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: target)
+        let linked = DesktopModeInspector.evidence(support: folder)
+        XCTAssertTrue(linked.scope == .subscription && linked.subscriptionModeMarker == nil)
     }
 
     func testMarkerChangeAndAPIRoundTripNeverReuseTheStableMarker() throws {

@@ -249,6 +249,10 @@ public enum DesktopModeInspector {
         guard modes.count == 1 else { return .unknown }
         return modes.first == "1p" ? .subscription : .api
     }
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) != 0 || info.st_mode & S_IFMT == S_IFLNK
+    }
     public static func read(support: URL) -> DesktopProtectionScope {
         evidence(support: support).scope
     }
@@ -286,7 +290,8 @@ public enum DesktopModeInspector {
                         primaryIsSubscription = classify([data]) == .subscription
                         primaryNamesMode = object["deploymentMode"] != nil
                     }
-                    else if object["deploymentMode"] as? String == "1p" {
+                    // The generation above follows a link to its target, so a redirected link would not show.
+                    else if object["deploymentMode"] as? String == "1p", !isSymbolicLink(path) {
                         subscriptionMarker = SHA256.hash(data: fileGeneration).map { String(format: "%02x", $0) }.joined()
                     }
                 }
