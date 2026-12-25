@@ -14,9 +14,10 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
     private var desktop: Desktop?
     private struct Desktop: Equatable, Sendable { let account: String?; let signedIn: Bool }
     private var pendingSince = Date.distantPast
-    /// Signing in again in place can keep the account ID but change the organization.
-    /// The saved identity then counts only once the desktop has verified it afresh.
-    private var needsFreshIdentity = false
+    /// A saved identity may name an organization the desktop has since left, even when the account ID
+    /// is unchanged. It counts only once the desktop's current login has confirmed it after the event.
+    private var identityVerified = false
+    public var awaitsDesktopIdentity: Bool { pending != nil && !identityVerified }
     /// Accounts already offered automatic sign-in. Cleared by a verified terminal login,
     /// so an ignored or cancelled page is never reopened by itself.
     public private(set) var offered: Set<String>
@@ -39,16 +40,19 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
         guard !previous.signedIn || previous.account != id, !offered.contains(id) else { return }
         pending = id
         pendingSince = now
-        needsFreshIdentity = !previous.signedIn
+        identityVerified = false
     }
 
-    /// `verifiedAt` is when the desktop's own login last confirmed `account`.
-    public mutating func next(account: String?, verifiedAt: Date?, terminal: Terminal, now: Date = Date()) -> Step {
+    /// The desktop's current login was just confirmed to belong to `account`.
+    public mutating func didVerifyDesktop(account: String) {
+        if pending == Self.key(account) { identityVerified = true }
+    }
+
+    public mutating func next(account: String?, terminal: Terminal, now: Date = Date()) -> Step {
         guard let pending else { return .none }
         guard now.timeIntervalSince(pendingSince) <= Self.lifetime else { self.pending = nil; return .none }
         // The verified desktop identity can lag behind the sign-in that produced it.
-        guard let account, Self.key(account) == pending,
-              !needsFreshIdentity || (verifiedAt ?? .distantPast) >= pendingSince else { return .wait }
+        guard let account, Self.key(account) == pending, identityVerified else { return .wait }
         switch terminal {
         case .unknown: return .wait
         case .signedOut: return .start

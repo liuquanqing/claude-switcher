@@ -131,7 +131,8 @@ struct LocalAccountObservation: Equatable {
         let resetsAt = [profile.snapshot?.session?.resetsAt, profile.snapshot?.weekly?.resetsAt,
                         profile.snapshot?.weeklyFable?.resetsAt, profile.snapshot?.weeklySonnet?.resetsAt,
                         profile.snapshot?.weeklyOpus?.resetsAt].compactMap { $0 }
-        let effectiveTrigger: UsageRefreshPolicy.Trigger = accountChanged ? .identityChanged : trigger
+        let effectiveTrigger: UsageRefreshPolicy.Trigger = accountChanged || terminalSignIn.awaitsDesktopIdentity
+            ? .identityChanged : trigger
         guard usageRefreshPolicy.shouldRequest(profile: name, sampledAt: sampled, resetsAt: resetsAt,
                                                active: true, trigger: effectiveTrigger, now: now),
               usageRefreshPolicy.permitsExplicitRequest(profile: name, now: now) else { return }

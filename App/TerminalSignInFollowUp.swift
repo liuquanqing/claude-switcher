@@ -31,7 +31,16 @@ import SwitcherCore
         updateTerminalSignIn { $0.observeDesktop(account: seen.desktopAccountID, signedIn: seen.desktopSignedIn, switched: true) }
     }
 
+    /// Terminal accepting the launcher is not yet an authorization page. The one automatic offer is
+    /// used up only when the official sign-in has really started.
+    @discardableResult private func recordStartedSignIn() -> Bool {
+        guard let account = cliConnection.startedAutomaticSignIn else { return false }
+        updateTerminalSignIn { $0.didAttempt(account: account, opened: true) }
+        return true
+    }
+
     func continueWithTerminalSignIn() async {
+        recordStartedSignIn()
         guard terminalSignIn.pending != nil, !terminalSignInContinuing, followsInPanel,
               protection.desktopScope == .subscription, !terminalSelectionBusy, !automaticRefreshInProgress else { return }
         terminalSignInContinuing = true
@@ -41,7 +50,7 @@ import SwitcherCore
         let identity = active?.snapshot?.identity
         let confirmed = identity.map { $0.isComplete && (isDemo || desktopMatchesCLI($0)) } ?? false
         guard terminalSignIn.next(account: confirmed ? identity?.accountID : nil,
-                                  verifiedAt: active?.snapshot?.fetchedAt, terminal: terminalSignInState) == .start,
+                                  terminal: terminalSignInState) == .start,
               !terminalSelectionBusy, let identity, let account = identity.accountID,
               // Sign in exactly where the status was read: the routed directory, or the account's own
               // directory when only leftover account text blocks its route.
@@ -49,7 +58,13 @@ import SwitcherCore
         await cliConnection.continueDesktopSignIn(choice, for: CLIConnectionContext(profile: current, identity: identity))
         switch cliConnection.phase {
         case .waitingForLogin where cliConnection.signInIsAutomatic:
-            updateTerminalSignIn { $0.didAttempt(account: account, opened: true) }
+            updateTerminalSignIn { $0.didAttempt(account: account, opened: false) }
+            // Terminal may still be starting; later refreshes also look for a slow start.
+            for _ in 0..<40 {
+                guard !recordStartedSignIn(), cliConnection.phase == .waitingForLogin,
+                      cliConnection.signInIsAutomatic else { return }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
         case .failed, .mismatched:
             updateTerminalSignIn { $0.didAttempt(account: account, opened: false) }
         default: break // Unknown for now: the request stays until it lapses.

@@ -118,6 +118,8 @@ enum CLITerminalLaunch {
             lines.append("umask 077")
         }
         if !instructions.isEmpty { lines.append(instructions.trimmingCharacters(in: .newlines)) }
+        // Created only now, so its presence tells the app that the official sign-in really started.
+        if attempt != nil { lines.append(": > \"$__cs_log\" || exit 78") }
         lines.append(launch + arguments)
         lines.append("__cs_rc=$?")
         lines.append("if [[ $__cs_rc -eq 0 ]]; then exit 0; fi")
@@ -493,6 +495,12 @@ enum CLITerminalLaunch {
                 CLILoginDiagnostics.cleanupAttemptFiles(old)
                 activeAttempt = nil
             }
+        }, releaseSignInAttempt: {
+            activeAttempt = nil
+        }, signInStarted: {
+            guard let attempt = activeAttempt else { return true } // No receipt to wait for.
+            return FileManager.default.fileExists(atPath: attempt.rawLog.path)
+                || FileManager.default.fileExists(atPath: attempt.resultFile.path)
         }, mismatchDetail: { [weak self] binding, expected in
             guard let self, !self.isDemo else { return nil }
             let english = self.appLanguage == "en"

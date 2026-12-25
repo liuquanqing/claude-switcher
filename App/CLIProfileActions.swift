@@ -74,7 +74,7 @@ import SwitcherCore
                 let leftover = cliStatus == .needsLogin && conflictingBinding() != nil
                 if allowSignIn, leftover || (cliConnection.localRecord == .differentAccount
                                              && cliConnection.currentBinding?.choice == .isolated) {
-                    await cliConnection.reSignInIsolated(for: .init(profile: current, identity: expected))
+                    await cliConnection.reSignInIsolated(for: .init(profile: current, identity: expected), replacing: false)
                 } else { banner = cliRouteError }
                 return
             }

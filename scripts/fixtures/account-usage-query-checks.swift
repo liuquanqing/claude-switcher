@@ -188,7 +188,18 @@ import SwitcherCore
         if revokeBeforeCommit { revision = "two" }
         return try CLIJSON.encode(["seven_day_fable": ["utilization": 38]])
     })
+    func newSignIn() {
+        desktop.updateTerminalSignIn {
+            $0.observeDesktop(account: nil, signedIn: false)
+            $0.observeDesktop(account: owner.accountID, signedIn: true)
+        }
+    }
+    newSignIn()
+    require(desktop.terminalSignIn.awaitsDesktopIdentity, "a new sign-in waits for the desktop's own identity")
     let desktopTime = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
+    require(desktop.terminalSignIn.pending != nil && !desktop.terminalSignIn.awaitsDesktopIdentity,
+            "the desktop's verified identity releases the terminal sign-in")
+    newSignIn()
     require(events == ["route", "readAccess", "profile", "usage"] && desktop.cliStatus == .needsLogin
             && desktop.active?.snapshot?.weeklyFable?.used == 38 && desktop.lastRefresh == desktopTime,
             "desktop-only login updates the active quota without changing independent CLI status")
@@ -199,6 +210,7 @@ import SwitcherCore
         _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
         preconditionFailure("quota must not be sent for a mismatched desktop login")
     } catch { require(events == ["route", "readAccess", "profile"] && desktop.lastRefresh == desktopTime, "identity mismatch retains last sample") }
+    require(desktop.terminalSignIn.awaitsDesktopIdentity, "a mismatched desktop identity never releases the terminal sign-in")
     responseOwner = owner.accountID!
     revokeBeforeCommit = true
     do {

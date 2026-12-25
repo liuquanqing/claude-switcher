@@ -191,6 +191,8 @@ struct DesktopUsageContext: Equatable {
             throw SafetyError("当前订阅身份未匹配，未改写额度。")
         }
         try assertCurrent()
+        // `assertCurrent` ties this identity to the login on disk right now, whatever the quota request returns.
+        if name == selected, let account = identity.accountID { updateTerminalSignIn { $0.didVerifyDesktop(account: account) } }
         lastRefreshDiagnostics?.desktopUsageStages.append("readingDesktopUsage")
         lastRefreshDiagnostics?.freshQuotaRequests += 1
         let sample = try SubscriptionUsageSample.read(await ops.get(.usage, access))

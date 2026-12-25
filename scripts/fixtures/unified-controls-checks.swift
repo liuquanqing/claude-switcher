@@ -500,8 +500,11 @@ private extension CLIConnectionOperations {
     require(following.followPrompt == .login, "a checked signed-out terminal asks for sign-in")
     await following.continueWithTerminalSignIn()
     require(link.phase != .waitingForLogin && following.terminalSignIn.pending != nil,
-            "signing in again in place waits until the desktop identity is verified again")
+            "a saved identity waits until the desktop's current login confirms it")
     following.profiles[0].snapshot?.fetchedAt = Date()
+    await following.continueWithTerminalSignIn()
+    require(link.phase != .waitingForLogin, "a fresh quota sample is not an identity check")
+    following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount) }
     following.cliRouteError = "fixture leftover account text"
     require(following.followPrompt == .login, "leftover account text does not turn sign-in into a recheck")
     following.cliRouteError = nil
@@ -512,7 +515,7 @@ private extension CLIConnectionOperations {
     require(link.phase == .waitingForLogin && !following.accountSwitchLocked, "checking an unfinished automatic page keeps the account list free")
     link.cancelWaiting()
     newDesktopSignIn()
-    following.profiles[0].snapshot?.fetchedAt = Date()
+    following.updateTerminalSignIn { $0.didVerifyDesktop(account: desktopAccount) }
     await following.continueWithTerminalSignIn()
     require(link.phase != .waitingForLogin, "a dismissed page is not opened again by itself")
     await link.reSignInIsolated(for: .init(profile: following.current, identity: following.active!.snapshot!.identity))
@@ -615,6 +618,7 @@ private extension CLIConnectionOperations {
     #!/bin/sh
     [ "$1" = '--setting-sources' ] && [ -z "$2" ] && [ "$3" = '--debug-file' ] || exit 21
     [ "$#" = 7 ] && [ "$5 $6 $7" = 'auth login --claudeai' ] || exit 22
+    [ -f "$4" ] && [ ! -s "$4" ] || exit 23
     printf '2026-12-08 [ERROR] oauth_callback_authorize_error\\n' > "$4"
     exit 1
     """.write(to: fakeCLI, atomically: true, encoding: .utf8)
@@ -705,14 +709,19 @@ private extension CLIConnectionOperations {
             throw CLITerminalFailure.statusUnconfirmed }, launch: { _, _ in isoLaunches.append(.signIn) }) }))
     await busyRead.continueDesktopSignIn(.isolated, for: isoExpected)
     require(busyRead.phase == .unconfirmed && isoLaunches.isEmpty, "a busy or timed-out status read is retried later, not reported as a failure")
-    var movedContext = isoExpected, movedClears = 0
+    var movedContext = isoExpected, movedClears = 0, movedReleases = 0, launcherRan = false
     let leaving = CLIConnectionController(operations: CLIConnectionOperations(context: { movedContext }, load: { _ in nil },
         save: { _ in }, make: { _, _ in separate }, access: { CLIConnectionAccess(status: { _ in .notLoggedIn }, launch: { _, _ in }) },
-        clearSignInAttempt: { movedClears += 1 }))
+        clearSignInAttempt: { movedClears += 1 }, releaseSignInAttempt: { movedReleases += 1 },
+        signInStarted: { launcherRan }))
     await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
+    require(leaving.phase == .waitingForLogin && leaving.startedAutomaticSignIn == nil,
+            "a launcher that has not run the official sign-in does not use up the automatic offer")
+    launcherRan = true
+    require(leaving.startedAutomaticSignIn == identity.accountID, "a started official sign-in uses the offer of its own account")
     movedClears = 0; movedContext = isoOtherContext
     leaving.contextDidChange()
-    require(movedClears == 0 && !leaving.signInIsAutomatic, "switching away leaves a starting automatic launcher its files")
+    require(movedClears == 0 && movedReleases == 1 && !leaving.signInIsAutomatic && leaving.startedAutomaticSignIn == nil, "switching away leaves a starting automatic launcher its files")
     await automatic.continueDesktopSignIn(.isolated, for: isoOtherContext)
     require(isoLaunches.isEmpty, "automatic sign-in for a replaced account does nothing")
     await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
@@ -732,6 +741,16 @@ private extension CLIConnectionOperations {
     require(isoRecovery.phase == .failed && isoRecovery.failureTitle == "cli.otherAuthentication" && isoLaunches.isEmpty,
             "reSignInIsolated re-verifies auth type and refuses non-subscription authentication")
     isoOtherAuth = false
+    await isoRecovery.reSignInIsolated(for: isoExpected, replacing: false)
+    require(isoRecovery.phase == .mismatched && isoLaunches.isEmpty && isoRecovery.detail?.contains("b@example.invalid") == true,
+            "an ordinary sign-in click stops at another account's login and shows it")
+    isoStatus = .notLoggedIn
+    await isoRecovery.reSignInIsolated(for: isoExpected, replacing: false)
+    require(isoRecovery.phase == .waitingForLogin && isoLaunches == [.signIn], "an ordinary sign-in click fills an empty terminal")
+    isoStatus = .different
+    await isoRecovery.retryWaitingSignIn()
+    require(isoRecovery.phase == .mismatched && isoLaunches == [.signIn], "retrying an ordinary sign-in still never replaces another account")
+    isoLaunches = []
     await isoRecovery.reSignInIsolated(for: isoExpected)
     require(isoRecovery.phase == .waitingForLogin && isoLaunches == [.signIn] && isoSaves == 0 && isoStoredBinding == nil,
             "reSignInIsolated defers saving/publishing an unbound isolated directory while status is still .different")

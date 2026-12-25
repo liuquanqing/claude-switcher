@@ -32,6 +32,10 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     }
     var lastLoginDiagnostic: () -> CLILoginDiagnostics.FailureReason? = { nil }
     var clearSignInAttempt: () -> Void = { }
+    /// Forgets the attempt but leaves its files to the launcher that may still need them.
+    var releaseSignInAttempt: () -> Void = { }
+    /// Whether the launcher got as far as running the official sign-in.
+    var signInStarted: () -> Bool = { true }
     var mismatchDetail: (CLIBinding, CLIConnectionContext) -> String? = { _, _ in nil }
 }
 
@@ -55,7 +59,13 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     private var mismatchedDirectory: URL?
     /// Whether the app, not a click, opened the authorization now pending. Belongs to that one sign-in.
     @Published private(set) var signInIsAutomatic = false
+    /// Whether the pending sign-in was explicitly asked to replace another account's login.
+    private var signInReplaces = false
     var isBusy: Bool { phase == .checking || phase == .opening }
+    var startedAutomaticSignIn: String? {
+        guard signInIsAutomatic, phase == .waitingForLogin, operations.signInStarted() else { return nil }
+        return context?.identity.accountID
+    }
     private let operations: CLIConnectionOperations
     private var binding: CLIBinding?
     /// The exact directory awaiting sign-in. A previous verified binding may still be in use.
@@ -91,7 +101,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         guard observed != context else { return }
         // Leaving an automatic page is allowed at any time. Its launcher may not have started yet and
         // still needs its attempt files; it removes them itself, and stale ones are pruned later.
-        if !signInIsAutomatic { operations.clearSignInAttempt() }
+        if signInIsAutomatic { operations.releaseSignInAttempt() } else { operations.clearSignInAttempt() }
         pendingLoginBinding = nil; signInIsAutomatic = false
         generation += 1; context = observed
         legacyBackupAvailable = false
@@ -433,8 +443,8 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     /// after an accidental wrong-account authorization. Re-verifies authentication type via
     /// `access.status` (so API / other authentication is never bypassed), never saves or publishes
     /// a binding while the directory still reports a different account, and never touches `~/.claude`.
-    func reSignInIsolated(for expected: CLIConnectionContext) async {
-        await startIsolatedSignIn(for: expected, retry: nil)
+    func reSignInIsolated(for expected: CLIConnectionContext, replacing: Bool = true) async {
+        await startIsolatedSignIn(for: expected, retry: nil, replacing: replacing)
     }
 
     func retryWaitingSignIn() async {
@@ -442,17 +452,17 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         guard phase == .waitingForLogin, let context, let target = pendingLoginBinding ?? binding,
               target.identity.samePrincipal(as: context.identity) else { return }
         if target.choice == .isolated {
-            await startIsolatedSignIn(for: context, retry: target)
+            await startIsolatedSignIn(for: context, retry: target, replacing: signInReplaces)
         } else {
             await choose(.defaultLogin)
         }
     }
 
-    private func startIsolatedSignIn(for expected: CLIConnectionContext, retry: CLIBinding?) async {
+    private func startIsolatedSignIn(for expected: CLIConnectionContext, retry: CLIBinding?, replacing: Bool) async {
         contextDidChange()
         guard !isBusy, let context, context == expected, context.identity.isComplete else { return }
         let generation = self.generation
-        phase = .checking; clearFeedback(); signInIsAutomatic = false
+        phase = .checking; clearFeedback(); signInIsAutomatic = false; signInReplaces = replacing
         do {
             let candidate = try retry ?? (binding?.choice == .isolated ? binding : nil)
                 ?? operations.make(.isolated, context.identity)
@@ -475,6 +485,10 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 try await complete(.matched, binding: candidate, access: access, context: context, generation: generation)
                 return
             }
+            guard status == .notLoggedIn || replacing else {
+                stopAtOtherAccount(candidate, context: context)
+                return
+            }
             if binding != candidate {
                 // Defer saving/publishing any new isolated binding until `confirmLogin()` verifies `.matched`.
                 pendingLoginBinding = candidate
@@ -494,7 +508,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         contextDidChange()
         guard !isBusy, phase != .waitingForLogin, let context, context == expected, context.identity.isComplete else { return }
         let generation = self.generation
-        phase = .checking; clearFeedback()
+        phase = .checking; clearFeedback(); signInReplaces = false
         pendingLoginBinding = nil
         do {
             let candidate = try binding.flatMap { $0.choice == choice ? $0 : nil } ?? operations.make(choice, context.identity)
@@ -508,9 +522,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 signInIsAutomatic = true
                 try await complete(.notLoggedIn, binding: candidate, access: access, context: context, generation: generation)
             case .different:
-                checkedAt = Date(); mismatchedDirectory = candidate.directory; phase = .mismatched
-                localRecord = .differentAccount
-                detail = operations.mismatchDetail(candidate, context)
+                stopAtOtherAccount(candidate, context: context)
             case .matched, .unconfirmed:
                 phase = .unconfirmed // The next status read publishes a verified login.
             }
@@ -522,6 +534,14 @@ enum CLITerminalIntent: Equatable { case open, signIn }
             default: recordFailure(error)
             }
         }
+    }
+
+    /// Someone else is signed in here. Only an explicit "sign in again" may replace that login.
+    private func stopAtOtherAccount(_ candidate: CLIBinding, context: CLIConnectionContext) {
+        checkedAt = Date(); pendingLoginBinding = nil
+        mismatchedDirectory = candidate.directory; phase = .mismatched
+        localRecord = .differentAccount
+        detail = operations.mismatchDetail(candidate, context)
     }
 
     /// The official CLI reports nobody signed in there, so that directory's "another account" result is over.
