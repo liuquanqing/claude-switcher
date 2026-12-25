@@ -678,6 +678,17 @@ private extension CLIConnectionOperations {
         try document.write(to: blockedSettings, atomically: true, encoding: .utf8)
         let prepared = try? CLITerminalLaunch.DesktopLoginPin(support: pinnedSupport, revision: "fixture", settingsFiles: [blockedSettings])
         require((prepared != nil) == allowed, "a window is prepared only while the pinned settings allow a subscription sign-in")
+        guard !allowed else { continue }
+        // Retrying cannot change what the settings say, so this must not look like a busy status read.
+        var refusalLaunches = 0
+        let refusedContext = CLIConnectionContext(profile: "Personal", identity: separate.identity)
+        let refused = CLIConnectionController(operations: CLIConnectionOperations(context: { refusedContext }, load: { _ in nil },
+            save: { _ in }, make: { _, _ in separate }, access: { CLIConnectionAccess(status: { _ in .notLoggedIn }, launch: { _, _ in
+                _ = try CLITerminalLaunch.DesktopLoginPin(support: pinnedSupport, revision: "fixture", settingsFiles: [blockedSettings])
+                refusalLaunches += 1 }) }))
+        await refused.continueDesktopSignIn(.isolated, for: refusedContext)
+        require(refused.phase == .failed && refused.detail != nil && refusalLaunches == 0 && refused.startedAutomaticSignIn == nil,
+                "settings that rule out a subscription end the automatic request instead of being retried")
     }
     let empty = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}", kept: String? = "djEwfixture+/=="
     let sub = "{\"deploymentMode\":\"1p\"}", api = "{\"deploymentMode\":\"3p\"}"
@@ -843,6 +854,41 @@ private extension CLIConnectionOperations {
     try leaving.confirmObservedLogin(separate)
     require(leaving.startedAutomaticSignIn == nil && !leaving.signInIsAutomatic && movedClears == 1,
             "a login confirmed in the background after a failed check never uses up a later offer")
+    require(leaving.phase == .matched && leaving.detail == nil && leaving.failureTitle == nil && leaving.checkedAt != nil,
+            "a login confirmed in the background replaces the failed check on screen")
+    // The user may close that failure, or have picked another account first, before signing in.
+    var lateStatus: CLIBindingStatus? = .notLoggedIn, lateStarted = true, lateClears = 0, lateSaves = 0
+    var lateLaunch: Error?
+    let late = CLIConnectionController(operations: CLIConnectionOperations(context: { isoExpected }, load: { _ in nil },
+        save: { _ in lateSaves += 1 }, make: { _, _ in separate }, access: { CLIConnectionAccess(status: { _ in
+            guard let lateStatus else { throw CLITerminalFailure.statusTimedOut }
+            return lateStatus }, launch: { _, _ in if let lateLaunch { throw lateLaunch } }) },
+        clearSignInAttempt: { lateClears += 1; lateStarted = true }, signInStarted: { lateStarted }))
+    for (result, dismissed) in [(CLIBindingStatus?.none, true), (.unconfirmed, false), (.different, false)] {
+        lateStatus = .notLoggedIn
+        late.resetChoice()
+        await late.continueDesktopSignIn(.isolated, for: isoExpected)
+        lateStatus = result
+        await late.confirmLogin()
+        if dismissed { late.dismissFailure() }
+        require(late.phase == (result == .different ? .mismatched : .unconfirmed) && late.signInIsAutomatic,
+                "fixture: the automatic sign-in is still open after an unfinished check")
+        lateClears = 0; lateSaves = 0
+        try late.confirmObservedLogin(separate)
+        require(late.phase == .matched && late.startedAutomaticSignIn == nil && lateClears == 1 && lateSaves == (dismissed ? 1 : 0),
+                "a later background confirmation settles the automatic sign-in and its old receipt")
+    }
+    lateStatus = .notLoggedIn; lateLaunch = CLITerminalFailure.otherAuthentication
+    late.resetChoice()
+    await late.continueDesktopSignIn(.isolated, for: isoExpected)
+    require(late.phase == .failed && !late.signInIsAutomatic, "settings that rule out a subscription end the automatic sign-in")
+    try late.confirmObservedLogin(separate)
+    require(late.phase == .matched && late.detail == nil, "an automatic failure leaves the screen once that terminal is signed in")
+    late.resetChoice(); lateStatus = nil
+    await late.choose(.isolated)
+    require(late.phase == .failed, "fixture: the user's own check fails")
+    try late.confirmObservedLogin(separate)
+    require(late.phase == .failed, "a background confirmation never hides the failure of the user's own click")
     leaving.resetChoice(); launcherRan = false; leavingFails = false
     await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
     leavingFails = true

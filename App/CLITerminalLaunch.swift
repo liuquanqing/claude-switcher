@@ -84,8 +84,11 @@ enum CLITerminalLaunch {
                     return (file, SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
                 } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return (file, "absent") }
             }
-            guard AuthenticationConfiguration.inspect(environment: [:], documents: documents).allowsSubscriptionMutation else {
-                throw CLITerminalFailure.statusUnconfirmed
+            // What the settings say is settled, unlike a busy status read: retrying cannot change it.
+            let configuration = AuthenticationConfiguration.inspect(environment: [:], documents: documents)
+            if configuration.otherAuthentication { throw CLITerminalFailure.otherAuthentication }
+            guard configuration.allowsSubscriptionMutation else {
+                throw SafetyError("终端设置文件无法解析，或指定了其他配置目录，未自动打开登录。")
             }
         }
 

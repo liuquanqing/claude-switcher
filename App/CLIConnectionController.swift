@@ -43,7 +43,10 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     enum Phase { case unlinked, checking, choosing, opening, waitingForLogin, matched, mismatched, unconfirmed, failed }
     @Published private(set) var phase: Phase = .unlinked {
         // A finished login settles the automatic sign-in; nothing later may count it again.
-        didSet { if phase == .matched { signInIsAutomatic = false } }
+        didSet {
+            if phase == .matched { signInIsAutomatic = false }
+            if phase != .failed { failedAutomatically = false }
+        }
     }
     @Published private(set) var choice: CLIBindingChoice?
     @Published private(set) var detail: String?
@@ -62,6 +65,8 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     private var mismatchedDirectory: URL?
     /// Whether the app, not a click, opened the authorization now pending. Belongs to that one sign-in.
     @Published private(set) var signInIsAutomatic = false
+    /// The failure on screen comes from an automatic sign-in that never opened, not from a click.
+    private var failedAutomatically = false
     /// Whether the pending sign-in was explicitly asked to replace another account's login.
     private var signInReplaces = false
     var isBusy: Bool { phase == .checking || phase == .opening }
@@ -538,7 +543,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
             signInIsAutomatic = false
             switch error as? CLITerminalFailure {
             case .statusTimedOut?, .statusUnconfirmed?: phase = .unconfirmed // Another read was busy; try again later.
-            default: recordFailure(error)
+            default: recordFailure(error); failedAutomatically = true
             }
         }
     }
@@ -592,20 +597,26 @@ enum CLITerminalIntent: Equatable { case open, signIn }
               let pending = pendingLoginBinding ?? binding,
               pending.directory.path == verified.directory.path, pending.choice == verified.choice,
               verified.identity.samePrincipal(as: context.identity) else { return }
-        if signInIsAutomatic, phase == .failed {
-            // The login finished after a failed check: settle it, or its old receipt would count again.
-            operations.clearSignInAttempt()
-            signInIsAutomatic = false
+        switch phase {
+        case .waitingForLogin: break
+        // An automatic sign-in can finish after its check failed, was dismissed or found somebody else.
+        // Settle it here too, or its old receipt would count again. A click's own result stays on screen.
+        case .failed where signInIsAutomatic || failedAutomatically: break
+        case .unconfirmed where signInIsAutomatic, .mismatched where signInIsAutomatic: break
+        default: return
         }
-        guard phase == .waitingForLogin else { return }
         if binding != pending { try operations.save(pending) }
         binding = pending
         choice = pending.choice
-        markDefaultLoginVerified()
+        finishVerifiedLogin()
     }
 
     func markDefaultLoginVerified() {
         guard phase == .waitingForLogin, binding != nil else { return }
+        finishVerifiedLogin()
+    }
+
+    private func finishVerifiedLogin() {
         operations.clearSignInAttempt()
         pendingLoginBinding = nil
         checkedAt = Date()
