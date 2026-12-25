@@ -658,6 +658,31 @@ private extension CLIConnectionOperations {
     require(stopped.status == 78 && !FileManager.default.fileExists(atPath: ranMarker.path)
                 && !FileManager.default.fileExists(atPath: failLauncher.path),
             "a called-back launcher never runs the official sign-in")
+    // An automatic launcher asks the official CLI again and goes on only when nobody is signed in.
+    for (index, report) in [("{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}", true),
+                            ("{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", false),
+                            ("{\"loggedIn\":false,\"authMethod\":\"api_key\"}", false), ("", false)].enumerated() {
+        let (state, goesOn) = report
+        try? FileManager.default.removeItem(at: ranMarker)
+        let guarded = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-guarded-\(index)")
+        try """
+        #!/bin/sh
+        case "$*" in
+          *"auth status --json") printf '%s' '\(state)'; [ ! -e '\(guarded.rawLog.path)' ] || exit 24; exit 1 ;;
+          *"auth login --claudeai") : > '\(ranMarker.path)'; exit 0 ;;
+          *) exit 25 ;;
+        esac
+        """.write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+        try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy, intent: .signIn,
+                                    authorizationInstructions: directions, attempt: guarded, english: false, onlyIfSignedOut: true)
+            .write(to: failLauncher, atomically: true, encoding: .utf8)
+        let run = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
+            arguments: [failLauncher.path], inherited: ["HOME": quotedHome.path], timeoutSeconds: 5, graceSeconds: 1)
+        require(FileManager.default.fileExists(atPath: ranMarker.path) == goesOn && run.status == (goesOn ? 0 : 78),
+                "an automatic launcher signs in only to a directory the official CLI reports as empty (\(index))")
+        CLILoginDiagnostics.cleanupAttemptFiles(guarded)
+    }
     // On success, both raw debug log, result file, and launcher script are cleaned up.
     let attemptOk = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-ok")
     let okLauncher = root.appendingPathComponent("launch-ok.command")
@@ -739,6 +764,11 @@ private extension CLIConnectionOperations {
     await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
     require(leaving.phase == .waitingForLogin && leaving.startedAutomaticSignIn == nil,
             "a launcher that has not run the official sign-in does not use up the automatic offer")
+    movedClears = 0
+    leaving.recallUnstartedSignIn()
+    require(leaving.phase == .unconfirmed && movedClears == 1 && !leaving.signInIsAutomatic,
+            "a switch calls back an unstarted window before the desktop moves")
+    await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
     movedClears = 0; movedContext = isoOtherContext
     leaving.contextDidChange()
     require(movedClears == 1 && movedReleases == 0, "switching away calls back a launcher that has not run yet")
@@ -746,7 +776,10 @@ private extension CLIConnectionOperations {
     await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
     launcherRan = true
     require(leaving.startedAutomaticSignIn == identity.accountID, "a started official sign-in uses the offer of its own account")
-    movedClears = 0; movedContext = isoOtherContext
+    movedClears = 0
+    leaving.recallUnstartedSignIn()
+    require(leaving.phase == .waitingForLogin && movedClears == 0, "a running automatic sign-in is not called back")
+    movedContext = isoOtherContext
     leaving.contextDidChange()
     require(movedClears == 0 && movedReleases == 1 && !leaving.signInIsAutomatic && leaving.startedAutomaticSignIn == nil, "switching away leaves a running automatic sign-in its files")
     await automatic.continueDesktopSignIn(.isolated, for: isoOtherContext)

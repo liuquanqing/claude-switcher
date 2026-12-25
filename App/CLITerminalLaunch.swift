@@ -69,7 +69,8 @@ enum CLITerminalLaunch {
     static func script(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy,
                        intent: CLITerminalIntent = .open, authorizationInstructions: String = "",
                        attempt: CLILoginDiagnostics.AttemptFiles? = nil, english: Bool = false,
-                       selfDeleteLauncher: Bool = false, selection: [String: String] = [:]) throws -> String {
+                       selfDeleteLauncher: Bool = false, onlyIfSignedOut: Bool = false,
+                       selection: [String: String] = [:]) throws -> String {
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let launch = try command(binding: binding, executable: executable, home: home, proxy: proxy,
                                  selection: intent == .open ? selection : [:])
@@ -116,6 +117,17 @@ enum CLITerminalLaunch {
             lines.append("  exit 78")
             lines.append("fi")
             lines.append("umask 077")
+        }
+        if onlyIfSignedOut {
+            // Terminal may start long after the app's check. Nobody clicked for this window, so it goes on
+            // only when the official CLI itself still says that nobody is signed in to this directory.
+            lines.append("__cs_state=\"$(" + launch + " --setting-sources '' auth status --json 2>/dev/null </dev/null)\"")
+            lines.append("__cs_state=\"${__cs_state//[[:space:]]/}\"")
+            lines.append("if [[ \"$__cs_state\" != *'\"loggedIn\":false'* || ( \"$__cs_state\" != *'\"authMethod\":\"none\"'* && \"$__cs_state\" != *'\"authMethod\":\"claude.ai\"'* ) ]]; then")
+            lines.append("  printf '%s\\n' " + quote(english ? "This terminal's sign-in changed. Nothing was started; check it in Claude Switcher."
+                                                          : "终端登录状态已变化，未发起登录。请在 Claude Switcher 中查看。") + " >&2")
+            lines.append("  exit 78")
+            lines.append("fi")
         }
         if !instructions.isEmpty { lines.append(instructions.trimmingCharacters(in: .newlines)) }
         // Created only now, so its presence tells the app that the official sign-in really started.
@@ -189,7 +201,7 @@ enum CLITerminalLaunch {
                                 intent: CLITerminalIntent, authorizationInstructions: String,
                                 sharing: CLIRoute.SharePreferences = .disabled,
                                 attempt: CLILoginDiagnostics.AttemptFiles? = nil,
-                                english: Bool = false) async throws {
+                                english: Bool = false, onlyIfSignedOut: Bool = false) async throws {
         try binding.validate(home: home)
         let executable = try executable(home: home)
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
@@ -204,7 +216,7 @@ enum CLITerminalLaunch {
         let command = cache.appendingPathComponent(UUID().uuidString + ".command")
         try script(binding: binding, executable: executable, home: home, proxy: proxy, intent: intent,
                    authorizationInstructions: authorizationInstructions,
-                   attempt: attempt, english: english, selfDeleteLauncher: true,
+                   attempt: attempt, english: english, selfDeleteLauncher: true, onlyIfSignedOut: onlyIfSignedOut,
                    selection: intent == .open ? CLILaunchRoute.inheritanceEnvironment(binding: binding, home: home) : [:]).write(to: command, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
         let config = NSWorkspace.OpenConfiguration()
@@ -284,7 +296,8 @@ enum CLITerminalLaunch {
                   self.cliConfiguration().allowsSubscriptionMutation else {
                 throw SafetyError("账号或保护配置已变化，未打开终端。")
             }
-            if intent == .signIn, self.cliConnection.signInIsAutomatic { try self.requireCurrentDesktopLogin(for: binding) }
+            let automatic = intent == .signIn && self.cliConnection.signInIsAutomatic
+            if automatic { try self.requireCurrentDesktopLogin(for: binding) }
             let launchedProfile = self.current
             let generation = self.cliStatusGeneration
             let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()
@@ -301,18 +314,19 @@ enum CLITerminalLaunch {
                     in: self.protection.files.directory.appendingPathComponent("Diagnostics", isDirectory: true)))
                 : nil
             // Without its files an automatic window could not be called back after an account switch.
-            if attempt == nil, intent == .signIn, self.cliConnection.signInIsAutomatic { throw CLITerminalFailure.statusUnconfirmed }
+            if attempt == nil, automatic { throw CLITerminalFailure.statusUnconfirmed }
             do {
                 try await CLITerminalLaunch.open(binding: binding, home: home, proxy: proxy, intent: intent,
                     authorizationInstructions: instructions,
                     sharing: sharing,
                     attempt: attempt,
-                    english: english)
+                    english: english, onlyIfSignedOut: automatic)
                 // Re-verify the exact launched profile and identity after Terminal open returns so a
                 // stale async callback never attaches an old attempt to a newly switched profile.
                 guard self.current == launchedProfile, generation == self.cliStatusGeneration,
                       (try? confirmedCurrentProfile()) == launchedProfile,
                       self.active?.snapshot?.identity.samePrincipal(as: binding.identity) == true else {
+                    if automatic { throw CLITerminalFailure.statusUnconfirmed } // Called back below; not an opened page.
                     if let attempt { CLILoginDiagnostics.cleanupAttemptFiles(attempt) }
                     return
                 }

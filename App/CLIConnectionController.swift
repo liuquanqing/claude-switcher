@@ -567,6 +567,11 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         generation += 1; phase = .unconfirmed; checkedAt = nil; clearFeedback()
         refreshLocalRecord()
     }
+    /// Stops an automatic window whose launcher has not begun the official sign-in. A running one is left alone.
+    func recallUnstartedSignIn() {
+        guard signInIsAutomatic, phase == .waitingForLogin, !operations.signInStarted() else { return }
+        cancelWaiting()
+    }
     func dismissFailure() {
         guard phase == .failed else { return }
         generation += 1; phase = .unconfirmed; clearFeedback()

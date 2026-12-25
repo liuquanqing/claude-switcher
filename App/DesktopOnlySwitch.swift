@@ -18,6 +18,8 @@ struct DesktopOnlySwitchOffer: Equatable {
     /// Desktop and CLI outcomes are independent. Never publish an unchecked login.
     func switchDesktopOnly(from source: String, to target: String, announce: Bool = false) async {
         banner = nil; busy = "检查网络与桌面档案…"
+        // Before anything moves: a window for the account being left must not start its sign-in later.
+        cliConnection.recallUnstartedSignIn()
         defer { busy = nil }
         if isDemo {
             let gate = await protection.preflight()
