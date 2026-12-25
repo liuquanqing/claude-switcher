@@ -37,10 +37,13 @@ import SwitcherCore
 
     /// Last check before a window opens by itself: network and status checks ran since the decision.
     /// Failing here leaves the request waiting for the desktop's new login to be confirmed.
-    func requireCurrentDesktopLogin(for binding: CLIBinding) throws {
-        guard terminalSignIn.isVerified(account: binding.identity.accountID, revision: desktopLoginRevision) else {
+    /// The launcher repeats this check with the returned pin, however late Terminal runs it.
+    @discardableResult func requireCurrentDesktopLogin(for binding: CLIBinding) throws -> CLITerminalLaunch.DesktopLoginPin {
+        guard let revision = desktopLoginRevision,
+              terminalSignIn.isVerified(account: binding.identity.accountID, revision: revision) else {
             throw CLITerminalFailure.statusUnconfirmed
         }
+        return .init(config: liveDir.appendingPathComponent("config.json"), revision: revision)
     }
 
     /// Terminal accepting the launcher is not yet an authorization page. The one automatic offer is

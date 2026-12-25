@@ -66,10 +66,13 @@ enum CLITerminalLaunch {
         let marker = selection.sorted { $0.key < $1.key }.map { quote($0.key + "=" + $0.value) + " " }.joined()
         return "/usr/bin/env " + unset + " " + directory + routing + marker + quote(executable.path)
     }
+    /// The exact desktop login an automatic window was prepared for.
+    struct DesktopLoginPin { let config: URL; let revision: String }
+
     static func script(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy,
                        intent: CLITerminalIntent = .open, authorizationInstructions: String = "",
                        attempt: CLILoginDiagnostics.AttemptFiles? = nil, english: Bool = false,
-                       selfDeleteLauncher: Bool = false, onlyIfSignedOut: Bool = false,
+                       selfDeleteLauncher: Bool = false, desktopLogin: DesktopLoginPin? = nil,
                        selection: [String: String] = [:]) throws -> String {
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let launch = try command(binding: binding, executable: executable, home: home, proxy: proxy,
@@ -118,14 +121,18 @@ enum CLITerminalLaunch {
             lines.append("fi")
             lines.append("umask 077")
         }
-        if onlyIfSignedOut {
-            // Terminal may start long after the app's check. Nobody clicked for this window, so it goes on
-            // only when the official CLI itself still says that nobody is signed in to this directory.
+        if let desktopLogin {
+            // Terminal may start long after the app's checks, or after the app has quit. Nobody clicked for
+            // this window, so the launcher itself goes on only while this directory is still signed out and
+            // the desktop still holds the login it was prepared for. The credential stays inside one pipe.
             lines.append("__cs_state=\"$(" + launch + " --setting-sources '' auth status --json 2>/dev/null </dev/null)\"")
             lines.append("__cs_state=\"${__cs_state//[[:space:]]/}\"")
-            lines.append("if [[ \"$__cs_state\" != *'\"loggedIn\":false'* || ( \"$__cs_state\" != *'\"authMethod\":\"none\"'* && \"$__cs_state\" != *'\"authMethod\":\"claude.ai\"'* ) ]]; then")
-            lines.append("  printf '%s\\n' " + quote(english ? "This terminal's sign-in changed. Nothing was started; check it in Claude Switcher."
-                                                          : "终端登录状态已变化，未发起登录。请在 Claude Switcher 中查看。") + " >&2")
+            lines.append("__cs_desktop=\"$(/usr/bin/plutil -extract 'oauth:tokenCacheV2' raw -n -o - " + quote(desktopLogin.config.path)
+                + " 2>/dev/null | /usr/bin/shasum -a 256)\"")
+            lines.append("if [[ \"${__cs_desktop%% *}\" != " + quote(desktopLogin.revision)
+                + " || \"$__cs_state\" != *'\"loggedIn\":false'* || ( \"$__cs_state\" != *'\"authMethod\":\"none\"'* && \"$__cs_state\" != *'\"authMethod\":\"claude.ai\"'* ) ]]; then")
+            lines.append("  printf '%s\\n' " + quote(english ? "The desktop or terminal sign-in changed. Nothing was started; check it in Claude Switcher."
+                                                          : "桌面或终端登录已变化，未发起登录。请在 Claude Switcher 中查看。") + " >&2")
             lines.append("  exit 78")
             lines.append("fi")
         }
@@ -201,7 +208,7 @@ enum CLITerminalLaunch {
                                 intent: CLITerminalIntent, authorizationInstructions: String,
                                 sharing: CLIRoute.SharePreferences = .disabled,
                                 attempt: CLILoginDiagnostics.AttemptFiles? = nil,
-                                english: Bool = false, onlyIfSignedOut: Bool = false) async throws {
+                                english: Bool = false, desktopLogin: DesktopLoginPin? = nil) async throws {
         try binding.validate(home: home)
         let executable = try executable(home: home)
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
@@ -216,7 +223,7 @@ enum CLITerminalLaunch {
         let command = cache.appendingPathComponent(UUID().uuidString + ".command")
         try script(binding: binding, executable: executable, home: home, proxy: proxy, intent: intent,
                    authorizationInstructions: authorizationInstructions,
-                   attempt: attempt, english: english, selfDeleteLauncher: true, onlyIfSignedOut: onlyIfSignedOut,
+                   attempt: attempt, english: english, selfDeleteLauncher: true, desktopLogin: desktopLogin,
                    selection: intent == .open ? CLILaunchRoute.inheritanceEnvironment(binding: binding, home: home) : [:]).write(to: command, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
         let config = NSWorkspace.OpenConfiguration()
@@ -297,7 +304,7 @@ enum CLITerminalLaunch {
                 throw SafetyError("账号或保护配置已变化，未打开终端。")
             }
             let automatic = intent == .signIn && self.cliConnection.signInIsAutomatic
-            if automatic { try self.requireCurrentDesktopLogin(for: binding) }
+            let pin = automatic ? try self.requireCurrentDesktopLogin(for: binding) : nil
             let launchedProfile = self.current
             let generation = self.cliStatusGeneration
             let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()
@@ -320,7 +327,7 @@ enum CLITerminalLaunch {
                     authorizationInstructions: instructions,
                     sharing: sharing,
                     attempt: attempt,
-                    english: english, onlyIfSignedOut: automatic)
+                    english: english, desktopLogin: pin)
                 // Re-verify the exact launched profile and identity after Terminal open returns so a
                 // stale async callback never attaches an old attempt to a newly switched profile.
                 guard self.current == launchedProfile, generation == self.cliStatusGeneration,

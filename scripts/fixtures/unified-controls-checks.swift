@@ -658,12 +658,19 @@ private extension CLIConnectionOperations {
     require(stopped.status == 78 && !FileManager.default.fileExists(atPath: ranMarker.path)
                 && !FileManager.default.fileExists(atPath: failLauncher.path),
             "a called-back launcher never runs the official sign-in")
-    // An automatic launcher asks the official CLI again and goes on only when nobody is signed in.
-    for (index, report) in [("{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}", true),
-                            ("{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", false),
-                            ("{\"loggedIn\":false,\"authMethod\":\"api_key\"}", false), ("", false)].enumerated() {
-        let (state, goesOn) = report
-        try? FileManager.default.removeItem(at: ranMarker)
+    // An automatic launcher checks the desktop login and the official CLI again, however late it runs.
+    let pinnedConfig = root.appendingPathComponent("desktop config'fixture.json")
+    let pin = CLITerminalLaunch.DesktopLoginPin(config: pinnedConfig, revision: desktopTokenDigest("djEwfixture+/=="))
+    let empty = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}", kept: String? = "djEwfixture+/=="
+    let guardedCases: [(String, String?, Bool)] = [
+        (empty, kept, true),
+        ("{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}", kept, false),
+        ("{\"loggedIn\":false,\"authMethod\":\"api_key\"}", kept, false), ("", kept, false),
+        (empty, "djEwanother-login", false), (empty, nil, false)]
+    for (index, item) in guardedCases.enumerated() {
+        let (state, desktopToken, goesOn) = item
+        try? FileManager.default.removeItem(at: ranMarker); try? FileManager.default.removeItem(at: pinnedConfig)
+        if let desktopToken { try CLIJSON.encode(["oauth:tokenCacheV2": desktopToken]).write(to: pinnedConfig) }
         let guarded = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-guarded-\(index)")
         try """
         #!/bin/sh
@@ -675,12 +682,12 @@ private extension CLIConnectionOperations {
         """.write(to: fakeCLI, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
         try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy, intent: .signIn,
-                                    authorizationInstructions: directions, attempt: guarded, english: false, onlyIfSignedOut: true)
+                                    authorizationInstructions: directions, attempt: guarded, english: false, desktopLogin: pin)
             .write(to: failLauncher, atomically: true, encoding: .utf8)
         let run = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
             arguments: [failLauncher.path], inherited: ["HOME": quotedHome.path], timeoutSeconds: 5, graceSeconds: 1)
         require(FileManager.default.fileExists(atPath: ranMarker.path) == goesOn && run.status == (goesOn ? 0 : 78),
-                "an automatic launcher signs in only to a directory the official CLI reports as empty (\(index))")
+                "an automatic launcher signs in only for the same desktop login and an empty directory (\(index))")
         CLILoginDiagnostics.cleanupAttemptFiles(guarded)
     }
     // On success, both raw debug log, result file, and launcher script are cleaned up.
@@ -756,9 +763,11 @@ private extension CLIConnectionOperations {
             throw CLITerminalFailure.statusUnconfirmed }, launch: { _, _ in isoLaunches.append(.signIn) }) }))
     await busyRead.continueDesktopSignIn(.isolated, for: isoExpected)
     require(busyRead.phase == .unconfirmed && isoLaunches.isEmpty, "a busy or timed-out status read is retried later, not reported as a failure")
-    var movedContext = isoExpected, movedClears = 0, movedReleases = 0, launcherRan = false
+    var movedContext = isoExpected, movedClears = 0, movedReleases = 0, launcherRan = false, leavingFails = false
     let leaving = CLIConnectionController(operations: CLIConnectionOperations(context: { movedContext }, load: { _ in nil },
-        save: { _ in }, make: { _, _ in separate }, access: { CLIConnectionAccess(status: { _ in .notLoggedIn }, launch: { _, _ in }) },
+        save: { _ in }, make: { _, _ in separate }, access: { CLIConnectionAccess(status: { _ in
+            if leavingFails { throw CLITerminalFailure.statusUnconfirmed }
+            return .notLoggedIn }, launch: { _, _ in }) },
         clearSignInAttempt: { movedClears += 1 }, releaseSignInAttempt: { movedReleases += 1 },
         signInStarted: { launcherRan }))
     await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
@@ -768,6 +777,14 @@ private extension CLIConnectionOperations {
     leaving.recallUnstartedSignIn()
     require(leaving.phase == .unconfirmed && movedClears == 1 && !leaving.signInIsAutomatic,
             "a switch calls back an unstarted window before the desktop moves")
+    await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
+    leavingFails = true
+    await leaving.confirmLogin()
+    require(leaving.phase == .failed, "fixture: a check fails while the automatic window is still queued")
+    movedClears = 0; leavingFails = false
+    leaving.recallUnstartedSignIn()
+    require(leaving.phase == .unconfirmed && movedClears == 1 && !leaving.signInIsAutomatic,
+            "a failed check does not shield a queued window from being called back")
     await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
     movedClears = 0; movedContext = isoOtherContext
     leaving.contextDidChange()
