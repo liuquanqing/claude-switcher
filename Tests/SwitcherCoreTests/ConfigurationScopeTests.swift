@@ -276,24 +276,33 @@ final class ConfigurationScopeTests: FixtureTest {
         XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)))
     }
 
-    func testAppRequiresFreshGuardCapabilityForStableMarker() throws {
+    /// The app must agree with the guard that is running, which may come from an earlier version.
+    func testAppIsOnlyAsLenientAsTheRunningGuard() throws {
         let files = SafetyFiles(directory: folder)
         let config = SafetyConfig(enabled: true, expectedCountry: "SG")
         try files.save(config, to: files.configURL)
-        var receipt = GuardReceipt(config: config, decision: SafetyDecision(.allowed))
-        try files.save(receipt, to: files.receiptURL)
-        XCTAssertFalse(files.guardSupportsExplicitPrimaryMode(), "legacy receipts cannot enable the new rule")
-        var earlier = try CLIJSON.object(try Data(contentsOf: files.receiptURL))
-        earlier["supportsUnchangedModeMarker"] = true
-        try CLIJSON.encode(earlier).write(to: files.receiptURL)
-        XCTAssertNotNil(files.loadReceipt())
-        XCTAssertFalse(files.guardSupportsExplicitPrimaryMode(), "a guard from before Desktop 20 still revokes the record")
-        receipt.supportsExplicitPrimaryMode = true
-        try files.save(receipt, to: files.receiptURL)
-        XCTAssertTrue(files.guardSupportsExplicitPrimaryMode())
-        receipt.checkedAt = Date().addingTimeInterval(-SafetyConfig.maximumReceiptAge - 1)
-        try files.save(receipt, to: files.receiptURL)
-        XCTAssertFalse(files.guardSupportsExplicitPrimaryMode())
+        let preferences = folder.appendingPathComponent("Claude/claude_desktop_config.json")
+        try writeJSON(["deploymentMode": "1p"], folder.appendingPathComponent("Claude-3p/claude_desktop_config.json"))
+        try writeJSON(["locale": "en"], preferences)
+        let unnamed = DesktopModeInspector.evidence(support: folder)
+        try CLIJSON.encode(["deploymentMode": "1p"]).write(to: preferences, options: .atomic)
+        let named = DesktopModeInspector.evidence(support: folder)
+        XCTAssertTrue(named.primaryNamesMode && !unnamed.primaryNamesMode)
+        // Marker known to the guard, capability for 1p in the primary file, expected for each evidence.
+        let guards: [(Bool?, Bool?, Bool, Bool)] = [(nil, nil, false, false), (true, nil, true, false), (true, true, true, true)]
+        for (marker, explicit, keepsUnnamed, keepsNamed) in guards {
+            var receipt = GuardReceipt(config: config, decision: SafetyDecision(.allowed))
+            receipt.supportsUnchangedModeMarker = marker; receipt.supportsExplicitPrimaryMode = explicit
+            try files.save(receipt, to: files.receiptURL)
+            XCTAssertEqual(files.guardKeepsRecord(for: unnamed), keepsUnnamed)
+            XCTAssertEqual(files.guardKeepsRecord(for: named), keepsNamed)
+            receipt.checkedAt = Date().addingTimeInterval(-SafetyConfig.maximumReceiptAge - 1)
+            try files.save(receipt, to: files.receiptURL)
+            XCTAssertFalse(files.guardKeepsRecord(for: unnamed) || files.guardKeepsRecord(for: named), "a stale receipt proves nothing")
+        }
+        let beat = GuardTickPolicy.heartbeatReceipt(from: GuardReceipt(config: config, decision: SafetyDecision(.allowed)), now: Date(),
+                                                    desktopScope: .subscription, desktopManaged: true, sequence: 1)
+        XCTAssertTrue(beat.supportsUnchangedModeMarker == true && beat.supportsExplicitPrimaryMode == true)
     }
 }
 

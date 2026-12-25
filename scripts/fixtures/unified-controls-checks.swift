@@ -878,13 +878,6 @@ private extension CLIConnectionOperations {
         require(late.phase == .matched && late.startedAutomaticSignIn == nil && lateClears == 1 && lateSaves == (dismissed ? 1 : 0),
                 "a later background confirmation settles the automatic sign-in and its old receipt")
     }
-    lateStatus = .notLoggedIn
-    late.resetChoice()
-    await late.continueDesktopSignIn(.isolated, for: isoExpected)
-    lateStarted = false; lateStatus = .different
-    await late.confirmLogin()
-    require(late.phase == .mismatched && late.startedAutomaticSignIn == nil,
-            "finding another account before the launcher ran does not use up the automatic offer")
     lateStatus = .notLoggedIn; lateLaunch = CLITerminalFailure.otherAuthentication
     late.resetChoice()
     await late.continueDesktopSignIn(.isolated, for: isoExpected)

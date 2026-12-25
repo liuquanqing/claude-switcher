@@ -170,8 +170,9 @@ public struct GuardReceipt: Codable, Equatable {
     public var termination: String
     public var desktopScope: DesktopProtectionScope?
     public var desktopManaged: Bool?
-    /// The guard keeps a record across preference saves even when the primary file names 1p. Guards that
-    /// only wrote the earlier `supportsUnchangedModeMarker` revoke it there, so they do not count.
+    /// The guard keeps a record across preference saves while the primary file names no mode.
+    public var supportsUnchangedModeMarker: Bool?
+    /// It also does so when that file names 1p, as Desktop 20 does. Earlier guards revoke the record there.
     public var supportsExplicitPrimaryMode: Bool?
     public var heartbeatAt: Date?
     public var probeSequence: UInt64?
@@ -231,6 +232,7 @@ public enum GuardTickPolicy {
                                 heartbeatAt: now, probeSequence: sequence,
                                 fullVerifiedAt: previous.fullVerifiedAt ?? previous.checkedAt,
                                 runtimeGrace: nil, graceFailedEndpoints: nil)
+        next.supportsUnchangedModeMarker = true
         next.supportsExplicitPrimaryMode = true
         return next
     }
@@ -272,6 +274,7 @@ public enum GuardTickPolicy {
         var next = receipt
         next.heartbeatAt = now
         next.probeSequence = sequence
+        next.supportsUnchangedModeMarker = true
         next.supportsExplicitPrimaryMode = true
         if next.decision.reason == .allowed,
            next.decision.expectedCountry == next.config.expectedCountry,
@@ -367,10 +370,12 @@ public struct SafetyFiles: Sendable {
     public func loadManagedDesktop() -> ManagedDesktopSession? {
         (try? Data(contentsOf: managedDesktopURL)).flatMap { try? JSONDecoder().decode(ManagedDesktopSession.self, from: $0) }
     }
-    public func guardSupportsExplicitPrimaryMode() -> Bool {
+    /// The app may only be as lenient as the guard that is actually running.
+    public func guardKeepsRecord(for evidence: DesktopModeEvidence) -> Bool {
         guard let config = try? loadConfig(), config.enabled,
               let receipt = loadReceipt(), receipt.isFresh(for: config) else { return false }
         return receipt.supportsExplicitPrimaryMode == true
+            || (!evidence.primaryNamesMode && receipt.supportsUnchangedModeMarker == true)
     }
     public func save<T: Encodable>(_ value: T, to url: URL) throws {
         let fm = FileManager.default

@@ -223,8 +223,11 @@ public struct DesktopModeEvidence: Equatable, Sendable {
     public let subscriptionModeMarker: String?
     /// Which mode files exist and the mode each selects. Preferences saved beside them do not count.
     public let modeSignature: String?
+    /// The preferences file itself says which mode is selected.
+    public let primaryNamesMode: Bool
     public init(scope: DesktopProtectionScope, revision: String?, subscriptionModeMarker: String? = nil,
-                modeSignature: String? = nil) {
+                modeSignature: String? = nil, primaryNamesMode: Bool = false) {
+        self.primaryNamesMode = primaryNamesMode
         self.scope = scope; self.revision = revision; self.subscriptionModeMarker = subscriptionModeMarker
         self.modeSignature = modeSignature
     }
@@ -253,7 +256,7 @@ public enum DesktopModeInspector {
     /// from API to 1p does not silently re-authorize an old process record.
     public static func evidence(support: URL) -> DesktopModeEvidence {
         var documents: [Data] = [], generations = Data()
-        var primaryIsSubscription = false, subscriptionMarker: String?
+        var primaryIsSubscription = false, primaryNamesMode = false, subscriptionMarker: String?
         var modes: [String] = []
         for root in ["Claude", "Claude-3p"] {
             let path = support.appendingPathComponent(root + "/claude_desktop_config.json")
@@ -279,7 +282,10 @@ public enum DesktopModeInspector {
                 fileGeneration.append(contentsOf: SHA256.hash(data: data))
                 generations.append(fileGeneration)
                 if let object = try? CLIJSON.object(data) {
-                    if root == "Claude" { primaryIsSubscription = classify([data]) == .subscription }
+                    if root == "Claude" {
+                        primaryIsSubscription = classify([data]) == .subscription
+                        primaryNamesMode = object["deploymentMode"] != nil
+                    }
                     else if object["deploymentMode"] as? String == "1p" {
                         subscriptionMarker = SHA256.hash(data: fileGeneration).map { String(format: "%02x", $0) }.joined()
                     }
@@ -299,6 +305,7 @@ public enum DesktopModeInspector {
         // and timestamps, still detects a round trip.
         return .init(scope: scope, revision: revision,
                      subscriptionModeMarker: scope == .subscription && primaryIsSubscription ? subscriptionMarker : nil,
-                     modeSignature: scope == .unknown ? nil : modes.joined(separator: ";"))
+                     modeSignature: scope == .unknown ? nil : modes.joined(separator: ";"),
+                     primaryNamesMode: primaryNamesMode)
     }
 }
