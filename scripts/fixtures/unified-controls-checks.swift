@@ -667,6 +667,18 @@ private extension CLIConnectionOperations {
     let pinnedSettings = [root.appendingPathComponent("pinned settings.json"), root.appendingPathComponent("pinned-absent.json")]
     try "{\"theme\":\"dark\"}".write(to: pinnedSettings[0], atomically: true, encoding: .utf8)
     let pin = try CLITerminalLaunch.DesktopLoginPin(support: pinnedSupport, revision: desktopTokenDigest("djEwfixture+/=="), settingsFiles: pinnedSettings)
+    // The terminal's own directory counts too, both when the window is prepared and while it is queued.
+    let ownFiles = CLITerminalLaunch.DesktopLoginPin.settingsFiles(for: separate, home: quotedHome).map(\.path)
+    require(["settings.json", "settings.local.json"].allSatisfy { ownFiles.contains(separate.directory.appendingPathComponent($0).path) }
+            && ownFiles.contains(quotedHome.appendingPathComponent(".claude/settings.json").path)
+            && ownFiles.contains(AuthenticationConfiguration.managedSettingsFile.path) && Set(ownFiles).count == ownFiles.count,
+            "an automatic launcher pins the shared, managed and own-directory settings")
+    let blockedSettings = root.appendingPathComponent("blocked settings.json")
+    for (document, allowed) in [("{\"theme\":\"dark\"}", true), ("{\"apiKeyHelper\":\"/fixture/helper\"}", false), ("{broken", false)] {
+        try document.write(to: blockedSettings, atomically: true, encoding: .utf8)
+        let prepared = try? CLITerminalLaunch.DesktopLoginPin(support: pinnedSupport, revision: "fixture", settingsFiles: [blockedSettings])
+        require((prepared != nil) == allowed, "a window is prepared only while the pinned settings allow a subscription sign-in")
+    }
     let empty = "{\n  \"loggedIn\": false,\n  \"authMethod\": \"none\"\n}", kept: String? = "djEwfixture+/=="
     let sub = "{\"deploymentMode\":\"1p\"}", api = "{\"deploymentMode\":\"3p\"}"
     let guardedCases: [(String, String?, [String?], Bool)] = [
@@ -825,7 +837,17 @@ private extension CLIConnectionOperations {
     require(leaving.phase == .failed, "fixture: a check fails while the automatic window is still queued")
     launcherRan = true
     require(leaving.startedAutomaticSignIn == identity.accountID, "a page that opened after a failed check still counts")
-    launcherRan = false
+    try leaving.confirmObservedLogin(CLIBinding(identity: separate.identity, choice: .isolated, directory: root.appendingPathComponent("elsewhere")))
+    require(leaving.startedAutomaticSignIn == identity.accountID, "a login in another directory does not settle this one")
+    movedClears = 0
+    try leaving.confirmObservedLogin(separate)
+    require(leaving.startedAutomaticSignIn == nil && !leaving.signInIsAutomatic && movedClears == 1,
+            "a login confirmed in the background after a failed check never uses up a later offer")
+    leaving.resetChoice(); launcherRan = false; leavingFails = false
+    await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
+    leavingFails = true
+    await leaving.confirmLogin()
+    require(leaving.phase == .failed, "fixture: the check fails again for the next queued window")
     movedClears = 0; leavingFails = false
     leaving.recallUnstartedSignIn()
     require(leaving.phase == .unconfirmed && movedClears == 1 && !leaving.signInIsAutomatic,

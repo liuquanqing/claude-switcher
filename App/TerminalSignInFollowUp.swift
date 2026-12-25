@@ -45,8 +45,8 @@ import SwitcherCore
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let pin = try CLITerminalLaunch.DesktopLoginPin(support: support, revision: revision,
-            settingsFiles: isDemo ? [] : AuthenticationConfiguration.settingsFiles(home: home, cwd: home))
-        // Pin first, then check: the approved settings are exactly the pinned ones or newer, never older.
+            settingsFiles: isDemo ? [] : CLITerminalLaunch.DesktopLoginPin.settingsFiles(for: binding, home: home))
+        // The pin has checked the files; this also covers the app's own environment.
         guard isDemo || cliConfiguration().allowsSubscriptionMutation else { throw CLITerminalFailure.statusUnconfirmed }
         return pin
     }

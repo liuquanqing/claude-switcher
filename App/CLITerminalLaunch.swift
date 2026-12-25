@@ -73,12 +73,28 @@ enum CLITerminalLaunch {
         let revision: String
         let settings: [(file: URL, digest: String)]
 
+        /// Classifies the very bytes it pins, so nothing can change between the check and the digest.
         init(support: URL, revision: String, settingsFiles: [URL]) throws {
             self.support = support; self.revision = revision
+            var documents: [Data] = []
             settings = try settingsFiles.map { file in
-                do { return (file, SHA256.hash(data: try Data(contentsOf: file)).map { String(format: "%02x", $0) }.joined()) }
-                catch let error as CocoaError where error.code == .fileReadNoSuchFile { return (file, "absent") }
+                do {
+                    let data = try Data(contentsOf: file)
+                    documents.append(data)
+                    return (file, SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return (file, "absent") }
             }
+            guard AuthenticationConfiguration.inspect(environment: [:], documents: documents).allowsSubscriptionMutation else {
+                throw CLITerminalFailure.statusUnconfirmed
+            }
+        }
+
+        /// Everything that can choose this terminal's authentication: the shared and managed settings,
+        /// and the two files in the terminal's own directory that an ordinary launch also checks.
+        static func settingsFiles(for binding: CLIBinding, home: URL) -> [URL] {
+            let shared = AuthenticationConfiguration.settingsFiles(home: home, cwd: home)
+            let own = ["settings.json", "settings.local.json"].map { binding.directory.appendingPathComponent($0) }
+            return shared + own.filter { file in !shared.contains { $0.path == file.path } }
         }
     }
 

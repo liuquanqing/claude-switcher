@@ -588,10 +588,16 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     /// Commit only the exact directory awaiting authorization. A status for the old
     /// default account cannot close another directory's browser flow.
     func confirmObservedLogin(_ verified: CLIBinding) throws {
-        guard phase == .waitingForLogin, let context, operations.context() == context,
+        guard let context, operations.context() == context,
               let pending = pendingLoginBinding ?? binding,
               pending.directory.path == verified.directory.path, pending.choice == verified.choice,
               verified.identity.samePrincipal(as: context.identity) else { return }
+        if signInIsAutomatic, phase == .failed {
+            // The login finished after a failed check: settle it, or its old receipt would count again.
+            operations.clearSignInAttempt()
+            signInIsAutomatic = false
+        }
+        guard phase == .waitingForLogin else { return }
         if binding != pending { try operations.save(pending) }
         binding = pending
         choice = pending.choice
