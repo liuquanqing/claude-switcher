@@ -399,6 +399,9 @@ enum CLITerminalLaunch {
         }, didVerifyLogin: { [weak self] expected, binding in
             self?.cliRecoveryExhaustedProfiles.remove(expected.profile)
             self?.clearStaleCLIUsageLoginNotice(profile: expected.profile, identity: binding.identity)
+            if let account = binding.identity.accountID {
+                self?.updateTerminalSignIn { $0.didVerifyTerminal(account: account) }
+            }
             if binding.choice == .defaultLogin || self?.cliRoutingEnabled == true {
                 guard let self, self.desktopMatchesCLI(binding.identity),
                       self.currentCLIRoute()?.directory.path == binding.directory.path else { return }

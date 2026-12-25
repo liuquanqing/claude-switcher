@@ -232,8 +232,6 @@ final class Store: ObservableObject {
     var localAccountObservation: LocalAccountObservation?
     var terminalSignIn = TerminalSignInFollowUp()
     var terminalSignInContinuing = false
-    /// True while the pending authorization page was opened by the app, not by a click.
-    @Published var terminalSignInIsAutomatic = false
     var usageRefreshPolicy = UsageRefreshPolicy()
     var desktopManualUsagePolicy = UsageRefreshPolicy()
     var automaticRefreshInProgress = false
@@ -622,6 +620,8 @@ final class Store: ObservableObject {
         }
         if target == cur { await openProtectedClaude(); return }
         await switchDesktopOnly(from: cur, to: target)
+        // Record the desktop just switched to; a quick switch back must not look like no change.
+        await automaticRefresh()
     }
 
     private func reloadAfterOperation() { if !isDemo { reloadList() } }

@@ -242,6 +242,7 @@ import SwitcherCore
             if !cliRoutingEnabled { cliConnection.markDefaultLoginVerified() }
         } else if result.status == .needsLogin {
             if cliRoutingEnabled {
+                cliConnection.didObserveSignedOut()
                 cliRecoverableForCurrent = false
                 if cliFollowPending != nil { setCLIFollowPending(nil) }
             } else {

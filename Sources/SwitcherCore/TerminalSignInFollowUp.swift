@@ -10,6 +10,9 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
     public enum Step: Equatable, Sendable { case none, wait, start }
 
     public private(set) var pending: String?
+    /// Last readable desktop state. Unreadable files leave it untouched.
+    private var desktop: Desktop?
+    private struct Desktop: Equatable, Sendable { let account: String?; let signedIn: Bool }
     private var pendingSince = Date.distantPast
     /// Accounts already offered automatic sign-in. Cleared by a verified terminal login,
     /// so an ignored or cancelled page is never reopened by itself.
@@ -19,14 +22,17 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
 
     private static func key(_ account: String) -> String { account.lowercased() }
 
-    /// `previous` is nil for the first observation after launch, which is existing state rather than a new sign-in.
-    public mutating func observeDesktop(previous: (account: String?, signedIn: Bool)?,
-                                        account: String?, signedIn: Bool, now: Date = Date()) {
+    /// The first observation after launch is existing state, not a new sign-in.
+    /// `signedIn` is nil when the desktop configuration could not be read.
+    public mutating func observeDesktop(account: String?, signedIn: Bool?, now: Date = Date()) {
+        guard let signedIn else { return }
+        let previous = desktop
+        let current = account.flatMap { $0.isEmpty ? nil : Self.key($0) }
+        desktop = Desktop(account: current, signedIn: signedIn)
         guard let previous else { return }
-        guard let account, !account.isEmpty, signedIn else { pending = nil; return }
-        let id = Self.key(account)
+        guard let id = current, signedIn else { pending = nil; return }
         if let pending, pending != id { self.pending = nil }
-        guard !previous.signedIn || previous.account.map(Self.key) != id, !offered.contains(id) else { return }
+        guard !previous.signedIn || previous.account != id, !offered.contains(id) else { return }
         pending = id
         pendingSince = now
     }
@@ -43,10 +49,11 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
         }
     }
 
-    /// One attempt per request. Only a page that really opened counts as offered.
+    /// Settles this account's request only; a late result never drops a newer account's request.
     public mutating func didAttempt(account: String, opened: Bool) {
-        pending = nil
-        if opened { offered.insert(Self.key(account)) }
+        let id = Self.key(account)
+        if pending == id { pending = nil }
+        if opened { offered.insert(id) }
     }
 
     public mutating func didVerifyTerminal(account: String) {

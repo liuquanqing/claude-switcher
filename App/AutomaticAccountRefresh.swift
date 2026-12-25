@@ -7,11 +7,13 @@ struct LocalAccountObservation: Equatable {
     let fingerprint: String
     var cliIdentityFingerprint: String? = nil
     var desktopFingerprint: String? = nil
-    var desktopSignedIn = false
+    /// nil when the desktop configuration exists but could not be read.
+    var desktopSignedIn: Bool? = nil
 
     static func read(desktop: URL, cli: URL, profile: String, scope: DesktopProtectionScope) -> Self {
         // Select auth metadata only: quota-cache or unrelated preference writes are not a login change.
         let config = (try? Data(contentsOf: desktop)).flatMap { try? CLIJSON.object($0) }
+        let unreadable = config == nil && FileManager.default.fileExists(atPath: desktop.path)
         let document = (try? Data(contentsOf: cli)).flatMap { try? CLIJSON.object($0) }
         let account = config?["lastKnownAccountUuid"] as? String
         let desktopFields: [String: Any] = ["profile": profile, "scope": scope.rawValue,
@@ -24,7 +26,8 @@ struct LocalAccountObservation: Equatable {
         return Self(desktopAccountID: account, fingerprint: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
                     cliIdentityFingerprint: SHA256.hash(data: cliData).map { String(format: "%02x", $0) }.joined(),
                     desktopFingerprint: SHA256.hash(data: desktopData).map { String(format: "%02x", $0) }.joined(),
-                    desktopSignedIn: account?.isEmpty == false && (config?["oauth:tokenCacheV2"] as? String)?.isEmpty == false)
+                    desktopSignedIn: unreadable ? nil : account?.isEmpty == false
+                        && (config?["oauth:tokenCacheV2"] as? String)?.isEmpty == false)
     }
 }
 
@@ -45,8 +48,7 @@ struct LocalAccountObservation: Equatable {
         localAccountObservation = observation
         if protection.desktopScope == .subscription {
             updateTerminalSignIn {
-                $0.observeDesktop(previous: previous.map { ($0.desktopAccountID, $0.desktopSignedIn) },
-                                  account: observation.desktopAccountID, signedIn: observation.desktopSignedIn)
+                $0.observeDesktop(account: observation.desktopAccountID, signedIn: observation.desktopSignedIn)
             }
         }
         if desktopChanged { usageRefreshPolicy.credentialsChanged(profile: current); usageCatchUpPending = true }

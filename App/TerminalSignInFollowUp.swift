@@ -23,23 +23,26 @@ import SwitcherCore
         }
     }
 
-    func continueWithTerminalSignIn(open: (() async -> Void)? = nil) async {
-        if cliConnection.phase != .waitingForLogin, terminalSignInIsAutomatic { terminalSignInIsAutomatic = false }
+    func continueWithTerminalSignIn() async {
         guard terminalSignIn.pending != nil, !terminalSignInContinuing, followsInPanel,
               protection.desktopScope == .subscription, !terminalSelectionBusy, !automaticRefreshInProgress else { return }
         terminalSignInContinuing = true
         defer { terminalSignInContinuing = false }
         if cliStatus == .unverified { await refreshCLI() }
         // Identity comes from the verified desktop profile, never from the CLI's own metadata.
-        guard let account = active?.snapshot?.identity.accountID else {
-            _ = terminalSignIn.next(account: nil, terminal: .unknown)
-            return
+        let identity = active?.snapshot?.identity
+        let confirmed = identity.map { $0.isComplete && (isDemo || desktopMatchesCLI($0)) } ?? false
+        guard terminalSignIn.next(account: confirmed ? identity?.accountID : nil, terminal: terminalSignInState) == .start,
+              !terminalSelectionBusy, let identity, let account = identity.accountID else { return }
+        let expected = CLIConnectionContext(profile: current, identity: identity)
+        // A blocked route means leftover account text; the account's own directory is the safe target.
+        await cliConnection.continueDesktopSignIn(isDemo ? .isolated : currentCLIRoute()?.choice ?? .isolated, for: expected)
+        switch cliConnection.phase {
+        case .waitingForLogin where cliConnection.signInIsAutomatic:
+            updateTerminalSignIn { $0.didAttempt(account: account, opened: true) }
+        case .failed, .mismatched:
+            updateTerminalSignIn { $0.didAttempt(account: account, opened: false) }
+        default: break // Unknown for now: the request stays until it lapses.
         }
-        guard terminalSignIn.next(account: account, terminal: terminalSignInState) == .start,
-              !terminalSelectionBusy else { return }
-        if let open { await open() } else { await openTerminalFromHeader(allowSignIn: true) }
-        let opened = cliConnection.phase == .waitingForLogin
-        updateTerminalSignIn { $0.didAttempt(account: account, opened: opened) }
-        terminalSignInIsAutomatic = opened
     }
 }

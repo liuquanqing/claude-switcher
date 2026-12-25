@@ -481,39 +481,37 @@ private extension CLIConnectionOperations {
         LocalAccountObservation(desktopAccountID: account, fingerprint: "fixture-\(account ?? "none")-\(signedIn)",
                                 desktopSignedIn: signedIn)
     }
-    var pagesOpened = 0
-    let openPage: () async -> Void = {
-        pagesOpened += 1
-        await following.cliConnection.reSignInIsolated(for: .init(profile: following.current,
-                                                                  identity: following.active!.snapshot!.identity))
+    let link = following.cliConnection
+    func signedOutTerminal() { following.cliStatus = .needsLogin; following.cliStatusCheckedAt = Date() }
+    func newDesktopSignIn() {
+        _ = following.applyLocalAccountObservation(desktop(nil, false))
+        _ = following.applyLocalAccountObservation(desktop(desktopAccount, true))
     }
-    following.cliStatus = .needsLogin; following.cliStatusCheckedAt = Date()
+    signedOutTerminal()
     _ = following.applyLocalAccountObservation(desktop(desktopAccount, true))
-    await following.continueWithTerminalSignIn(open: openPage)
-    require(pagesOpened == 0, "a login that already existed at launch never opens a page")
-    _ = following.applyLocalAccountObservation(desktop(nil, false))
-    _ = following.applyLocalAccountObservation(desktop(desktopAccount, true))
+    await following.continueWithTerminalSignIn()
+    require(link.phase != .waitingForLogin, "a login that already existed at launch never opens a page")
+    newDesktopSignIn()
     following.cliStatus = .unverified; following.cliStatusCheckedAt = nil
-    await following.continueWithTerminalSignIn(open: openPage)
-    require(pagesOpened == 0 && following.terminalSignIn.pending != nil, "an unknown terminal status waits instead of guessing")
-    following.cliStatus = .needsLogin; following.cliStatusCheckedAt = Date()
+    await following.continueWithTerminalSignIn()
+    require(link.phase != .waitingForLogin && following.terminalSignIn.pending != nil,
+            "an unknown terminal status waits instead of guessing")
+    signedOutTerminal()
     require(following.followPrompt == .login, "a checked signed-out terminal asks for sign-in")
     following.cliRouteError = "fixture leftover account text"
     require(following.followPrompt == .login, "leftover account text does not turn sign-in into a recheck")
     following.cliRouteError = nil
-    await following.continueWithTerminalSignIn(open: openPage)
-    require(pagesOpened == 1 && following.cliConnection.phase == .waitingForLogin,
-            "a new desktop sign-in opens the terminal authorization page")
-    require(following.terminalChangeLocked && !following.accountSwitchLocked,
-            "an automatic page never locks the account list")
-    following.cliConnection.cancelWaiting()
-    await following.continueWithTerminalSignIn(open: openPage)
-    _ = following.applyLocalAccountObservation(desktop(nil, false))
-    _ = following.applyLocalAccountObservation(desktop(desktopAccount, true))
-    await following.continueWithTerminalSignIn(open: openPage)
-    require(pagesOpened == 1 && !following.terminalSignInIsAutomatic, "a dismissed page is not opened again by itself")
-    await openPage()
-    require(following.accountSwitchLocked, "a sign-in the user started still protects its account")
+    await following.continueWithTerminalSignIn()
+    require(link.phase == .waitingForLogin && link.signInIsAutomatic, "a new desktop sign-in opens the terminal authorization page")
+    require(following.terminalChangeLocked && !following.accountSwitchLocked, "an automatic page never locks the account list")
+    await link.confirmLogin()
+    require(link.phase == .waitingForLogin && !following.accountSwitchLocked, "checking an unfinished automatic page keeps the account list free")
+    link.cancelWaiting()
+    newDesktopSignIn()
+    await following.continueWithTerminalSignIn()
+    require(link.phase != .waitingForLogin, "a dismissed page is not opened again by itself")
+    await link.reSignInIsolated(for: .init(profile: following.current, identity: following.active!.snapshot!.identity))
+    require(link.phase == .waitingForLogin && following.accountSwitchLocked, "a sign-in the user started still protects its account")
     let env = CLITerminalLaunch.environment(home: fakeHome, directory: fakeHome.appendingPathComponent(".claude"), inherited: ["CLAUDE_CONFIG_DIR": "/other", "ANTHROPIC_API_KEY": "fictional", "CLAUDE_ENV_FILE": "/fixture/previous-session-env", "HTTPS_PROXY": "http://fixture.invalid:1234"])
     require(env["CLAUDE_CONFIG_DIR"] == nil && env["ANTHROPIC_API_KEY"] == nil && env["CLAUDE_ENV_FILE"] == nil && env["HTTPS_PROXY"] != nil,
             "the explicit subscription launcher selects the probed directory and retains proxy routing")
@@ -683,6 +681,26 @@ private extension CLIConnectionOperations {
         clearSignInAttempt: { isoCleared += 1 },
         mismatchDetail: { _, _ in "fixture actual b@example.invalid != a@example.invalid" }
     )
+    // The automatic path decides on the last official status, not on the one that triggered it.
+    let automatic = CLIConnectionController(operations: isoOps)
+    isoStatus = .different
+    await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
+    require(automatic.phase == .mismatched && isoLaunches.isEmpty && isoSaves == 0,
+            "automatic sign-in never replaces another account that signed in meanwhile")
+    automatic.didObserveSignedOut()
+    require(automatic.phase == .unconfirmed && automatic.detail == nil, "a later signed-out report ends the old mismatch")
+    isoStatus = .matched
+    await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
+    require(automatic.phase == .unconfirmed && isoLaunches.isEmpty, "automatic sign-in never opens a session for a finished login")
+    isoStatus = .notLoggedIn
+    await automatic.continueDesktopSignIn(.isolated, for: isoOtherContext)
+    require(isoLaunches.isEmpty, "automatic sign-in for a replaced account does nothing")
+    await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
+    require(automatic.phase == .waitingForLogin && automatic.signInIsAutomatic && isoLaunches == [.signIn] && isoSaves == 0,
+            "automatic sign-in opens one official page and saves nothing before verification")
+    await automatic.retryWaitingSignIn()
+    require(automatic.phase == .waitingForLogin && !automatic.signInIsAutomatic, "a retry click makes the sign-in the user's own")
+    isoStatus = .notLoggedIn; isoLaunches = []; isoCleared = 0
     let isoRecovery = CLIConnectionController(operations: isoOps)
     // Unbound isolated directory currently reporting .different must NOT save/publish binding before .matched
     isoStatus = .different

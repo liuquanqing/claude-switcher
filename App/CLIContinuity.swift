@@ -52,7 +52,7 @@ import SwitcherCore
         guard let route, let identity = active?.snapshot?.identity, desktopMatchesCLI(identity) else {
             // Leftover account text blocks the route either way. Ask the official CLI whether
             // anyone is signed in there, so a signed-out terminal is not reported as another account.
-            if let blocked = conflictingIsolatedBinding(), (try? routeBindings.permits(blocked)) == true,
+            if let blocked = conflictingBinding(), (try? routeBindings.permits(blocked)) == true,
                let read = try? await readReportedCLIStatus(configuration: config, directory: blocked.directory,
                                                            timeoutSeconds: 5, graceSeconds: 1).presentation,
                read.status == .needsLogin { return read }
@@ -75,12 +75,12 @@ import SwitcherCore
     }
 
     /// The current account's own directory when its saved account text names somebody else.
-    func conflictingIsolatedBinding() -> CLIBinding? {
+    func conflictingBinding() -> CLIBinding? {
         guard let identity = active?.snapshot?.identity, desktopMatchesCLI(identity),
-              case .failure(.identityConflict(let directory, _, _))? = currentCLIRouteDetailed(),
-              directory.standardizedFileURL != routeBindings.home.appendingPathComponent(".claude").standardizedFileURL
-        else { return nil }
-        return CLIBinding(identity: identity, choice: .isolated, directory: directory)
+              case .failure(.identityConflict(let directory, _, _))? = currentCLIRouteDetailed() else { return nil }
+        let standard = routeBindings.home.appendingPathComponent(".claude").standardizedFileURL.path
+        return CLIBinding(identity: identity, choice: directory.standardizedFileURL.path == standard ? .defaultLogin : .isolated,
+                          directory: directory)
     }
 
     func commitCLIObservation(_ result: inout CLIStatusPresentation) {
@@ -148,7 +148,7 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
 
     /// A page this app opened by itself must never hold the account list hostage.
     var accountSwitchLocked: Bool {
-        terminalSelectionBusy || (cliConnection.phase == .waitingForLogin && !terminalSignInIsAutomatic)
+        terminalSelectionBusy || (cliConnection.phase == .waitingForLogin && !cliConnection.signInIsAutomatic)
     }
 
     var followsInPanel: Bool { cliRoutingEnabled || (isDemo && cliShimInstalled) }

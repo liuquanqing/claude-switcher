@@ -6,7 +6,8 @@ final class TerminalSignInFollowUpTests: XCTestCase {
 
     private func signedIn(_ account: String = "acct-a", offered: Set<String> = []) -> TerminalSignInFollowUp {
         var flow = TerminalSignInFollowUp(offered: offered)
-        flow.observeDesktop(previous: (nil, false), account: account, signedIn: true, now: now)
+        flow.observeDesktop(account: nil, signedIn: false, now: now)
+        flow.observeDesktop(account: account, signedIn: true, now: now)
         return flow
     }
 
@@ -21,31 +22,46 @@ final class TerminalSignInFollowUpTests: XCTestCase {
 
     func testStateFoundAtLaunchAndTokenRefreshAreNotSignIns() {
         var flow = TerminalSignInFollowUp()
-        flow.observeDesktop(previous: nil, account: "acct-a", signedIn: true, now: now)
+        flow.observeDesktop(account: "acct-a", signedIn: true, now: now)
         XCTAssertNil(flow.pending)
-        flow.observeDesktop(previous: ("acct-a", true), account: "ACCT-A", signedIn: true, now: now)
+        flow.observeDesktop(account: "ACCT-A", signedIn: true, now: now)
         XCTAssertNil(flow.pending)
+    }
+
+    func testAnUnreadableConfigurationIsNeitherASignOutNorASignIn() {
+        var flow = TerminalSignInFollowUp()
+        flow.observeDesktop(account: "acct-a", signedIn: true, now: now)
+        flow.observeDesktop(account: nil, signedIn: nil, now: now)
+        flow.observeDesktop(account: "acct-a", signedIn: true, now: now)
+        XCTAssertNil(flow.pending)
+        var waiting = signedIn()
+        waiting.observeDesktop(account: nil, signedIn: nil, now: now)
+        XCTAssertEqual(waiting.pending, "acct-a")
     }
 
     func testSwitchingToAnotherSignedInAccountFollowsThatAccountOnly() {
         var flow = signedIn("acct-a")
-        flow.observeDesktop(previous: ("acct-a", true), account: "acct-b", signedIn: true, now: now)
+        flow.observeDesktop(account: "acct-b", signedIn: true, now: now)
         XCTAssertEqual(flow.pending, "acct-b")
+        flow.didAttempt(account: "acct-a", opened: false)
+        XCTAssertEqual(flow.pending, "acct-b", "a late result for the old account keeps the new request")
         XCTAssertEqual(flow.next(account: "acct-a", terminal: .signedOut, now: now), .wait)
         XCTAssertEqual(flow.next(account: "acct-b", terminal: .signedOut, now: now), .start)
-        flow.observeDesktop(previous: ("acct-b", true), account: nil, signedIn: false, now: now)
+        flow.observeDesktop(account: nil, signedIn: false, now: now)
         XCTAssertNil(flow.pending)
     }
 
     func testAnIgnoredPageIsNotReopenedUntilTheTerminalHasSignedInOnce() {
         var flow = signedIn()
         flow.didAttempt(account: "ACCT-A", opened: true)
-        flow.observeDesktop(previous: ("acct-b", true), account: "acct-a", signedIn: true, now: now)
+        flow.observeDesktop(account: "acct-b", signedIn: true, now: now)
+        flow.observeDesktop(account: "acct-a", signedIn: true, now: now)
         XCTAssertNil(flow.pending)
         var relaunched = signedIn("acct-a", offered: flow.offered)
         XCTAssertNil(relaunched.pending)
         relaunched.didVerifyTerminal(account: "Acct-A")
-        relaunched.observeDesktop(previous: ("acct-b", true), account: "acct-a", signedIn: true, now: now)
+        relaunched.observeDesktop(account: "acct-b", signedIn: true, now: now)
+        relaunched.observeDesktop(account: "acct-a", signedIn: true, now: now)
         XCTAssertEqual(relaunched.pending, "acct-a")
     }
 

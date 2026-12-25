@@ -51,6 +51,8 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     @Published private(set) var lastFailureReason: CLILoginDiagnostics.FailureReason?
     /// A restore whose rollback could not be confirmed stays unavailable until a fresh login check.
     private var restoreBlockedFor: Set<String> = []
+    /// Whether the app, not a click, opened the authorization now pending. Belongs to that one sign-in.
+    @Published private(set) var signInIsAutomatic = false
     var isBusy: Bool { phase == .checking || phase == .opening }
     private let operations: CLIConnectionOperations
     private var binding: CLIBinding?
@@ -86,7 +88,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         let observed = operations.context()
         guard observed != context else { return }
         operations.clearSignInAttempt()
-        pendingLoginBinding = nil
+        pendingLoginBinding = nil; signInIsAutomatic = false
         generation += 1; context = observed
         legacyBackupAvailable = false
         expectedProfile = observed?.profile ?? ""; clearFeedback(); defaultMatches = false; defaultLoginAvailable = false
@@ -159,7 +161,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         }
         let generation = self.generation
         let needsPicker = showLoginChoices || binding == nil
-        phase = .checking; clearFeedback()
+        phase = .checking; clearFeedback(); signInIsAutomatic = false
         pendingLoginBinding = nil
         legacyBackupAvailable = false
         defaultLoginAvailable = false
@@ -328,7 +330,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
             detail = "当前账号已使用默认终端。"
             return
         }
-        phase = .checking; clearFeedback()
+        phase = .checking; clearFeedback(); signInIsAutomatic = false
         pendingLoginBinding = nil
         legacyBackupAvailable = false
         do {
@@ -445,7 +447,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         contextDidChange()
         guard !isBusy, let context, context == expected, context.identity.isComplete else { return }
         let generation = self.generation
-        phase = .checking; clearFeedback()
+        phase = .checking; clearFeedback(); signInIsAutomatic = false
         do {
             let candidate = try retry ?? (binding?.choice == .isolated ? binding : nil)
                 ?? operations.make(.isolated, context.identity)
@@ -481,16 +483,55 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         }
     }
 
+    /// Continues a new desktop sign-in. Unlike a click, this may only fill an empty terminal: any login
+    /// already there, matching or not, is left exactly as it is and no terminal window is opened.
+    func continueDesktopSignIn(_ choice: CLIBindingChoice, for expected: CLIConnectionContext) async {
+        contextDidChange()
+        guard !isBusy, phase != .waitingForLogin, let context, context == expected, context.identity.isComplete else { return }
+        let generation = self.generation
+        phase = .checking; clearFeedback()
+        pendingLoginBinding = nil
+        do {
+            let candidate = try binding.flatMap { $0.choice == choice ? $0 : nil } ?? operations.make(choice, context.identity)
+            let access = try await operations.access()
+            guard stillCurrent(context, generation: generation) else { return }
+            let status = try await access.status(candidate)
+            guard stillCurrent(context, generation: generation) else { return }
+            switch status {
+            case .notLoggedIn:
+                if binding != candidate { pendingLoginBinding = candidate }
+                signInIsAutomatic = true
+                try await complete(.notLoggedIn, binding: candidate, access: access, context: context, generation: generation)
+            case .different:
+                checkedAt = Date(); phase = .mismatched
+                localRecord = .differentAccount
+                detail = operations.mismatchDetail(candidate, context)
+            case .matched, .unconfirmed:
+                phase = .unconfirmed // The next status read publishes a verified login.
+            }
+        } catch {
+            guard stillCurrent(context, generation: generation) else { return }
+            signInIsAutomatic = false
+            recordFailure(error)
+        }
+    }
+
+    /// The official CLI reports nobody signed in, so an earlier "another account" result is over.
+    func didObserveSignedOut() {
+        guard phase == .mismatched else { return }
+        generation += 1; phase = .unconfirmed; clearFeedback()
+    }
+
     func resetChoice() {
         guard !isBusy else { return }
         operations.clearSignInAttempt()
-        pendingLoginBinding = nil
+        pendingLoginBinding = nil; signInIsAutomatic = false
         generation += 1; phase = .choosing; clearFeedback()
     }
     func cancelWaiting() {
         guard phase == .waitingForLogin else { return }
         operations.clearSignInAttempt()
-        pendingLoginBinding = nil
+        pendingLoginBinding = nil; signInIsAutomatic = false
         generation += 1; phase = .unconfirmed; checkedAt = nil; clearFeedback()
         refreshLocalRecord()
     }
