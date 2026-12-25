@@ -51,6 +51,8 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     @Published private(set) var lastFailureReason: CLILoginDiagnostics.FailureReason?
     /// A restore whose rollback could not be confirmed stays unavailable until a fresh login check.
     private var restoreBlockedFor: Set<String> = []
+    /// The directory behind the current `.mismatched` result.
+    private var mismatchedDirectory: URL?
     /// Whether the app, not a click, opened the authorization now pending. Belongs to that one sign-in.
     @Published private(set) var signInIsAutomatic = false
     var isBusy: Bool { phase == .checking || phase == .opening }
@@ -87,7 +89,9 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     func contextDidChange() {
         let observed = operations.context()
         guard observed != context else { return }
-        operations.clearSignInAttempt()
+        // Leaving an automatic page is allowed at any time. Its launcher may not have started yet and
+        // still needs its attempt files; it removes them itself, and stale ones are pruned later.
+        if !signInIsAutomatic { operations.clearSignInAttempt() }
         pendingLoginBinding = nil; signInIsAutomatic = false
         generation += 1; context = observed
         legacyBackupAvailable = false
@@ -184,7 +188,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                     defaultLoginAvailable = false
                     localRecord = .differentAccount
                     detail = operations.mismatchDetail(candidate, context)
-                    phase = .mismatched
+                    mismatchedDirectory = candidate.directory; phase = .mismatched
                     return
                 }
                 let defaultRecord = operations.localRecord(context.identity, candidate)
@@ -261,6 +265,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         }
         guard !differs, status == .matched || status == .notLoggedIn else {
             checkedAt = Date()
+            mismatchedDirectory = candidate.directory
             phase = differs ? .mismatched : .unconfirmed
             if differs {
                 localRecord = .differentAccount
@@ -406,7 +411,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 let failure = operations.lastLoginDiagnostic() ?? previousFailure
                 operations.clearSignInAttempt()
                 lastFailureReason = failure
-                phase = .mismatched
+                mismatchedDirectory = targetBinding.directory; phase = .mismatched
                 localRecord = .differentAccount
                 detail = operations.mismatchDetail(targetBinding, context)
             case .unconfirmed: phase = .unconfirmed
@@ -503,7 +508,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
                 signInIsAutomatic = true
                 try await complete(.notLoggedIn, binding: candidate, access: access, context: context, generation: generation)
             case .different:
-                checkedAt = Date(); phase = .mismatched
+                checkedAt = Date(); mismatchedDirectory = candidate.directory; phase = .mismatched
                 localRecord = .differentAccount
                 detail = operations.mismatchDetail(candidate, context)
             case .matched, .unconfirmed:
@@ -512,13 +517,17 @@ enum CLITerminalIntent: Equatable { case open, signIn }
         } catch {
             guard stillCurrent(context, generation: generation) else { return }
             signInIsAutomatic = false
-            recordFailure(error)
+            switch error as? CLITerminalFailure {
+            case .statusTimedOut?, .statusUnconfirmed?: phase = .unconfirmed // Another read was busy; try again later.
+            default: recordFailure(error)
+            }
         }
     }
 
-    /// The official CLI reports nobody signed in, so an earlier "another account" result is over.
-    func didObserveSignedOut() {
-        guard phase == .mismatched else { return }
+    /// The official CLI reports nobody signed in there, so that directory's "another account" result is over.
+    func didObserveSignedOut(in directory: URL) {
+        guard phase == .mismatched,
+              mismatchedDirectory?.standardizedFileURL.path == directory.standardizedFileURL.path else { return }
         generation += 1; phase = .unconfirmed; clearFeedback()
     }
 

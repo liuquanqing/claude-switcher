@@ -242,7 +242,7 @@ import SwitcherCore
             if !cliRoutingEnabled { cliConnection.markDefaultLoginVerified() }
         } else if result.status == .needsLogin {
             if cliRoutingEnabled {
-                cliConnection.didObserveSignedOut()
+                if let directory = result.signedOutDirectory { cliConnection.didObserveSignedOut(in: directory) }
                 cliRecoverableForCurrent = false
                 if cliFollowPending != nil { setCLIFollowPending(nil) }
             } else {

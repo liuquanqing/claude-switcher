@@ -14,6 +14,9 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
     private var desktop: Desktop?
     private struct Desktop: Equatable, Sendable { let account: String?; let signedIn: Bool }
     private var pendingSince = Date.distantPast
+    /// Signing in again in place can keep the account ID but change the organization.
+    /// The saved identity then counts only once the desktop has verified it afresh.
+    private var needsFreshIdentity = false
     /// Accounts already offered automatic sign-in. Cleared by a verified terminal login,
     /// so an ignored or cancelled page is never reopened by itself.
     public private(set) var offered: Set<String>
@@ -23,10 +26,11 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
     private static func key(_ account: String) -> String { account.lowercased() }
 
     /// The first observation after launch is existing state, not a new sign-in.
-    /// `signedIn` is nil when the desktop configuration could not be read.
-    public mutating func observeDesktop(account: String?, signedIn: Bool?, now: Date = Date()) {
+    /// `signedIn` is nil when the desktop configuration could not be read. `switched` marks a switch
+    /// completed by this app, which is an event even when nothing readable came before it.
+    public mutating func observeDesktop(account: String?, signedIn: Bool?, switched: Bool = false, now: Date = Date()) {
         guard let signedIn else { return }
-        let previous = desktop
+        let previous = desktop ?? (switched ? Desktop(account: nil, signedIn: true) : nil)
         let current = account.flatMap { $0.isEmpty ? nil : Self.key($0) }
         desktop = Desktop(account: current, signedIn: signedIn)
         guard let previous else { return }
@@ -35,13 +39,16 @@ public struct TerminalSignInFollowUp: Equatable, Sendable {
         guard !previous.signedIn || previous.account != id, !offered.contains(id) else { return }
         pending = id
         pendingSince = now
+        needsFreshIdentity = !previous.signedIn
     }
 
-    public mutating func next(account: String?, terminal: Terminal, now: Date = Date()) -> Step {
+    /// `verifiedAt` is when the desktop's own login last confirmed `account`.
+    public mutating func next(account: String?, verifiedAt: Date?, terminal: Terminal, now: Date = Date()) -> Step {
         guard let pending else { return .none }
         guard now.timeIntervalSince(pendingSince) <= Self.lifetime else { self.pending = nil; return .none }
         // The verified desktop identity can lag behind the sign-in that produced it.
-        guard let account, Self.key(account) == pending else { return .wait }
+        guard let account, Self.key(account) == pending,
+              !needsFreshIdentity || (verifiedAt ?? .distantPast) >= pendingSince else { return .wait }
         switch terminal {
         case .unknown: return .wait
         case .signedOut: return .start

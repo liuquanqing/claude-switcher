@@ -53,9 +53,12 @@ import SwitcherCore
             // Leftover account text blocks the route either way. Ask the official CLI whether
             // anyone is signed in there, so a signed-out terminal is not reported as another account.
             if let blocked = conflictingBinding(), (try? routeBindings.permits(blocked)) == true,
-               let read = try? await readReportedCLIStatus(configuration: config, directory: blocked.directory,
+               var read = try? await readReportedCLIStatus(configuration: config, directory: blocked.directory,
                                                            timeoutSeconds: 5, graceSeconds: 1).presentation,
-               read.status == .needsLogin { return read }
+               read.status == .needsLogin {
+                read.signedOutDirectory = blocked.directory
+                return read
+            }
             return CLIStatusPresentation(detail: cliRouteError)
         }
         let primary = CLIBinding(identity: identity, choice: route.choice, directory: route.directory)
@@ -66,6 +69,7 @@ import SwitcherCore
                                                      timeoutSeconds: 5, graceSeconds: 1).presentation
             }
             result.originalRoute = route
+            if result.status == .needsLogin { result.signedOutDirectory = primary.directory }
             return result
         } catch {
             // An unknown status suspends new launches, but preserves the binding and its login.
@@ -75,12 +79,13 @@ import SwitcherCore
     }
 
     /// The current account's own directory when its saved account text names somebody else.
+    /// The shared default directory is left out: it may really belong to another account.
     func conflictingBinding() -> CLIBinding? {
         guard let identity = active?.snapshot?.identity, desktopMatchesCLI(identity),
-              case .failure(.identityConflict(let directory, _, _))? = currentCLIRouteDetailed() else { return nil }
-        let standard = routeBindings.home.appendingPathComponent(".claude").standardizedFileURL.path
-        return CLIBinding(identity: identity, choice: directory.standardizedFileURL.path == standard ? .defaultLogin : .isolated,
-                          directory: directory)
+              case .failure(.identityConflict(let directory, _, _))? = currentCLIRouteDetailed(),
+              directory.standardizedFileURL.path != routeBindings.home.appendingPathComponent(".claude").standardizedFileURL.path
+        else { return nil }
+        return CLIBinding(identity: identity, choice: .isolated, directory: directory)
     }
 
     func commitCLIObservation(_ result: inout CLIStatusPresentation) {

@@ -620,7 +620,7 @@ final class Store: ObservableObject {
         }
         if target == cur { await openProtectedClaude(); return }
         await switchDesktopOnly(from: cur, to: target)
-        // Record the desktop just switched to; a quick switch back must not look like no change.
+        if current == target { observeSwitchedDesktop() }
         await automaticRefresh()
     }
 

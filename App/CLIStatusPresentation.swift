@@ -11,6 +11,8 @@ struct CLIStatusPresentation: Equatable, Sendable {
     var expectedEnd: Date?
     var checkedBinding: CLIBinding?
     var originalRoute: CLIRoute.Resolution?
+    /// Where the official CLI reported nobody signed in.
+    var signedOutDirectory: URL?
     var standaloneVerified = false
     /// Saved identity metadata alone is not a completed login check.
     var metadataOnly = false

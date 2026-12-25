@@ -498,6 +498,10 @@ private extension CLIConnectionOperations {
             "an unknown terminal status waits instead of guessing")
     signedOutTerminal()
     require(following.followPrompt == .login, "a checked signed-out terminal asks for sign-in")
+    await following.continueWithTerminalSignIn()
+    require(link.phase != .waitingForLogin && following.terminalSignIn.pending != nil,
+            "signing in again in place waits until the desktop identity is verified again")
+    following.profiles[0].snapshot?.fetchedAt = Date()
     following.cliRouteError = "fixture leftover account text"
     require(following.followPrompt == .login, "leftover account text does not turn sign-in into a recheck")
     following.cliRouteError = nil
@@ -508,6 +512,7 @@ private extension CLIConnectionOperations {
     require(link.phase == .waitingForLogin && !following.accountSwitchLocked, "checking an unfinished automatic page keeps the account list free")
     link.cancelWaiting()
     newDesktopSignIn()
+    following.profiles[0].snapshot?.fetchedAt = Date()
     await following.continueWithTerminalSignIn()
     require(link.phase != .waitingForLogin, "a dismissed page is not opened again by itself")
     await link.reSignInIsolated(for: .init(profile: following.current, identity: following.active!.snapshot!.identity))
@@ -687,12 +692,27 @@ private extension CLIConnectionOperations {
     await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
     require(automatic.phase == .mismatched && isoLaunches.isEmpty && isoSaves == 0,
             "automatic sign-in never replaces another account that signed in meanwhile")
-    automatic.didObserveSignedOut()
+    automatic.didObserveSignedOut(in: root.appendingPathComponent("another-directory"))
+    require(automatic.phase == .mismatched, "a signed-out report from another directory keeps the real conflict")
+    automatic.didObserveSignedOut(in: separate.directory)
     require(automatic.phase == .unconfirmed && automatic.detail == nil, "a later signed-out report ends the old mismatch")
     isoStatus = .matched
     await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
     require(automatic.phase == .unconfirmed && isoLaunches.isEmpty, "automatic sign-in never opens a session for a finished login")
     isoStatus = .notLoggedIn
+    let busyRead = CLIConnectionController(operations: CLIConnectionOperations(context: { isoExpected }, load: { _ in nil },
+        save: { _ in }, make: { _, _ in separate }, access: { CLIConnectionAccess(status: { _ in
+            throw CLITerminalFailure.statusUnconfirmed }, launch: { _, _ in isoLaunches.append(.signIn) }) }))
+    await busyRead.continueDesktopSignIn(.isolated, for: isoExpected)
+    require(busyRead.phase == .unconfirmed && isoLaunches.isEmpty, "a busy or timed-out status read is retried later, not reported as a failure")
+    var movedContext = isoExpected, movedClears = 0
+    let leaving = CLIConnectionController(operations: CLIConnectionOperations(context: { movedContext }, load: { _ in nil },
+        save: { _ in }, make: { _, _ in separate }, access: { CLIConnectionAccess(status: { _ in .notLoggedIn }, launch: { _, _ in }) },
+        clearSignInAttempt: { movedClears += 1 }))
+    await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
+    movedClears = 0; movedContext = isoOtherContext
+    leaving.contextDidChange()
+    require(movedClears == 0 && !leaving.signInIsAutomatic, "switching away leaves a starting automatic launcher its files")
     await automatic.continueDesktopSignIn(.isolated, for: isoOtherContext)
     require(isoLaunches.isEmpty, "automatic sign-in for a replaced account does nothing")
     await automatic.continueDesktopSignIn(.isolated, for: isoExpected)

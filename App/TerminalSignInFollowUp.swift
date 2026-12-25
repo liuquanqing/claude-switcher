@@ -23,6 +23,14 @@ import SwitcherCore
         }
     }
 
+    /// Runs in the switch itself, so a refresh already in flight or a quick switch back cannot hide it.
+    func observeSwitchedDesktop() {
+        guard !isDemo, protection.desktopScope == .subscription else { return }
+        let seen = LocalAccountObservation.read(desktop: liveDir.appendingPathComponent("config.json"), cli: claudeJSON,
+                                                profile: current, scope: protection.desktopScope)
+        updateTerminalSignIn { $0.observeDesktop(account: seen.desktopAccountID, signedIn: seen.desktopSignedIn, switched: true) }
+    }
+
     func continueWithTerminalSignIn() async {
         guard terminalSignIn.pending != nil, !terminalSignInContinuing, followsInPanel,
               protection.desktopScope == .subscription, !terminalSelectionBusy, !automaticRefreshInProgress else { return }
@@ -32,11 +40,13 @@ import SwitcherCore
         // Identity comes from the verified desktop profile, never from the CLI's own metadata.
         let identity = active?.snapshot?.identity
         let confirmed = identity.map { $0.isComplete && (isDemo || desktopMatchesCLI($0)) } ?? false
-        guard terminalSignIn.next(account: confirmed ? identity?.accountID : nil, terminal: terminalSignInState) == .start,
-              !terminalSelectionBusy, let identity, let account = identity.accountID else { return }
-        let expected = CLIConnectionContext(profile: current, identity: identity)
-        // A blocked route means leftover account text; the account's own directory is the safe target.
-        await cliConnection.continueDesktopSignIn(isDemo ? .isolated : currentCLIRoute()?.choice ?? .isolated, for: expected)
+        guard terminalSignIn.next(account: confirmed ? identity?.accountID : nil,
+                                  verifiedAt: active?.snapshot?.fetchedAt, terminal: terminalSignInState) == .start,
+              !terminalSelectionBusy, let identity, let account = identity.accountID,
+              // Sign in exactly where the status was read: the routed directory, or the account's own
+              // directory when only leftover account text blocks its route.
+              let choice = isDemo ? .isolated : currentCLIRoute()?.choice ?? conflictingBinding()?.choice else { return }
+        await cliConnection.continueDesktopSignIn(choice, for: CLIConnectionContext(profile: current, identity: identity))
         switch cliConnection.phase {
         case .waitingForLogin where cliConnection.signInIsAutomatic:
             updateTerminalSignIn { $0.didAttempt(account: account, opened: true) }
