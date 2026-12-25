@@ -32,7 +32,7 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     }
     var lastLoginDiagnostic: () -> CLILoginDiagnostics.FailureReason? = { nil }
     var clearSignInAttempt: () -> Void = { }
-    /// Forgets the attempt but leaves its files to the launcher that may still need them.
+    /// Forgets the attempt but leaves its files to the sign-in that is already running.
     var releaseSignInAttempt: () -> Void = { }
     /// Whether the launcher got as far as running the official sign-in.
     var signInStarted: () -> Bool = { true }
@@ -99,9 +99,10 @@ enum CLITerminalIntent: Equatable { case open, signIn }
     func contextDidChange() {
         let observed = operations.context()
         guard observed != context else { return }
-        // Leaving an automatic page is allowed at any time. Its launcher may not have started yet and
-        // still needs its attempt files; it removes them itself, and stale ones are pruned later.
-        if signInIsAutomatic { operations.releaseSignInAttempt() } else { operations.clearSignInAttempt() }
+        // Leaving an automatic page is allowed at any time. One already running keeps its files and cleans
+        // up after itself; a launcher that has not run yet loses them and stops before any sign-in.
+        if signInIsAutomatic && operations.signInStarted() { operations.releaseSignInAttempt() }
+        else { operations.clearSignInAttempt() }
         pendingLoginBinding = nil; signInIsAutomatic = false
         generation += 1; context = observed
         legacyBackupAvailable = false

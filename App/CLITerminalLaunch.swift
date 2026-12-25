@@ -300,6 +300,8 @@ enum CLITerminalLaunch {
                 ? (try? CLILoginDiagnostics.createExclusiveAttemptFiles(
                     in: self.protection.files.directory.appendingPathComponent("Diagnostics", isDirectory: true)))
                 : nil
+            // Without its files an automatic window could not be called back after an account switch.
+            if attempt == nil, intent == .signIn, self.cliConnection.signInIsAutomatic { throw CLITerminalFailure.statusUnconfirmed }
             do {
                 try await CLITerminalLaunch.open(binding: binding, home: home, proxy: proxy, intent: intent,
                     authorizationInstructions: instructions,

@@ -36,6 +36,7 @@ import SwitcherCore
                   cliConfiguration().allowsSubscriptionMutation else {
                 throw SafetyError("请先切到此账号，核对终端登录。")
             }
+            if let account = identity.accountID { updateTerminalSignIn { $0.didVerifyTerminal(account: account) } }
             try await CLITerminalLaunch.open(binding: candidate, home: home, proxy: proxy, intent: .open,
                                              authorizationInstructions: "")
         } catch { banner = error.localizedDescription }

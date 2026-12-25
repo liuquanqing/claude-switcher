@@ -644,6 +644,20 @@ private extension CLIConnectionOperations {
     require(CLILoginDiagnostics.readAttemptResult(from: attemptFail.resultFile) == .browserAuthorizationCanceled,
             "Switcher reads only the fixed enum failure code from the per-attempt result file")
     CLILoginDiagnostics.cleanupAttemptFiles(attemptFail)
+    // A launcher whose attempt was called back stops before the official sign-in.
+    let calledBack = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-called-back")
+    let ranMarker = root.appendingPathComponent("called-back-cli-ran")
+    try "#!/bin/sh\n: > '\(ranMarker.path)'\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+    try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy, intent: .signIn,
+                                authorizationInstructions: directions, attempt: calledBack, english: false)
+        .write(to: failLauncher, atomically: true, encoding: .utf8)
+    CLILoginDiagnostics.cleanupAttemptFiles(calledBack)
+    let stopped = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
+        arguments: [failLauncher.path], inherited: ["HOME": quotedHome.path], timeoutSeconds: 5, graceSeconds: 1)
+    require(stopped.status == 78 && !FileManager.default.fileExists(atPath: ranMarker.path)
+                && !FileManager.default.fileExists(atPath: failLauncher.path),
+            "a called-back launcher never runs the official sign-in")
     // On success, both raw debug log, result file, and launcher script are cleaned up.
     let attemptOk = try CLILoginDiagnostics.createExclusiveAttemptFiles(in: attemptDiagDir, attemptID: "fixture-ok")
     let okLauncher = root.appendingPathComponent("launch-ok.command")
@@ -725,11 +739,16 @@ private extension CLIConnectionOperations {
     await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
     require(leaving.phase == .waitingForLogin && leaving.startedAutomaticSignIn == nil,
             "a launcher that has not run the official sign-in does not use up the automatic offer")
+    movedClears = 0; movedContext = isoOtherContext
+    leaving.contextDidChange()
+    require(movedClears == 1 && movedReleases == 0, "switching away calls back a launcher that has not run yet")
+    movedContext = isoExpected
+    await leaving.continueDesktopSignIn(.isolated, for: isoExpected)
     launcherRan = true
     require(leaving.startedAutomaticSignIn == identity.accountID, "a started official sign-in uses the offer of its own account")
     movedClears = 0; movedContext = isoOtherContext
     leaving.contextDidChange()
-    require(movedClears == 0 && movedReleases == 1 && !leaving.signInIsAutomatic && leaving.startedAutomaticSignIn == nil, "switching away leaves a starting automatic launcher its files")
+    require(movedClears == 0 && movedReleases == 1 && !leaving.signInIsAutomatic && leaving.startedAutomaticSignIn == nil, "switching away leaves a running automatic sign-in its files")
     await automatic.continueDesktopSignIn(.isolated, for: isoOtherContext)
     require(isoLaunches.isEmpty, "automatic sign-in for a replaced account does nothing")
     await automatic.continueDesktopSignIn(.isolated, for: isoExpected)
