@@ -178,9 +178,10 @@ public enum CLILaunchRoute {
         let marker = support.appendingPathComponent("Claude-Profiles/.current")
         let config = support.appendingPathComponent("Claude/config.json")
         let observedVersion = try version()
-        // Desktop 19 uses the local schema checked below. An upgrade must still refresh
-        // the exact version stamped in a selection before the next launch.
-        guard let parsed = AppVersion(observedVersion), parsed.numbers.first == 19,
+        // Desktop 19 introduced the local schema checked below. Desktop updates itself, so a later
+        // version is accepted while every field is still there; one that moves them stops here.
+        // An upgrade must still refresh the exact version stamped in a selection before the next launch.
+        guard let parsed = AppVersion(observedVersion), let major = parsed.numbers.first, major >= 19,
               parsed.prerelease.isEmpty, mode.scope == .subscription, let modeSignature = mode.modeSignature,
               ProfileTransaction.validName(profile), let name = try CLIPrivateFile.readDocument(marker),
               String(data: name, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == profile,
