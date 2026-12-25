@@ -253,7 +253,7 @@ public enum DesktopModeInspector {
     /// from API to 1p does not silently re-authorize an old process record.
     public static func evidence(support: URL) -> DesktopModeEvidence {
         var documents: [Data] = [], generations = Data()
-        var primaryHasNoMode = false, subscriptionMarker: String?
+        var primaryIsSubscription = false, subscriptionMarker: String?
         var modes: [String] = []
         for root in ["Claude", "Claude-3p"] {
             let path = support.appendingPathComponent(root + "/claude_desktop_config.json")
@@ -279,7 +279,7 @@ public enum DesktopModeInspector {
                 fileGeneration.append(contentsOf: SHA256.hash(data: data))
                 generations.append(fileGeneration)
                 if let object = try? CLIJSON.object(data) {
-                    if root == "Claude" { primaryHasNoMode = object["deploymentMode"] == nil }
+                    if root == "Claude" { primaryIsSubscription = classify([data]) == .subscription }
                     else if object["deploymentMode"] as? String == "1p" {
                         subscriptionMarker = SHA256.hash(data: fileGeneration).map { String(format: "%02x", $0) }.joined()
                     }
@@ -293,11 +293,12 @@ public enum DesktopModeInspector {
         }
         let scope = classify(documents)
         let revision = scope == .unknown ? nil : SHA256.hash(data: generations).map { String(format: "%02x", $0) }.joined()
-        // Only the ordinary, mode-less preferences file can be rewritten without
-        // revoking consent. Keep the complete generation of the explicit 1p
-        // marker, including inode and timestamps, to detect an API round trip.
+        // Desktop keeps saving preferences into the primary file, with or without an explicit
+        // 1p in it (Desktop 20 writes one). That alone does not revoke consent: API mode needs
+        // both files, so the complete generation of the explicit 1p marker, including inode
+        // and timestamps, still detects a round trip.
         return .init(scope: scope, revision: revision,
-                     subscriptionModeMarker: scope == .subscription && primaryHasNoMode ? subscriptionMarker : nil,
+                     subscriptionModeMarker: scope == .subscription && primaryIsSubscription ? subscriptionMarker : nil,
                      modeSignature: scope == .unknown ? nil : modes.joined(separator: ";"))
     }
 }

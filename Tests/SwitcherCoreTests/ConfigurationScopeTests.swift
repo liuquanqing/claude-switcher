@@ -215,6 +215,26 @@ final class ConfigurationScopeTests: FixtureTest {
         XCTAssertEqual(receipt.termination, "fixture_closed", "the isolated guard still requests a stop after a harmless save")
     }
 
+    /// Desktop 20 writes its mode into the preferences file it keeps rewriting.
+    func testPreferencesRewriteBesideExplicitPrimaryModeKeepsTheSameDesktop() throws {
+        let preferences = folder.appendingPathComponent("Claude/claude_desktop_config.json")
+        let marker = folder.appendingPathComponent("Claude-3p/claude_desktop_config.json")
+        try writeJSON(["deploymentMode": "1p", "preferences": ["width": 1]], preferences)
+        try writeJSON(["deploymentMode": "1p"], marker)
+        let before = DesktopModeInspector.evidence(support: folder), original = try Data(contentsOf: marker)
+        let session = ManagedDesktopSession(pid: 123, launchedAt: Date(), modeRevision: before.revision,
+                                            subscriptionModeMarker: before.subscriptionModeMarker)
+        try CLIJSON.encode(["deploymentMode": "1p", "preferences": ["width": 2]]).write(to: preferences, options: .atomic)
+        XCTAssertTrue(session.authorizes(DesktopModeInspector.evidence(support: folder)))
+        // API mode needs both files, so a round trip always replaces the marker.
+        for file in [preferences, marker] { try CLIJSON.encode(["deploymentMode": "3p"]).write(to: file, options: .atomic) }
+        XCTAssertEqual(DesktopModeInspector.evidence(support: folder).scope, .api)
+        XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)))
+        try original.write(to: marker, options: .atomic)
+        try CLIJSON.encode(["deploymentMode": "1p"]).write(to: preferences, options: .atomic)
+        XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)), "a round trip needs a fresh confirmation")
+    }
+
     func testMarkerChangeAndAPIRoundTripNeverReuseTheStableMarker() throws {
         let preferences = folder.appendingPathComponent("Claude/claude_desktop_config.json")
         let marker = folder.appendingPathComponent("Claude-3p/claude_desktop_config.json")
@@ -248,7 +268,9 @@ final class ConfigurationScopeTests: FixtureTest {
         try Data("invalid json".utf8).write(to: preferences, options: .atomic)
         XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)))
         try CLIJSON.encode(["deploymentMode": "1p"]).write(to: preferences, options: .atomic)
-        XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)), "an explicit primary mode is not an ordinary preference")
+        XCTAssertTrue(session.authorizes(DesktopModeInspector.evidence(support: folder)), "no mode and an explicit 1p select the same mode")
+        try CLIJSON.encode(["deploymentMode": "3p"]).write(to: preferences, options: .atomic)
+        XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)))
         try CLIJSON.encode(["locale": "en"]).write(to: preferences, options: .atomic)
         try FileManager.default.removeItem(at: marker)
         XCTAssertFalse(session.authorizes(DesktopModeInspector.evidence(support: folder)))
