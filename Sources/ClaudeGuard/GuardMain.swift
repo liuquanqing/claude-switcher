@@ -132,7 +132,7 @@ struct ClaudeGuard {
                 let latest = files.loadReceipt()
                 let nextSeq = max(previous?.probeSequence ?? 0, latest?.probeSequence ?? 0) + 1
                 let receipt = GuardTickPolicy.annotateReceipt(rawReceipt, previous: previous, outcome: outcome,
-                                                              sequence: nextSeq, now: completedAt)
+                                                              sequence: nextSeq, probeStartedAt: now, now: completedAt)
                 if receipt.runtimeGrace == true {
                     lifecycleLog.notice("Single transient route timeout held for one grace tick")
                 }

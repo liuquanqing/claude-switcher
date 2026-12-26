@@ -398,6 +398,7 @@ actor FixtureGuardWorker: GuardWorking {
     var receipt = GuardReceipt(checkedAt: verified, config: enrollConfig, decision: decision, termination: "not_needed",
                                desktopScope: .subscription, desktopManaged: false)
     receipt.heartbeatAt = Date(); receipt.fullVerifiedAt = decision.allowed ? verified : nil
+    receipt.fullProbeStartedAt = receipt.fullVerifiedAt
     receipt.supportsUnchangedModeMarker = true; receipt.supportsExplicitPrimaryMode = explicit
     try enrollFiles.save(receipt, to: enrollFiles.receiptURL)
   }
@@ -409,7 +410,6 @@ actor FixtureGuardWorker: GuardWorking {
     while enrollHold { try? await Task.sleep(nanoseconds: 10_000_000) }
     return NetworkObservation(proxyConnected: true, tunOnline: true, country: enrollCountry, cloudflareChallenge: enrollChallenge)
   })
-  enrollController.longestGuardPass = 0 // Fixture receipts are complete the moment they are written.
   var enrollBlocked = false
   enrollController.automaticProtectionBlocked = { enrollBlocked }
   func settleAutomatic(_ expected: Bool, _ message: String) async throws {
@@ -437,7 +437,6 @@ actor FixtureGuardWorker: GuardWorking {
   try enrollReceipt(explicit: false)
   try await settleAutomatic(false, "an earlier guard that would drop the record is left to the button")
   enrollCountry = "JP"; try enrollReceipt(); await enrollController.checkNow()
-  try? FileManager.default.removeItem(at: enrollFiles.managedDesktopURL)
   try await settleAutomatic(false, "a newer failed check outweighs the guard's earlier pass")
   require(!enrollController.automaticProtectionPending, "a failed check is not reported as waiting")
   enrollCountry = "SG"; try enrollReceipt()
@@ -450,8 +449,17 @@ actor FixtureGuardWorker: GuardWorking {
   require(proof(9) == .confirmed && proof(11) == .awaitingCheck && proof(-1) == .awaitingCheck,
           "a pass from an earlier guard tick waits for the next check")
   require(proof(2, started: 1) == .awaitingCheck, "a pass from before Switcher started waits for the next check")
-  require(proof(2, unconfirmed: 1) == .refused && proof(2, unconfirmed: -14) == .refused && proof(2, unconfirmed: -16) == .confirmed,
-          "a failed check outweighs every guard pass that may have started before it")
+  require(proof(2, unconfirmed: 1) == .refused && proof(2, unconfirmed: -1) == .confirmed,
+          "only a failed check newer than the guard's samples outweighs them")
+  var longReceipt = proofReceipt; longReceipt.fullVerifiedAt = proofAt.addingTimeInterval(8)
+  func longProof(_ age: TimeInterval, unconfirmed: TimeInterval? = nil) -> ProtectionController.AutomaticProof {
+    ProtectionController.automaticProof(receipt: longReceipt, launchedAt: enrollLaunchedAt,
+                                        unconfirmedAt: unconfirmed.map { proofAt.addingTimeInterval($0) }, now: proofAt.addingTimeInterval(age))
+  }
+  require(longProof(9, unconfirmed: 5) == .refused, "a check that started before the failure does not end the refusal")
+  require(longProof(9) == .confirmed && longProof(13) == .awaitingCheck, "a slow check is as old as its first sample")
+  longReceipt.fullProbeStartedAt = nil
+  require(longProof(9) == .refused, "a guard that does not say when it started is left to the button")
 
   // What a check saw must survive everything that can replace the report on screen.
   func staysOff(_ message: String) async throws {
@@ -474,20 +482,28 @@ actor FixtureGuardWorker: GuardWorking {
   try await staysOff("an input error does not erase what the previous check saw")
   try enrollReceipt(SafetyDecision(.countryUnknown, expected: "SG"))
   try await settleAutomatic(false, "the guard cannot tell the country yet")
+  enrollController.setProtectsDesktopAutomatically(true)
   enrollCountry = "JP"; enrollHold = true
   let heldCheck = Task { await enrollController.checkNow(origin: .automatic) }
   try await waitUntil("the automatic check is running") { enrollController.checking }
   try enrollReceipt()
   try await waitUntil("the guard's pass reached the screen first") { enrollController.refreshStatus(); return enrollController.lastCheckReport?.origin == .guardReceipt }
+  for _ in 0..<8 { enrollController.refreshStatus(); try await Task.sleep(nanoseconds: 25_000_000) }
+  require(enrollFiles.loadManagedDesktop() == nil, "nothing is enrolled while a check is still running")
   enrollHold = false; await heldCheck.value
   require(enrollController.lastCheckReport?.origin == .guardReceipt, "the overtaken result is not shown")
   try await staysOff("a result too late for the screen still counts")
   enrollController.setProtectsDesktopAutomatically(true)
   try enrollReceipt(); enrollLaunchedAt = Date()
   try await waitUntil("the first check is due again") { enrollController.refreshStatus(); return enrollController.automaticProtectionPending }
+  let waitingDetail = enrollController.desktopScopeDetail
+  enrollController.refreshScope()
+  require(waitingDetail?.contains("等待网络检查") == true && enrollController.desktopScopeDetail == waitingDetail,
+          "another refresh of the scope keeps the waiting hint")
   try await Task.sleep(nanoseconds: 100_000_000)
   enrollCountry = "JP"; await enrollController.checkNow()
   for _ in 0..<40 where enrollController.automaticProtectionPending { try await Task.sleep(nanoseconds: 25_000_000) }
+  require(enrollController.desktopScopeDetail?.contains("等待网络检查") == false, "the waiting hint ends with the waiting")
   require(!enrollController.automaticProtectionPending, "a finished check updates the waiting state by itself")
   enrollCountry = "SG"; await enrollController.checkNow()
   enrollBlocked = true; try enrollReceipt()

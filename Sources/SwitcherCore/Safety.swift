@@ -177,6 +177,9 @@ public struct GuardReceipt: Codable, Equatable {
     public var heartbeatAt: Date?
     public var probeSequence: UInt64?
     public var fullVerifiedAt: Date?
+    /// When the network check behind `fullVerifiedAt` began. It can span a retry, so nothing seen in it
+    /// is known to be newer than this. Earlier guards do not say.
+    public var fullProbeStartedAt: Date?
     public var runtimeGrace: Bool?
     public var graceFailedEndpoints: [String]?
     public init(checkedAt: Date = Date(), config: SafetyConfig, decision: SafetyDecision, termination: String = "not_needed",
@@ -234,6 +237,7 @@ public enum GuardTickPolicy {
                                 runtimeGrace: nil, graceFailedEndpoints: nil)
         next.supportsUnchangedModeMarker = true
         next.supportsExplicitPrimaryMode = true
+        next.fullProbeStartedAt = previous.fullProbeStartedAt
         return next
     }
 
@@ -270,8 +274,9 @@ public enum GuardTickPolicy {
     public static func annotateReceipt(_ receipt: GuardReceipt, previous: GuardReceipt?,
                                        outcome: GuardProbeOutcome, sequence: UInt64,
                                        expectedEndpointCount: Int = NetworkProbe.traceEndpoints.count,
-                                       now: Date = Date()) -> GuardReceipt {
+                                       probeStartedAt: Date? = nil, now: Date = Date()) -> GuardReceipt {
         var next = receipt
+        next.fullProbeStartedAt = nil
         next.heartbeatAt = now
         next.probeSequence = sequence
         next.supportsUnchangedModeMarker = true
@@ -281,6 +286,7 @@ public enum GuardTickPolicy {
            next.decision.observedCountry == next.config.expectedCountry,
            next.termination != "failed" {
             next.fullVerifiedAt = now
+            next.fullProbeStartedAt = probeStartedAt
             next.runtimeGrace = nil
             next.graceFailedEndpoints = nil
             return next

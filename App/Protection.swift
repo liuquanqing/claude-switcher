@@ -65,7 +65,6 @@ final class ProtectionController: ObservableObject {
     private let startedAt = Date()
     /// When a check made here last failed to confirm the saved country.
     private var networkUnconfirmedAt: Date?
-    var longestGuardPass: TimeInterval = 15
     private let preferences: UserDefaults
     private let runningDesktop: @MainActor () throws -> ManagedDesktopSession
     private let managesDesktop: @MainActor (SafetyFiles, DesktopModeEvidence) -> Bool
@@ -285,16 +284,15 @@ final class ProtectionController: ObservableObject {
     enum AutomaticProof { case confirmed, awaitingCheck, refused }
 
     /// A receipt stays valid for longer than one guard tick, but enrolling on an old pass could put a
-    /// desktop under a guard that is about to find the wrong country and quit it.
+    /// desktop under a guard that is about to find the wrong country and quit it. Everything is measured
+    /// from the start of the guard's check: samples in it may be that old.
     static func automaticProof(receipt: GuardReceipt, launchedAt: Date, controllerStartedAt: Date = .distantPast,
-                               unconfirmedAt: Date?, longestPass: TimeInterval = 15, now: Date = Date()) -> AutomaticProof {
-        let verifiedAt = receipt.fullVerifiedAt ?? receipt.checkedAt
-        // A guard pass is stamped when it ends, and one that started before the failure may combine samples
-        // from both sides of it. A pass takes at most about 11 seconds, single retry included.
-        if let unconfirmedAt, verifiedAt.timeIntervalSince(unconfirmedAt) <= longestPass { return .refused }
-        let age = now.timeIntervalSince(verifiedAt)
+                               unconfirmedAt: Date?, now: Date = Date()) -> AutomaticProof {
+        guard let sampledAt = receipt.fullProbeStartedAt else { return .refused }
+        if let unconfirmedAt, unconfirmedAt >= sampledAt { return .refused }
+        let age = now.timeIntervalSince(sampledAt)
         // Checks made before Switcher last quit are forgotten, so a pass from that time does not count either.
-        return verifiedAt > max(launchedAt, controllerStartedAt) && age >= 0 && age <= 10 ? .confirmed : .awaitingCheck
+        return sampledAt > max(launchedAt, controllerStartedAt) && age >= 0 && age <= 10 ? .confirmed : .awaitingCheck
     }
 
     /// Kept apart from the report on screen, which another check, an input error or a guard receipt can
@@ -317,7 +315,7 @@ final class ProtectionController: ObservableObject {
         let evidence = DesktopModeInspector.evidence(support: files.directory.deletingLastPathComponent())
         guard record.startedInSubscriptionMode(evidence), files.guardKeepsRecord(for: evidence) else { return false }
         switch Self.automaticProof(receipt: receipt, launchedAt: record.launchedAt, controllerStartedAt: startedAt,
-                                    unconfirmedAt: networkUnconfirmedAt, longestPass: longestGuardPass) {
+                                    unconfirmedAt: networkUnconfirmedAt) {
         case .refused: return false
         case .awaitingCheck: return true
         case .confirmed: break
@@ -370,8 +368,14 @@ final class ProtectionController: ObservableObject {
         case .api: desktopScopeDetail = "API 配置不纳入订阅桌面守护；从原工具启动的进程不会被接管。"
         case .unknown: desktopScopeDetail = "无法确认订阅配置，桌面入口暂停；不会按进程名关闭现有客户端。"
         case .subscription:
-            desktopScopeDetail = desktopManaged ? "只管理本候选入口记录的订阅桌面进程。" : "订阅配置已识别；当前桌面未保护。点“保护此桌面”后生效。"
+            describeSubscriptionScope()
         }
+    }
+
+    private func describeSubscriptionScope() {
+        desktopScopeDetail = desktopManaged ? "只管理本候选入口记录的订阅桌面进程。"
+            : automaticProtectionPending ? "正在等待网络检查，通过后自动保护；也可以现在点“保护此桌面”。"
+            : "订阅配置已识别；当前桌面未保护。点“保护此桌面”后生效。"
     }
 
     func refreshStatus() {
@@ -399,7 +403,12 @@ final class ProtectionController: ObservableObject {
         let latest = try? files.loadConfig()
         guard latest == saved else { applySaved(latest); guardOnline = false; return }
         var pending = false
-        defer { if automaticProtectionPending != pending { automaticProtectionPending = pending } }
+        defer {
+            if automaticProtectionPending != pending {
+                automaticProtectionPending = pending
+                if desktopScope == .subscription { describeSubscriptionScope() }
+            }
+        }
         refreshScope(); applySaved(saved)
         guard let config = saved else {
             enabled = registered; guardOnline = false; guardInRuntimeGrace = false
@@ -425,7 +434,6 @@ final class ProtectionController: ObservableObject {
         status = (lastDecision.allowed || guardInRuntimeGrace) ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
         syncDiagnosticFromFreshReceipt(receipt, decision: effective, config: config)
         pending = protectDesktopAutomatically(config: config, receipt: receipt, afterOperation: afterOperation)
-        if pending { desktopScopeDetail = "正在等待网络检查，通过后自动保护；也可以现在点“保护此桌面”。" }
     }
 
     private static func effectiveDecision(for receipt: GuardReceipt, config: SafetyConfig) -> SafetyDecision {

@@ -105,6 +105,15 @@ final class NetworkProbeTests: XCTestCase {
         XCTAssertEqual(beat.checkedAt, t0, "heartbeat must never forge checkedAt")
         XCTAssertEqual(beat.heartbeatAt, t10)
         XCTAssertEqual(beat.fullVerifiedAt, t0)
+        let began = t0.addingTimeInterval(-3)
+        let probed = GuardTickPolicy.annotateReceipt(full, previous: nil, outcome: GuardProbeOutcome(
+            observation: NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")), sequence: 1, probeStartedAt: began, now: t0)
+        XCTAssertEqual(probed.fullProbeStartedAt, began)
+        XCTAssertEqual(GuardTickPolicy.heartbeatReceipt(from: probed, now: t10, desktopScope: .subscription, desktopManaged: true,
+                                                        sequence: 2).fullProbeStartedAt, began, "a heartbeat is not a new check")
+        var failed = probed; failed.decision = SafetyDecision(.countryMismatch, expected: "SG", observed: "JP")
+        XCTAssertNil(GuardTickPolicy.annotateReceipt(failed, previous: probed, outcome: GuardProbeOutcome(
+            observation: NetworkObservation(proxyConnected: true, tunOnline: true, country: "JP")), sequence: 2, probeStartedAt: t10, now: t10).fullProbeStartedAt)
         XCTAssertEqual(beat.probeSequence, 2)
         XCTAssertTrue(beat.isFresh(for: cfg, now: t10))
 
