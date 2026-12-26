@@ -289,11 +289,21 @@ import SwitcherCore
     require(staysOff(unwritable) && staysOff(restart()), "and replaced by the next answer")
     // Two copies of Switcher: each has already heard an answer, and the other one hears the next.
     let first = restart(), second = restart()
-    for (organization, off) in [(owner, false), (elsewhere, true), (owner, false)] {
-        try first.recordDesktopOrganization(organization)
-        require(staysOff(second) == off && staysOff(first) == off, "the latest saved answer counts in every running copy")
-        try second.recordDesktopOrganization(organization)
+    // Either may save a setting later, which publishes the route it confirmed earlier.
+    let confirmedRoute = CLIBinding(identity: owner, choice: .isolated, directory: root.appendingPathComponent("year-terminal"))
+    first.verifiedRoute = confirmedRoute; second.verifiedRoute = confirmedRoute
+    for (hearing, other, organization, off) in [(first, second, owner, false), (second, first, elsewhere, true),
+                                               (first, second, owner, false), (first, second, elsewhere, true), (second, first, owner, false)] {
+        try hearing.recordDesktopOrganization(organization)
+        for store in [hearing, other] {
+            require(staysOff(store) == off && store.mayPublish(confirmedRoute) != off, "the latest saved answer counts in every running copy")
+        }
     }
+    try first.recordDesktopOrganization(elsewhere)
+    second.yearLogins = .none
+    require(second.mayPublish(confirmedRoute), "an ordinary login is published as before")
+    second.verifiedRoute = nil
+    require(!second.mayPublish(confirmedRoute), "and never without a confirmation")
     let records = ownRecord.deletingLastPathComponent()
     try Data(owner.organizationID!.lowercased().utf8).write(to: ownRecord)
     try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: records.path)

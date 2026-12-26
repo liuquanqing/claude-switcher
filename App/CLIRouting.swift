@@ -277,6 +277,13 @@ private enum CLIRouteLog {
         return true
     }
 
+    /// The only way to an active subscription route. The confirmation may be older than an answer another
+    /// copy of Switcher has saved since, so the organization is looked up again here.
+    func mayPublish(_ candidate: CLIBinding) -> Bool {
+        candidate == verifiedRoute
+            && !(desktopNamesAnotherOrganization(than: candidate.identity) && mayUseYearLogin(candidate.identity))
+    }
+
     /// Validates, prepares, and atomically publishes the current account's CLI route.
     /// Fail-closed: if validation, directory preparation, or route writing fails in subscription
     /// mode, writes `INVALID` (or unlinks stale route) instead of publishing a half-prepared
@@ -331,8 +338,8 @@ private enum CLIRouteLog {
                 try CLIRoute.prepareIsolatedDirectory(resolved.directory, home: home, sharing: sharing)
                 try candidate.validate(home: home)
             }
-            guard candidate == verifiedRoute else {
-                let reason = cliStatus == .needsLogin ? "当前账号的终端未登录，请在切换器点击登录。" :
+            guard mayPublish(candidate) else {
+                let reason = candidate == verifiedRoute ? Self.organizationChanged.localizedDescription : cliStatus == .needsLogin ? "当前账号的终端未登录，请在切换器点击登录。" :
                     "终端账号待确认，请在切换器检查当前账号。"
                 guard publishInvalidRoute(reason, directory: resolved.fileContents,
                                           expected: identity, observed: observedIdentity) else { return nil }
