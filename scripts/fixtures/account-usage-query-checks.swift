@@ -199,6 +199,8 @@ import SwitcherCore
     let desktopTime = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
     require(desktop.terminalSignIn.pending != nil && !desktop.terminalSignIn.awaitsDesktopIdentity,
             "the desktop's verified identity releases the terminal sign-in")
+    require(desktop.confirmedDesktop?.identity.samePrincipal(as: owner) == true, "the server's answer names the desktop's organization")
+    desktop.confirmedDesktop = nil
     newSignIn()
     require(events == ["route", "readAccess", "profile", "usage"] && desktop.cliStatus == .needsLogin
             && desktop.active?.snapshot?.weeklyFable?.used == 38 && desktop.lastRefresh == desktopTime,
@@ -211,6 +213,7 @@ import SwitcherCore
         preconditionFailure("quota must not be sent for a mismatched desktop login")
     } catch { require(events == ["route", "readAccess", "profile"] && desktop.lastRefresh == desktopTime, "identity mismatch retains last sample") }
     require(desktop.terminalSignIn.awaitsDesktopIdentity, "a mismatched desktop identity never releases the terminal sign-in")
+    require(desktop.confirmedDesktop == nil, "and never confirms the saved organization")
     responseOwner = owner.accountID!
     revokeBeforeCommit = true
     do {

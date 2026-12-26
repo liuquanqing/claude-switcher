@@ -210,6 +210,8 @@ final class Store: ObservableObject {
     @Published var yearAuthorization: YearAuthorization?
     @Published var yearLoginNotice: YearLoginNotice?
     @Published var showYearLoginSheet = false
+    /// The account and organization the server last named for the desktop login on disk at that moment.
+    var confirmedDesktop: (identity: CLIIdentity, revision: String)?
     @Published var cliShimNeedsUpgrade = false
     var verifiedRoute: CLIBinding?
     @Published var cliRecoveryChecking = false

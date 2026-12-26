@@ -194,6 +194,7 @@ struct DesktopUsageContext: Equatable {
         // `assertCurrent` ties this identity to the login on disk right now, whatever the quota request returns.
         if name == selected, let account = identity.accountID {
             updateTerminalSignIn { $0.didVerifyDesktop(account: account, revision: before.loginRevision) }
+            confirmedDesktop = (identity, before.loginRevision)
         }
         lastRefreshDiagnostics?.desktopUsageStages.append("readingDesktopUsage")
         lastRefreshDiagnostics?.freshQuotaRequests += 1

@@ -99,7 +99,8 @@ public enum CLILocalRecord: Equatable, Sendable {
 public enum CLILocalRecordPolicy {
     public static func assess(binding: CLIBinding?, bindingMetadata: CLIIdentity?,
                               defaultMetadata: CLIIdentity?, isolatedMetadata: CLIIdentity?,
-                              expected: CLIIdentity, isolatedSignedOut: Bool = false) -> CLILocalRecord {
+                              expected: CLIIdentity, isolatedSignedOut: Bool = false,
+                              hasOwnLogin: Bool = false) -> CLILocalRecord {
         guard expected.isComplete else { return .unconfirmed }
         // A signed-out directory can still name the account that used it before. That is
         // leftover text, not another account's login.
@@ -108,17 +109,21 @@ public enum CLILocalRecordPolicy {
         }
         if let binding {
             guard binding.identity.samePrincipal(as: expected) else { return .unconfirmed }
+            // A one-year login writes no account into its folder.
+            if hasOwnLogin, bindingMetadata == nil { return .sameAccount(binding.choice) }
             guard let bindingMetadata, bindingMetadata.isComplete else { return .unconfirmed }
             if binding.choice == .isolated, leftover(bindingMetadata) { return .notPrepared }
             return bindingMetadata.samePrincipal(as: expected) ? .sameAccount(binding.choice) : .differentAccount
         }
         let isolatedMetadata = leftover(isolatedMetadata) ? nil : isolatedMetadata
+        // With a login of its own this account never uses the shared folder, so whoever is there does not matter.
+        let defaultMetadata = hasOwnLogin && defaultMetadata?.samePrincipal(as: expected) != true ? nil : defaultMetadata
         if isolatedMetadata?.samePrincipal(as: expected) == true { return .sameAccount(.isolated) }
         if defaultMetadata?.samePrincipal(as: expected) == true { return .sameAccount(.defaultLogin) }
         if isolatedMetadata != nil && isolatedMetadata?.isComplete != true { return .unconfirmed }
         if defaultMetadata != nil && defaultMetadata?.isComplete != true { return .unconfirmed }
         if isolatedMetadata?.isComplete == true || defaultMetadata?.isComplete == true { return .differentAccount }
-        return .notPrepared
+        return hasOwnLogin ? .sameAccount(.isolated) : .notPrepared
     }
 }
 

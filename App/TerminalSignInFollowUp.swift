@@ -31,7 +31,7 @@ import SwitcherCore
         updateTerminalSignIn { $0.observeDesktop(account: seen.desktopAccountID, signedIn: seen.desktopSignedIn, switched: true) }
     }
 
-    private var desktopLoginRevision: String? {
+    var desktopLoginRevision: String? {
         isDemo ? "demo" : try? DesktopUsageContext.read(profile: current, directory: liveDir).loginRevision
     }
 

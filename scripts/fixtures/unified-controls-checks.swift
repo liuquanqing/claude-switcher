@@ -625,6 +625,14 @@ private extension CLIConnectionOperations {
     var locked = years(Date())
     locked.requireUnlocked = { throw SafetyError("locked") }
     yearStore.yearLogins = locked
+    var failed = CLIStatusPresentation(detail: "unlock the fixture keychain")
+    failed.usesYearLogin = true
+    yearStore.invalidateCLIStatus()
+    await yearStore.updateCLIStatus { failed }
+    require(yearStore.followPrompt == .recheck && yearStore.yearLoginProblem == "unlock the fixture keychain",
+            "a blocked one-year login tells the user what to do")
+    await yearStore.updateCLIStatus { CLIStatusPresentation(detail: "try again later") }
+    require(yearStore.yearLoginProblem == nil, "a regular sign-in keeps its own wording")
     do { _ = try yearStore.yearLoginStatus(yearBinding); preconditionFailure("a locked keychain must not look signed in") }
     catch { checks += 1 }
     locked = .init(info: { _ in nil }, token: { _ in nil }, save: { _, _, _ in }, remove: { _ in }, requireUnlocked: { throw SafetyError("locked") })
@@ -658,6 +666,33 @@ private extension CLIConnectionOperations {
     require(try yearStore.yearLoginStatus(conflicted) == nil, "unreadable account text is never taken as a match")
     try leave(yearIdentity.accountID!, yearIdentity.organizationID!)
     require(try yearStore.yearLoginStatus(conflicted) != nil, "the account's own text agrees with its one-year login")
+
+    // The account's own terminal settings can choose another login. The launcher refuses that, so it is reported here too.
+    let ownSettings = conflicted.directory.appendingPathComponent("settings.json")
+    for text in ["{\"apiKeyHelper\":\"/fixture/helper\"}", "not json"] {
+        try Data(text.utf8).write(to: ownSettings)
+        do { _ = try yearStore.yearLoginStatus(conflicted); preconditionFailure("conflicting settings must not look signed in") }
+        catch { checks += 1 }
+    }
+    try Data("{\"theme\":\"dark\"}".utf8).write(to: ownSettings)
+    require(try yearStore.yearLoginStatus(conflicted) != nil, "ordinary settings do not matter")
+
+    // The page is locked to an organization, so the server must have named it for the login on disk now.
+    let confirming = Store(demo: true)
+    let mine = confirming.active!.snapshot!.identity
+    let elsewhere = CLIIdentity(accountID: mine.accountID, organizationID: "new-organization", email: mine.email)
+    var asked = 0
+    for (answer, accepted) in [(nil, false), ((elsewhere, "demo"), false), ((mine, "an earlier login"), false), ((mine, "demo"), true)]
+        as [((CLIIdentity, String)?, Bool)] {
+        confirming.confirmedDesktop = (mine, "before the desktop signed in again")
+        do {
+            // The quota itself may be refused after the identity was settled.
+            try await confirming.confirmDesktopOrganization(mine) { asked += 1; confirming.confirmedDesktop = answer; throw SafetyError("quota") }
+            require(accepted, "only the current login's own organization may be authorized")
+        } catch { require(!accepted, "a confirmed organization is enough") }
+    }
+    try await confirming.confirmDesktopOrganization(mine) { asked += 1 }
+    require(asked == 4, "a login that is already confirmed is not asked about again")
 
     // An authorization belongs to the account it started with, even if the desktop moves on.
     @MainActor final class YearMemory { var saved: [String: String] = [:]; var removed: [String] = [] }

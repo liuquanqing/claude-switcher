@@ -396,7 +396,9 @@ struct Header: View {
             if connection.phase == .waitingForLogin { return appText("cli.rowHint", language: language) }
             if connection.phase == .failed { return connection.detail.map { AppLocalization.message($0, language: language) } ?? appText("cli.retry", language: language) }
             if store.followPrompt == .login { return appText("cli.helpNeedsLogin", language: language) }
-            if store.followPrompt == .recheck { return appText("cli.recheckRow", language: language) }
+            if store.followPrompt == .recheck {
+                return store.yearLoginProblem.map { AppLocalization.message($0, language: language) } ?? appText("cli.recheckRow", language: language)
+            }
             if store.followPrompt == .mismatch { return appText("cli.rowMismatch", language: language) }
             if store.followPrompt == .upgrade { return appText("cli.updateAvailable", language: language) }
             lines.append(appText("cli.openPinned", language: language, arguments: ["account": account]))
@@ -1291,6 +1293,7 @@ struct TerminalStrip: View {
     private var rowSubtitle: String? {
         switch activeRowMode {
         case .follow(.mismatch): return connection.detail.map(generated)
+        case .follow(.recheck): return store.yearLoginProblem.map(generated)
         case .follow: return nil
         case .failed, .mismatched:
             if let reason = connection.lastFailureReason {

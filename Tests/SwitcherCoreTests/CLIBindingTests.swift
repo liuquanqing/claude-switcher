@@ -69,4 +69,23 @@ final class CLIBindingTests: FixtureTest {
         XCTAssertEqual(CLILocalRecordPolicy.assess(binding: nil, bindingMetadata: nil, defaultMetadata: nil,
                                                    isolatedMetadata: other, expected: expected), .differentAccount)
     }
+
+    func testAccountWithItsOwnLoginIgnoresTheSharedFolder() {
+        let mine = CLIIdentity(accountID: "mine", organizationID: "org", email: nil)
+        let other = CLIIdentity(accountID: "other", organizationID: "org", email: nil)
+        func assess(binding: CLIBinding? = nil, bound: CLIIdentity? = nil, shared: CLIIdentity? = nil, isolated: CLIIdentity? = nil, own: Bool = true) -> CLILocalRecord {
+            CLILocalRecordPolicy.assess(binding: binding, bindingMetadata: bound, defaultMetadata: shared, isolatedMetadata: isolated,
+                                        expected: mine, hasOwnLogin: own)
+        }
+        XCTAssertEqual(assess(shared: other), .sameAccount(.isolated))
+        XCTAssertEqual(assess(shared: other, own: false), .differentAccount)
+        XCTAssertEqual(assess(), .sameAccount(.isolated))
+        XCTAssertEqual(assess(own: false), .notPrepared)
+        XCTAssertEqual(assess(shared: mine), .sameAccount(.defaultLogin))
+        XCTAssertEqual(assess(shared: other, isolated: other), .differentAccount, "its own folder still counts")
+        let binding = CLIBinding(identity: mine, choice: .isolated, directory: URL(fileURLWithPath: "/fixture"))
+        XCTAssertEqual(assess(binding: binding), .sameAccount(.isolated))
+        XCTAssertEqual(assess(binding: binding, own: false), .unconfirmed)
+        XCTAssertEqual(assess(binding: binding, bound: other), .differentAccount)
+    }
 }

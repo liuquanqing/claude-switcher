@@ -455,6 +455,8 @@ enum AppLocalization {
         "无法打开浏览器，请重试。": "Couldn’t open your browser. Please try again.",
         "当前账号或状态还没有确认，请稍后重试。": "The current account isn’t confirmed yet. Please try again shortly.",
         "授权完成。从 Switcher 打开的终端会自动使用。要让直接输入的 claude 也用上，请在设置里启用或更新终端跟随。": "Authorized. Terminals opened from Switcher use it automatically. To use it when you type claude yourself, turn on or update terminal following in settings.",
+        "还没有确认桌面现在用的是哪个组织，请刷新额度后重试。": "The desktop’s current organization is not confirmed yet. Refresh usage, then try again.",
+        "这个账号的终端设置指定了其他认证方式，或者读不了，所以不能启动。请检查终端目录里的 settings.json。": "This account’s terminal settings choose another authentication method or cannot be read, so it cannot start. Check settings.json in its terminal folder.",
         "没有找到要移除的授权，请重新打开这个窗口核对。": "There was nothing to remove. Reopen this window and check again.",
         "授权完成。新开的 claude 会自动使用。": "Authorized. New claude processes use it automatically.",
         "已从这台 Mac 移除。要彻底作废，请到官网撤销。": "Removed from this Mac. Revoke it online to end it everywhere.",

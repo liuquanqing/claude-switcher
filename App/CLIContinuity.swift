@@ -69,7 +69,9 @@ import SwitcherCore
             }
         } catch {
             // Only an account with a one-year login gets here. It says what to do, such as unlocking the keychain.
-            return CLIStatusPresentation(detail: error.localizedDescription)
+            var blocked = CLIStatusPresentation(detail: error.localizedDescription)
+            blocked.usesYearLogin = true
+            return blocked
         }
         do {
             var result = try await CLIContinuity.inspect(primary: primary, repository: routeBindings,
@@ -180,6 +182,9 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
         return nil
     }
 
+    /// Why a one-year login cannot be used right now. Checking again would not explain it.
+    var yearLoginProblem: String? { cliUsesYearLogin && cliStatus == .unverified ? cliStatusDetail : nil }
+
     /// Opening Terminal stays the main action while the login still works.
     var offersYearLoginRenewal: Bool { cliUsesYearLogin && followPrompt == .expiry }
 
@@ -189,7 +194,7 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
         switch prompt {
         case .recheck:
             await refreshCLI()
-            if let reason = cliRouteError { banner = reason }
+            if let reason = cliRouteError ?? yearLoginProblem { banner = reason }
         case .mismatch:
             guard let identity = active?.snapshot?.identity, desktopMatchesCLI(identity) else {
                 banner = "请先确认桌面账号，再打开终端。"

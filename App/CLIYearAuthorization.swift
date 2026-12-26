@@ -37,6 +37,7 @@ struct YearLoginNotice: Equatable {
                 throw SafetyError("当前账号或状态还没有确认，请稍后重试。")
             }
             // The page is locked to this organization, so it must be the one the desktop uses right now.
+            try await confirmDesktopOrganization(identity) { [self] in _ = try await refreshCurrentDesktopUsage() }
             try CLILaunchRoute.confirmDesktop(identity, profile: profile, home: home)
             let environment = proxy.cliEnvironment(CLITerminalLaunch.environment(
                 home: home, directory: home.appendingPathComponent(".claude"), inherited: ProcessInfo.processInfo.environment))
@@ -45,6 +46,19 @@ struct YearLoginNotice: Equatable {
                 await MainActor.run { NSWorkspace.shared.open(page) }
             }
         }
+    }
+
+    /// A saved identity may name an organization the desktop has since left under the same account, and
+    /// the desktop's own files need not say so. Only the server's answer for the login on disk counts.
+    func confirmDesktopOrganization(_ identity: CLIIdentity, refresh: () async throws -> Void) async throws {
+        func confirmed() -> Bool {
+            guard let confirmedDesktop, let revision = desktopLoginRevision else { return false }
+            return confirmedDesktop.revision == revision && confirmedDesktop.identity.samePrincipal(as: identity)
+        }
+        // The identity is settled before the quota is read, so a refused quota does not matter here.
+        if !confirmed() { try? await refresh() }
+        try Task.checkCancellation()
+        guard confirmed() else { throw SafetyError("还没有确认桌面现在用的是哪个组织，请刷新额度后重试。") }
     }
 
     /// Everything after `obtain` belongs to the account it started with, whatever the desktop shows by then.
@@ -59,6 +73,12 @@ struct YearLoginNotice: Equatable {
                 let token = try await obtain()
                 try Task.checkCancellation()
                 try yearLogins.save(identity, token, .init(createdAt: Date()))
+                if !isDemo {
+                    // Another copy of Switcher may have changed it since this one started.
+                    let home = FileManager.default.homeDirectoryForCurrentUser
+                    cliShimInstalled = CLIRouteShim.isInstalled(home: home)
+                    cliShimNeedsUpgrade = CLIRouteShim.needsUpgrade(home: home)
+                }
                 yearLoginNotice = .init(identity: identity, name: name, text: cliShimInstalled && !cliShimNeedsUpgrade
                     ? "授权完成。新开的 claude 会自动使用。"
                     : "授权完成。从 Switcher 打开的终端会自动使用。要让直接输入的 claude 也用上，请在设置里启用或更新终端跟随。")
@@ -105,7 +125,16 @@ struct YearLoginNotice: Equatable {
         case .identity(let saved) where saved.samePrincipal(as: binding.identity): break
         case .identity, .unreadable: return nil
         }
-        // A launch would be refused right now, so this must not look signed in.
+        // A launch would be refused in these cases, so they must not look signed in.
+        let settings = ["settings.json", "settings.local.json"].compactMap { name -> Data? in
+            let file = binding.directory.appendingPathComponent(name)
+            do { return try Data(contentsOf: file) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+            catch { return Data() }
+        }
+        guard AuthenticationConfiguration.inspect(environment: [:], documents: settings).allowsSubscriptionMutation else {
+            throw SafetyError("这个账号的终端设置指定了其他认证方式，或者读不了，所以不能启动。请检查终端目录里的 settings.json。")
+        }
         try yearLogins.requireUnlocked()
         var result = CLIStatusPresentation()
         result.status = .reported
@@ -123,7 +152,7 @@ struct YearLoginNotice: Equatable {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appLanguage) private var language
     @State private var info: CLIYearLogin.Info?
-    @State private var unreadable = false
+    @State private var problem: String?
     @State private var removing: CLIIdentity?
 
     private func t(_ key: String, _ arguments: [String: String] = [:]) -> String {
@@ -135,7 +164,7 @@ struct YearLoginNotice: Equatable {
     private var working: Bool { store.yearAuthorization != nil }
 
     private var state: String {
-        guard let info else { return t(unreadable ? "yearLogin.unreadable" : "yearLogin.none") }
+        guard let info else { return t(problem == nil ? "yearLogin.none" : "yearLogin.unreadable") }
         let format = DateFormatter()
         format.locale = Locale(identifier: language == "en" ? "en_US" : "zh_CN")
         format.dateStyle = .long
@@ -143,8 +172,11 @@ struct YearLoginNotice: Equatable {
     }
 
     private func reload() {
-        do { info = try identity.flatMap { try store.yearLogins.info($0) }; unreadable = false }
-        catch { info = nil; unreadable = true }
+        info = nil; problem = nil
+        do {
+            info = try identity.flatMap { try store.yearLogins.info($0) }
+            if info?.isUsable() == true { try store.yearLogins.requireUnlocked() }
+        } catch { problem = error.localizedDescription }
     }
 
     private func text(_ notice: YearLoginNotice) -> String {
@@ -158,7 +190,11 @@ struct YearLoginNotice: Equatable {
             Text(t("yearLogin.title")).font(.system(size: 15, weight: .semibold)).foregroundColor(.txt)
             VStack(alignment: .leading, spacing: 4) {
                 Text(label(identity)).font(.system(size: 12.5, weight: .medium)).foregroundColor(.txt)
-                Text(state).font(.system(size: 11.5)).foregroundColor(info?.isUsable() == true ? .good : .sub)
+                Text(state).font(.system(size: 11.5)).foregroundColor(problem != nil ? .warn : info?.isUsable() == true ? .good : .sub)
+                if info != nil, let problem {
+                    Text(AppLocalization.message(problem, language: language)).font(.system(size: 11.5)).foregroundColor(.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 9).fill(Color.card))
