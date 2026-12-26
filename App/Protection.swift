@@ -65,8 +65,10 @@ final class ProtectionController: ObservableObject {
     private let startedAt = Date()
     /// When a check made here last failed to confirm the saved country.
     private var networkUnconfirmedAt: Date?
+    var longestGuardPass: TimeInterval = 15
     private let preferences: UserDefaults
     private let runningDesktop: @MainActor () throws -> ManagedDesktopSession
+    private let managesDesktop: @MainActor (SafetyFiles, DesktopModeEvidence) -> Bool
     @Published private(set) var apiConfiguration: APIConfigurationStatus = .unconfirmed
     private let demo: Bool
     private var demoNetwork = NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
@@ -106,9 +108,13 @@ final class ProtectionController: ObservableObject {
     init(demo: Bool = false, testFiles: SafetyFiles? = nil, worker: (any GuardWorking)? = nil,
          demoScope: DesktopProtectionScope? = nil, preferences: UserDefaults = .standard,
          runningDesktop: (@MainActor () throws -> ManagedDesktopSession)? = nil,
+         managesDesktop: @escaping @MainActor (SafetyFiles, DesktopModeEvidence) -> Bool = {
+             managedDesktopApplication($0, evidence: $1) != nil
+         },
          observeNetwork: ((ProxyMode) async -> NetworkObservation)? = nil) {
         self.demo = demo
         self.preferences = preferences
+        self.managesDesktop = managesDesktop
         protectsDesktopAutomatically = demo || preferences.object(forKey: Self.automaticProtectionKey) as? Bool ?? true
         // Test files never look at the desktop that is really running.
         self.runningDesktop = runningDesktop ?? (testFiles == nil ? { try currentSubscriptionDesktopRecord() }
@@ -281,9 +287,11 @@ final class ProtectionController: ObservableObject {
     /// A receipt stays valid for longer than one guard tick, but enrolling on an old pass could put a
     /// desktop under a guard that is about to find the wrong country and quit it.
     static func automaticProof(receipt: GuardReceipt, launchedAt: Date, controllerStartedAt: Date = .distantPast,
-                               unconfirmedAt: Date?, now: Date = Date()) -> AutomaticProof {
+                               unconfirmedAt: Date?, longestPass: TimeInterval = 15, now: Date = Date()) -> AutomaticProof {
         let verifiedAt = receipt.fullVerifiedAt ?? receipt.checkedAt
-        if let unconfirmedAt, unconfirmedAt >= verifiedAt { return .refused }
+        // A guard pass is stamped when it ends, and one that started before the failure may combine samples
+        // from both sides of it. A pass takes at most about 11 seconds, single retry included.
+        if let unconfirmedAt, verifiedAt.timeIntervalSince(unconfirmedAt) <= longestPass { return .refused }
         let age = now.timeIntervalSince(verifiedAt)
         // Checks made before Switcher last quit are forgotten, so a pass from that time does not count either.
         return verifiedAt > max(launchedAt, controllerStartedAt) && age >= 0 && age <= 10 ? .confirmed : .awaitingCheck
@@ -300,14 +308,16 @@ final class ProtectionController: ObservableObject {
     /// Desktop button: enrolling is what lets the guard quit the app on a later network mismatch.
     /// Returns true while only the guard's next network check is missing.
     private func protectDesktopAutomatically(config: SafetyConfig, receipt: GuardReceipt, afterOperation: Bool) -> Bool {
+        // The service lookup above took a moment, and enrolling cannot be undone by the preference.
+        readAutomaticPreference()
         guard !demo, protectsDesktopAutomatically, !desktopManaged, !working || afterOperation, !checking, enabled, guardOnline,
               desktopScope == .subscription, lastDecision.allowed, !automaticProtectionBlocked(),
               Self.canProtectDesktop(receipt: receipt, config: config),
-              let record = try? runningDesktop(), files.loadManagedDesktop() != record else { return false }
+              let record = try? runningDesktop() else { return false }
         let evidence = DesktopModeInspector.evidence(support: files.directory.deletingLastPathComponent())
         guard record.startedInSubscriptionMode(evidence), files.guardKeepsRecord(for: evidence) else { return false }
         switch Self.automaticProof(receipt: receipt, launchedAt: record.launchedAt, controllerStartedAt: startedAt,
-                                    unconfirmedAt: networkUnconfirmedAt) {
+                                    unconfirmedAt: networkUnconfirmedAt, longestPass: longestGuardPass) {
         case .refused: return false
         case .awaitingCheck: return true
         case .confirmed: break
@@ -355,7 +365,7 @@ final class ProtectionController: ObservableObject {
         let evidence = DesktopModeInspector.evidence(support: files.directory.deletingLastPathComponent())
         desktopScope = evidence.scope
         apiConfiguration = APIConfigurationInspector.read(support: files.directory.deletingLastPathComponent(), scope: desktopScope)
-        desktopManaged = managedDesktopApplication(files, evidence: evidence) != nil
+        desktopManaged = managesDesktop(files, evidence)
         switch desktopScope {
         case .api: desktopScopeDetail = "API 配置不纳入订阅桌面守护；从原工具启动的进程不会被接管。"
         case .unknown: desktopScopeDetail = "无法确认订阅配置，桌面入口暂停；不会按进程名关闭现有客户端。"

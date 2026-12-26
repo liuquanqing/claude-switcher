@@ -404,10 +404,12 @@ actor FixtureGuardWorker: GuardWorking {
   try enrollReceipt()
   var enrollCountry: String? = "SG", enrollChallenge = false, enrollHold = false
   let enrollController = ProtectionController(testFiles: enrollFiles, worker: FixtureGuardWorker(files: enrollFiles),
-                                            preferences: enrollPreferences, runningDesktop: { enrollRecord() }, observeNetwork: { _ in
+                                            preferences: enrollPreferences, runningDesktop: { enrollRecord() },
+                                            managesDesktop: { files, _ in files.loadManagedDesktop() == enrollRecord() }, observeNetwork: { _ in
     while enrollHold { try? await Task.sleep(nanoseconds: 10_000_000) }
     return NetworkObservation(proxyConnected: true, tunOnline: true, country: enrollCountry, cloudflareChallenge: enrollChallenge)
   })
+  enrollController.longestGuardPass = 0 // Fixture receipts are complete the moment they are written.
   var enrollBlocked = false
   enrollController.automaticProtectionBlocked = { enrollBlocked }
   func settleAutomatic(_ expected: Bool, _ message: String) async throws {
@@ -448,8 +450,8 @@ actor FixtureGuardWorker: GuardWorking {
   require(proof(9) == .confirmed && proof(11) == .awaitingCheck && proof(-1) == .awaitingCheck,
           "a pass from an earlier guard tick waits for the next check")
   require(proof(2, started: 1) == .awaitingCheck, "a pass from before Switcher started waits for the next check")
-  require(proof(2, unconfirmed: 1) == .refused && proof(2, unconfirmed: -1) == .confirmed,
-          "only a check newer than the guard's pass outweighs it")
+  require(proof(2, unconfirmed: 1) == .refused && proof(2, unconfirmed: -14) == .refused && proof(2, unconfirmed: -16) == .confirmed,
+          "a failed check outweighs every guard pass that may have started before it")
 
   // What a check saw must survive everything that can replace the report on screen.
   func staysOff(_ message: String) async throws {
@@ -501,17 +503,37 @@ actor FixtureGuardWorker: GuardWorking {
           "the preference survives a restart")
   enrollController.setProtectsDesktopAutomatically(true)
   try await settleAutomatic(true, "turning it back on enrolls the desktop again")
+  try await waitUntil("the enrolled desktop shows as protected") { enrollController.refreshStatus(); return enrollController.desktopManaged }
   let enrolledFile = try FileManager.default.attributesOfItem(atPath: enrollFiles.managedDesktopURL.path)[.systemFileNumber] as? Int
   for _ in 0..<8 { enrollController.refreshStatus(); try await Task.sleep(nanoseconds: 25_000_000) }
   require(try FileManager.default.attributesOfItem(atPath: enrollFiles.managedDesktopURL.path)[.systemFileNumber] as? Int == enrolledFile,
           "an enrolled desktop is not written again")
   enrollController.setProtectsDesktopAutomatically(false)
   for _ in 0..<8 { enrollController.refreshStatus(); try await Task.sleep(nanoseconds: 25_000_000) }
-  require(enrollFiles.loadManagedDesktop() == enrollRecord(), "turning the preference off keeps a protected desktop protected")
+  require(enrollFiles.loadManagedDesktop() == enrollRecord() && enrollController.desktopManaged,
+          "turning the preference off keeps a protected desktop protected")
+  let protectedLaunch = enrollLaunchedAt, protectedRecord = enrollFiles.loadManagedDesktop()
+  enrollLaunchedAt = Date()
+  for _ in 0..<8 { enrollController.refreshStatus(); try await Task.sleep(nanoseconds: 25_000_000) }
+  require(!enrollController.desktopManaged && enrollFiles.loadManagedDesktop() == protectedRecord,
+          "a restarted desktop does not inherit protection while the preference is off")
+  enrollLaunchedAt = protectedLaunch
   enrollController.setProtectsDesktopAutomatically(true)
   enrollPreferences.set(false, forKey: "protectsDesktopAutomatically"); try enrollReceipt()
   try await settleAutomatic(false, "a preference turned off in another running copy is respected")
   require(!enrollController.protectsDesktopAutomatically, "the switch shows what the other copy saved")
+  enrollPreferences.set(true, forKey: "protectsDesktopAutomatically")
+  let lateWorker = FixtureGuardWorker(files: enrollFiles, holdLookup: true)
+  let lateController = ProtectionController(testFiles: enrollFiles, worker: lateWorker, preferences: enrollPreferences,
+                                          runningDesktop: { enrollRecord() }, managesDesktop: { files, _ in files.loadManagedDesktop() == enrollRecord() })
+  await lateWorker.waitUntilLookupStarted()
+  require(lateController.protectsDesktopAutomatically, "the refresh starts with the preference on")
+  try enrollReceipt()
+  enrollPreferences.set(false, forKey: "protectsDesktopAutomatically")
+  await lateWorker.completeLookup()
+  try await waitUntil("the held refresh finished") { lateController.guardOnline && lateController.guardCheckedAt == enrollFiles.loadReceipt()?.checkedAt }
+  require(!lateController.protectsDesktopAutomatically && enrollFiles.loadManagedDesktop() == nil,
+          "a preference turned off during a refresh stops that refresh from enrolling")
 
   // Fresh passing guard receipt syncs into lastCheckReport; newer failing or inconsistent receipts
   // immediately invalidate older green reports; drawer auto-refresh skips only fresh live observations
