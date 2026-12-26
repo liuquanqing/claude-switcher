@@ -61,7 +61,8 @@ import SwitcherCore
 
     func continueWithTerminalSignIn() async {
         recordStartedSignIn()
-        guard terminalSignIn.pending != nil, !terminalSignInContinuing, followsInPanel,
+        // Two official pages at once would only confuse. The request waits until this one is settled.
+        guard terminalSignIn.pending != nil, !terminalSignInContinuing, yearAuthorization == nil, followsInPanel,
               protection.desktopScope == .subscription, !terminalSelectionBusy, !automaticRefreshInProgress else { return }
         terminalSignInContinuing = true
         defer { terminalSignInContinuing = false }

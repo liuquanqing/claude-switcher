@@ -202,6 +202,22 @@ public enum CLILaunchRoute {
         return Desktop(profile: profile, version: observedVersion, loginRevision: digest(Data(localLogin.utf8)), modeRevision: modeSignature)
     }
 
+    /// The account folder's own two settings files, read exactly as a launch reads them.
+    public static func accountSettings(choice: CLIBindingChoice, directory: URL, home: URL) throws -> [Data?] {
+        try ["settings.json", "settings.local.json"].map { name in
+            let path = directory.appendingPathComponent(name)
+            // 1.3.8 installations may have intentionally linked only these two preference files.
+            // Resolve only the exact matching original. Never follow a linked identity document.
+            guard choice == .isolated, (try? FileManager.default.destinationOfSymbolicLink(atPath: path.path)) != nil else {
+                return try CLIPrivateFile.readDocument(path)
+            }
+            let expected = home.appendingPathComponent(".claude").appendingPathComponent(name)
+            guard path.resolvingSymlinksInPath().path == expected.resolvingSymlinksInPath().path,
+                  let data = try CLIPrivateFile.readDocument(expected) else { throw changed }
+            return data
+        }
+    }
+
     /// Where the official installers put `claude`. Only these ever receive a one-year login.
     public static func officialLocations(home: URL) -> [URL] {
         [home.appendingPathComponent(".local/bin/claude"), URL(fileURLWithPath: "/opt/homebrew/bin/claude"),

@@ -256,7 +256,7 @@ enum CLITerminalLaunch {
     }
     @MainActor static func open(binding: CLIBinding, home: URL, proxy: UsageQueryProxy,
                                 intent: CLITerminalIntent, authorizationInstructions: String,
-                                sharing: CLIRoute.SharePreferences = .disabled,
+                                sharing: CLIRoute.SharePreferences,
                                 attempt: CLILoginDiagnostics.AttemptFiles? = nil,
                                 english: Bool = false, desktopLogin: DesktopLoginPin? = nil,
                                 router: URL? = nil) async throws {

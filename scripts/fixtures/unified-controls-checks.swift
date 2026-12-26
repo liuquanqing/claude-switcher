@@ -516,6 +516,10 @@ private extension CLIConnectionOperations {
     following.cliRouteError = "fixture leftover account text"
     require(following.followPrompt == .login, "leftover account text does not turn sign-in into a recheck")
     following.cliRouteError = nil
+    following.beginYearAuthorization(following.active!.snapshot!.identity) { try await Task.sleep(nanoseconds: 9_000_000_000); return "" }
+    await following.continueWithTerminalSignIn()
+    require(link.phase != .waitingForLogin && following.terminalSignIn.pending != nil, "it waits while the user is authorizing for a year")
+    await following.stopYearAuthorization()
     await following.continueWithTerminalSignIn()
     require(link.phase == .waitingForLogin && link.signInIsAutomatic, "a new desktop sign-in opens the terminal authorization page")
     require(following.terminalChangeLocked && !following.accountSwitchLocked, "an automatic page never locks the account list")
@@ -676,6 +680,20 @@ private extension CLIConnectionOperations {
     }
     try Data("{\"theme\":\"dark\"}".utf8).write(to: ownSettings)
     require(try yearStore.yearLoginStatus(conflicted) != nil, "ordinary settings do not matter")
+    // The launcher refuses a link it does not know, whatever the target says.
+    let ownLocal = conflicted.directory.appendingPathComponent("settings.local.json")
+    try FileManager.default.createSymbolicLink(at: ownLocal, withDestinationURL: ownSettings)
+    do { _ = try yearStore.yearLoginStatus(conflicted); preconditionFailure("settings the launcher refuses must not look signed in") }
+    catch { checks += 1 }
+    try FileManager.default.removeItem(at: ownLocal)
+    // The server named another organization for the desktop login on disk now.
+    let movedOn = CLIIdentity(accountID: yearIdentity.accountID, organizationID: "another-organization", email: nil)
+    yearStore.confirmedDesktop = (movedOn, "demo")
+    do { _ = try yearStore.yearLoginStatus(conflicted); preconditionFailure("the old organization must not look current") }
+    catch { require(error.localizedDescription == Store.organizationChanged.localizedDescription, "a changed organization is named") }
+    yearStore.confirmedDesktop = (movedOn, "an earlier desktop login")
+    require(try yearStore.yearLoginStatus(conflicted) != nil, "an answer for an earlier login does not count")
+    yearStore.confirmedDesktop = nil
 
     // The page is locked to an organization, so the server must have named it for the login on disk now.
     let confirming = Store(demo: true)

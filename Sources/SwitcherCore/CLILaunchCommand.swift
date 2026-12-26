@@ -210,7 +210,7 @@ private extension CLILaunchRoute.Target {
         if let key = keys.first {
             throw SafetyError("环境变量 \(key) 可能覆盖订阅账号，请明确指定目录。")
         }
-        var paths = [directory.appendingPathComponent("settings.json"), directory.appendingPathComponent("settings.local.json")]
+        var paths: [URL] = []
         var current = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         // getcwd() and HOME can name the same directory via /private/var and /var.
         var homeInfo = stat()
@@ -223,19 +223,8 @@ private extension CLILaunchRoute.Target {
             paths.append(current.appendingPathComponent(".claude/settings.local.json"))
             current.deleteLastPathComponent()
         }
-        let original = home.appendingPathComponent(".claude")
-        var documents = try paths.enumerated().map { index, path -> Data? in
-            // 1.3.8 installations may have intentionally linked only these two preference files.
-            // Resolve only the exact matching original. Never follow a linked identity document.
-            if index < 2, choice == .isolated,
-               (try? FileManager.default.destinationOfSymbolicLink(atPath: path.path)) != nil {
-                let expected = original.appendingPathComponent(path.lastPathComponent)
-                guard path.resolvingSymlinksInPath().path == expected.resolvingSymlinksInPath().path,
-                      let data = try CLIPrivateFile.readDocument(expected) else { throw CLILaunchRoute.changed }
-                return data
-            }
-            return try CLIPrivateFile.readDocument(path)
-        }
+        var documents = try CLILaunchRoute.accountSettings(choice: choice, directory: directory, home: home)
+            + paths.map { try CLIPrivateFile.readDocument($0) }
         if let settings {
             // Managed policy files can be root-owned.
             do { documents.append(try Data(contentsOf: settings)) }

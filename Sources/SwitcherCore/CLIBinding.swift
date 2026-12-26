@@ -119,6 +119,8 @@ public enum CLILocalRecordPolicy {
         // With a login of its own this account never uses the shared folder, so whoever is there does not matter.
         let defaultMetadata = hasOwnLogin && defaultMetadata?.samePrincipal(as: expected) != true ? nil : defaultMetadata
         if isolatedMetadata?.samePrincipal(as: expected) == true { return .sameAccount(.isolated) }
+        // The route stops at another account in this account's own folder before it looks at the shared one.
+        if hasOwnLogin, isolatedMetadata?.isComplete == true { return .differentAccount }
         if defaultMetadata?.samePrincipal(as: expected) == true { return .sameAccount(.defaultLogin) }
         if isolatedMetadata != nil && isolatedMetadata?.isComplete != true { return .unconfirmed }
         if defaultMetadata != nil && defaultMetadata?.isComplete != true { return .unconfirmed }

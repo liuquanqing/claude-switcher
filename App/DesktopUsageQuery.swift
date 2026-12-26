@@ -183,6 +183,14 @@ struct DesktopUsageContext: Equatable {
             identity = CLIIdentity.profile(profile)
             plan = planName(profile["organization"] as? [String: Any]) ?? plan
         }
+        if name == selected, identity.isComplete, let saved, saved.identity.isComplete, !saved.identity.samePrincipal(as: identity),
+           saved.identity.accountID?.lowercased() == identity.accountID?.lowercased() {
+            // Not a failed query: the desktop moved to another organization. The old quota stays as it is.
+            try assertCurrent()
+            confirmedDesktop = (identity, before.loginRevision)
+            if cliUsesYearLogin { invalidateCLIStatus() }
+            throw Self.organizationChanged
+        }
         guard identity.isComplete,
               saved?.identity.isComplete != true || saved?.identity.samePrincipal(as: identity) == true,
               before.account == nil || CLIReportedStatus.sameAccountRecord(identity,

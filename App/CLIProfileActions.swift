@@ -31,9 +31,9 @@ import SwitcherCore
             let gateConfig = try protection.files.loadConfig()
             let proxy = try await checkedCLIProxy()
             try candidate.validate(home: home)
+            let sharing = CLIRoute.SharePreferencesRepository(file: cliSharingFile).load()
             if candidate.choice == .isolated {
-                try CLIRoute.prepareIsolatedDirectory(candidate.directory, home: home,
-                    sharing: CLIRoute.SharePreferencesRepository(file: cliSharingFile).load())
+                try CLIRoute.prepareIsolatedDirectory(candidate.directory, home: home, sharing: sharing)
             }
             let router = try yearLoginRouter(candidate)
             let status = router == nil
@@ -55,7 +55,7 @@ import SwitcherCore
             }
             if let account = identity.accountID { updateTerminalSignIn { $0.didVerifyTerminal(account: account) } }
             try await CLITerminalLaunch.open(binding: candidate, home: home, proxy: proxy, intent: .open,
-                                             authorizationInstructions: "", router: router)
+                                             authorizationInstructions: "", sharing: sharing, router: router)
         } catch { banner = error.localizedDescription }
     }
 

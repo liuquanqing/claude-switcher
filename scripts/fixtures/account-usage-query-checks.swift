@@ -169,7 +169,7 @@ import SwitcherCore
     require(desktop.cliStatus == .needsLogin, "a local account record cannot erase a fresh official signed-out report")
     var revision = "one"
     var events: [String] = []
-    var responseOwner = owner.accountID!
+    var responseOwner = owner.accountID!, responseOrganization = owner.organizationID!
     var revokeBeforeCommit = false
     let access = "fixture-desktop-credential"
     var prepared = DesktopUsageOperations(context: {
@@ -183,7 +183,7 @@ import SwitcherCore
         require(presented == access, "the verified desktop token is used only by the prepared request")
         events.append(endpoint.rawValue)
         if endpoint == .profile {
-            return try CLIJSON.encode(["account": ["uuid": responseOwner], "organization": ["uuid": owner.organizationID!]])
+            return try CLIJSON.encode(["account": ["uuid": responseOwner], "organization": ["uuid": responseOrganization]])
         }
         if revokeBeforeCommit { revision = "two" }
         return try CLIJSON.encode(["seven_day_fable": ["utilization": 38]])
@@ -215,6 +215,19 @@ import SwitcherCore
     require(desktop.terminalSignIn.awaitsDesktopIdentity, "a mismatched desktop identity never releases the terminal sign-in")
     require(desktop.confirmedDesktop == nil, "and never confirms the saved organization")
     responseOwner = owner.accountID!
+    // The same account signed in again with another organization.
+    events = []; responseOrganization = "another-fixture-organization"
+    let keptIdentity = desktop.active?.snapshot?.identity
+    desktop.cliUsesYearLogin = true
+    do {
+        _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)
+        preconditionFailure("another organization's quota must not be mixed in")
+    } catch { require(error.localizedDescription == Store.organizationChanged.localizedDescription && events == ["route", "readAccess", "profile"]
+                      && desktop.lastRefresh == desktopTime && desktop.active?.snapshot?.identity == keptIdentity,
+                      "a changed organization is named and the old quota stays") }
+    require(desktop.confirmedDesktop?.identity.organizationID == responseOrganization && !desktop.cliUsesYearLogin && desktop.cliStatusCheckedAt == nil,
+            "and the terminal's earlier confirmation no longer counts")
+    responseOrganization = owner.organizationID!
     revokeBeforeCommit = true
     do {
         _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)

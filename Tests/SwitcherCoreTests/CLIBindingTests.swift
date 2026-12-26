@@ -83,6 +83,8 @@ final class CLIBindingTests: FixtureTest {
         XCTAssertEqual(assess(own: false), .notPrepared)
         XCTAssertEqual(assess(shared: mine), .sameAccount(.defaultLogin))
         XCTAssertEqual(assess(shared: other, isolated: other), .differentAccount, "its own folder still counts")
+        XCTAssertEqual(assess(shared: mine, isolated: other), .differentAccount, "the route stops there first")
+        XCTAssertEqual(assess(shared: mine, isolated: other, own: false), .sameAccount(.defaultLogin))
         let binding = CLIBinding(identity: mine, choice: .isolated, directory: URL(fileURLWithPath: "/fixture"))
         XCTAssertEqual(assess(binding: binding), .sameAccount(.isolated))
         XCTAssertEqual(assess(binding: binding, own: false), .unconfirmed)

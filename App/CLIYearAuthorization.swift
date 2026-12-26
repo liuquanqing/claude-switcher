@@ -48,6 +48,15 @@ struct YearLoginNotice: Equatable {
         }
     }
 
+    static let organizationChanged = SafetyError("桌面现在用的是这个账号的另一个组织。请在桌面切回原来的组织，或在 Switcher 里把它添加为新账号。")
+
+    /// Same account, another organization, according to the server and for the login on disk right now.
+    func desktopNamesAnotherOrganization(than identity: CLIIdentity) -> Bool {
+        guard let confirmedDesktop, confirmedDesktop.revision == desktopLoginRevision else { return false }
+        return confirmedDesktop.identity.accountID?.lowercased() == identity.accountID?.lowercased()
+            && !confirmedDesktop.identity.samePrincipal(as: identity)
+    }
+
     /// A saved identity may name an organization the desktop has since left under the same account, and
     /// the desktop's own files need not say so. Only the server's answer for the login on disk counts.
     func confirmDesktopOrganization(_ identity: CLIIdentity, refresh: () async throws -> Void) async throws {
@@ -58,6 +67,7 @@ struct YearLoginNotice: Equatable {
         // The identity is settled before the quota is read, so a refused quota does not matter here.
         if !confirmed() { try? await refresh() }
         try Task.checkCancellation()
+        if desktopNamesAnotherOrganization(than: identity) { throw Self.organizationChanged }
         guard confirmed() else { throw SafetyError("还没有确认桌面现在用的是哪个组织，请刷新额度后重试。") }
     }
 
@@ -126,14 +136,10 @@ struct YearLoginNotice: Equatable {
         case .identity, .unreadable: return nil
         }
         // A launch would be refused in these cases, so they must not look signed in.
-        let settings = ["settings.json", "settings.local.json"].compactMap { name -> Data? in
-            let file = binding.directory.appendingPathComponent(name)
-            do { return try Data(contentsOf: file) }
-            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-            catch { return Data() }
-        }
-        guard AuthenticationConfiguration.inspect(environment: [:], documents: settings).allowsSubscriptionMutation else {
-            throw SafetyError("这个账号的终端设置指定了其他认证方式，或者读不了，所以不能启动。请检查终端目录里的 settings.json。")
+        if desktopNamesAnotherOrganization(than: binding.identity) { throw Self.organizationChanged }
+        guard let settings = try? CLILaunchRoute.accountSettings(choice: binding.choice, directory: binding.directory, home: routeBindings.home),
+              AuthenticationConfiguration.inspect(environment: [:], documents: settings.compactMap { $0 }).allowsSubscriptionMutation else {
+            throw SafetyError("这个账号的终端设置指定了其他认证方式，或者读不了，所以不能启动。请检查终端目录里的 settings.json 和 settings.local.json。")
         }
         try yearLogins.requireUnlocked()
         var result = CLIStatusPresentation()
