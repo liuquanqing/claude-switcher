@@ -191,9 +191,10 @@ struct DesktopUsageContext: Equatable {
             if name == selected { confirmedDesktop = (identity, before.loginRevision) }
             let recorded = Result { try recordDesktopOrganization(identity) }
             // Ask the keychain, not the last status: a check still running may be about to report this login as fine.
-            if followed, mayUseYearLogin(saved.identity),
-               let stuck = retireCLIRoute(Self.organizationChanged.localizedDescription) { throw SafetyError(stuck) }
-            try recorded.get()
+            if followed, mayUseYearLogin(saved.identity) {
+                if let stuck = retireCLIRoute(Self.organizationChanged.localizedDescription) { throw SafetyError(stuck) }
+                try recorded.get()
+            }
             throw Self.organizationChanged
         }
         guard identity.isComplete,
@@ -210,7 +211,8 @@ struct DesktopUsageContext: Equatable {
             confirmedDesktop = (identity, before.loginRevision)
         }
         let returned = desktopNamesAnotherOrganization(than: identity)
-        try recordDesktopOrganization(identity)
+        // The quota does not depend on this record, and the answer itself is kept in memory either way.
+        try? recordDesktopOrganization(identity)
         // Back in the saved organization. The terminal was stopped for it, so check it now, whatever the quota says.
         if returned, followed, mayUseYearLogin(identity) { await recheckTerminal(); try assertCurrent() }
         lastRefreshDiagnostics?.desktopUsageStages.append("readingDesktopUsage")

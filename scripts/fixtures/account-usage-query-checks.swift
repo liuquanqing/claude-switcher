@@ -268,10 +268,41 @@ import SwitcherCore
     require(restarted.confirmedDesktop == nil && staysOff(restarted), "a restart does not bring the old organization back")
     try restarted.recordDesktopOrganization(CLIIdentity(accountID: "someone-else", organizationID: "elsewhere", email: nil))
     require(staysOff(restarted), "confirming another account in between does not either")
-    let record = try Data(contentsOf: desktop.desktopOrganizationsFile)
-    try CLIPrivateFile.write(Data("not json".utf8), to: desktop.desktopOrganizationsFile)
-    require(staysOff(restarted), "an unreadable record waits for the server")
-    try CLIPrivateFile.write(record, to: desktop.desktopOrganizationsFile)
+    func restart() -> Store {
+        let store = Store(demo: true, fixtureFiles: routeFiles)
+        store.yearLogins = years(Date())
+        return store
+    }
+    let ownRecord = desktop.desktopOrganizationFile(owner)!
+    let record = try Data(contentsOf: ownRecord)
+    for damaged in ["", "not an organization"] {
+        try Data(damaged.utf8).write(to: ownRecord)
+        try restarted.recordDesktopOrganization(CLIIdentity(accountID: "yet-another", organizationID: damaged + "x", email: nil))
+        require(staysOff(restart()), "a damaged record waits for this account's own answer, not for another's")
+    }
+    // Restored from a backup: readable by others, still naming the saved organization, and the answer cannot be written.
+    try Data(owner.organizationID!.lowercased().utf8).write(to: ownRecord)
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: ownRecord.path)
+    let unwritable = restart(), elsewhere = CLIIdentity(accountID: owner.accountID, organizationID: "elsewhere", email: nil)
+    require(!staysOff(unwritable), "a restored record is still read")
+    try unwritable.recordDesktopOrganization(elsewhere)
+    require(staysOff(unwritable) && staysOff(restart()), "and replaced by the next answer")
+    let records = ownRecord.deletingLastPathComponent()
+    try Data(owner.organizationID!.lowercased().utf8).write(to: ownRecord)
+    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: records.path)
+    let readOnly = restart()
+    do { try readOnly.recordDesktopOrganization(elsewhere); preconditionFailure("the fixture folder cannot be written") }
+    catch { require(staysOff(readOnly), "an answer that could not be saved still counts") }
+    // An ordinary account never notices: its quota is read as before.
+    let ordinary = Store(demo: true, fixtureFiles: routeFiles)
+    try Data("old".utf8).write(to: ownRecord)
+    responseOrganization = owner.organizationID!
+    ordinary.profiles[0].snapshot?.identityTokenDigest = nil
+    _ = try await ordinary.refreshCurrentDesktopUsage(operations: prepared)
+    require(ordinary.active?.snapshot?.weeklyFable?.used == 38 && (try? String(contentsOf: ownRecord, encoding: .utf8)) == "old",
+            "the quota does not depend on this record")
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: records.path)
+    try record.write(to: ownRecord)
     // Back in the saved organization: the terminal is checked at once, even when the quota is refused.
     responseOrganization = owner.organizationID!
     var rechecked: [Bool] = []
@@ -283,7 +314,7 @@ import SwitcherCore
             return try await answered.get(endpoint, access)
         })
     _ = try? await desktop.refreshCurrentDesktopUsage(operations: quotaRefused)
-    require(rechecked == [false] && !staysOff(restarted), "returning to the saved organization lets the terminal start again")
+    require(rechecked == [false] && !staysOff(restart()), "returning to the saved organization lets the terminal start again")
     _ = try? await desktop.refreshCurrentDesktopUsage(operations: quotaRefused)
     require(rechecked.count == 1, "an unchanged organization needs no extra check")
     desktop.yearLogins = .none

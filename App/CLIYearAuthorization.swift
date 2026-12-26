@@ -50,35 +50,34 @@ struct YearLoginNotice: Equatable {
 
     static let organizationChanged = SafetyError("桌面现在用的是这个账号的另一个组织。请在桌面切回原来的组织，再刷新额度。")
 
-    /// The organization the server last named for each account's desktop login. It is on disk because an
-    /// answer stands until the server gives another: a restart, a switch away and back, or the desktop
-    /// renewing its own login proves nothing. Account and organization IDs only, never a login.
-    var desktopOrganizationsFile: URL { protection.files.directory.appendingPathComponent("desktop-organizations.json") }
-
-    private func desktopOrganizations() throws -> [String: String] {
-        guard cliRoutingEnabled || usesFixtureFiles,
-              let data = try CLIPrivateFile.readDocument(desktopOrganizationsFile) else { return [:] }
-        guard let known = try CLIJSON.object(data) as? [String: String] else { throw SafetyError("组织记录无法读取。") }
-        return known
+    /// The organization the server last named for this account's desktop login, one small file per account
+    /// so a damaged one concerns nobody else. It is on disk because an answer stands until the server gives
+    /// another: a restart, a switch away and back, or the desktop renewing its own login proves nothing.
+    func desktopOrganizationFile(_ identity: CLIIdentity) -> URL? {
+        guard cliRoutingEnabled || usesFixtureFiles, let account = identity.accountID?.lowercased() else { return nil }
+        return protection.files.directory.appendingPathComponent("desktop-organizations", isDirectory: true)
+            .appendingPathComponent(desktopTokenDigest(account))
     }
 
     func desktopNamesAnotherOrganization(than identity: CLIIdentity) -> Bool {
-        // An unreadable record waits for the server too. Its next answer writes a new one.
-        guard let known = try? desktopOrganizations() else { return true }
-        guard let account = identity.accountID?.lowercased(), let named = known[account] else { return false }
-        return named != identity.organizationID?.lowercased()
+        guard let file = desktopOrganizationFile(identity) else { return false }
+        // What this app just heard counts even when it could not be written down.
+        if let heard = desktopOrganizations[file] { return heard != identity.organizationID?.lowercased() }
+        do {
+            guard let data = try CLIPrivateFile.readDocument(file) else { return false }
+            return String(data: data, encoding: .utf8) != identity.organizationID?.lowercased()
+        } catch { return true } // Unreadable: wait for the server's next answer.
     }
 
     func recordDesktopOrganization(_ identity: CLIIdentity) throws {
-        guard cliRoutingEnabled || usesFixtureFiles, identity.isComplete,
-              let account = identity.accountID?.lowercased(), let organization = identity.organizationID?.lowercased() else { return }
-        let known = try? desktopOrganizations()
-        guard known?[account] != organization else { return }
-        var next = known ?? [:]
-        next[account] = organization
-        try FileManager.default.createDirectory(at: desktopOrganizationsFile.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try CLIPrivateFile.write(CLIJSON.encode(next), to: desktopOrganizationsFile)
+        guard identity.isComplete, let organization = identity.organizationID?.lowercased(),
+              let file = desktopOrganizationFile(identity) else { return }
+        desktopOrganizations[file] = organization
+        let known = try CLIPrivateFile.readDocument(file), next = Data(organization.utf8)
+        guard known != next else { return }
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try CLIPrivateFile.writeDocument(next, to: file, ifUnchangedSince: known)
     }
 
     /// An expired one-year login is out of use, like none at all. An unreadable keychain counts as one.

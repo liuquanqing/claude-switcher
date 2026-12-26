@@ -457,7 +457,6 @@ enum AppLocalization {
         "授权完成。从 Switcher 打开的终端会自动使用。要让直接输入的 claude 也用上，请在设置里启用或更新终端跟随。": "Authorized. Terminals opened from Switcher use it automatically. To use it when you type claude yourself, turn on or update terminal following in settings.",
         "还没有确认桌面现在用的是哪个组织，请刷新额度后重试。": "The desktop’s current organization is not confirmed yet. Refresh usage, then try again.",
         "这个账号的终端设置指定了其他认证方式，或者读不了，所以不能启动。请检查终端目录里的 settings.json 和 settings.local.json。": "This account’s terminal settings choose another authentication method or cannot be read, so it cannot start. Check settings.json and settings.local.json in its terminal folder.",
-        "组织记录无法读取。": "The organization record cannot be read.",
         "桌面现在用的是这个账号的另一个组织。请在桌面切回原来的组织，再刷新额度。": "The desktop now uses another organization of this account. Switch back in the desktop, then refresh usage.",
         "没有找到要移除的授权，请重新打开这个窗口核对。": "There was nothing to remove. Reopen this window and check again.",
         "授权完成。新开的 claude 会自动使用。": "Authorized. New claude processes use it automatically.",
