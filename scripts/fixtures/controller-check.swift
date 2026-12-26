@@ -445,6 +445,33 @@ actor FixtureGuardWorker: GuardWorking {
   }
   require(proof(9) == .confirmed && proof(11) == .awaitingCheck && proof(-1) == .awaitingCheck,
           "a pass from an earlier guard tick waits for the next check")
+  func proof(target: String, seen: NetworkObservation, after: TimeInterval = 1) -> ProtectionController.AutomaticProof {
+    let draft = SafetyConfig(enabled: true, expectedCountry: target, proxyMode: .shadowrocket)
+    let report = ManualNetworkCheck(checkedAt: proofAt.addingTimeInterval(after), targetCountry: target, observation: seen,
+                                    decision: SafetyPolicy.evaluate(draft, seen), validationMessage: nil, proxyMode: .shadowrocket)
+    return ProtectionController.automaticProof(receipt: proofReceipt, launchedAt: enrollLaunchedAt, report: report,
+                                               config: enrollConfig, now: proofAt.addingTimeInterval(2))
+  }
+  let inJapan = NetworkObservation(proxyConnected: true, tunOnline: true, country: "JP")
+  let inSingapore = NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
+  let unfinished = NetworkObservation(proxyConnected: true, tunOnline: true, country: nil, cloudflareChallenge: true)
+  require(proof(target: "JP", seen: inJapan) == .refused, "a pass against an unsaved country is judged by the saved one")
+  require(proof(target: "SG", seen: unfinished) == .refused, "an unfinished human check does not confirm the country")
+  require(proof(target: "SG", seen: inSingapore) == .confirmed && proof(target: "JP", seen: inSingapore) == .confirmed,
+          "seeing the saved country keeps the guard's pass usable")
+  let guardFailure = ManualNetworkCheck(checkedAt: proofAt.addingTimeInterval(1), targetCountry: "SG", observation: nil,
+                                        decision: SafetyDecision(.countryUnknown), validationMessage: nil, proxyMode: .shadowrocket)
+  require(ProtectionController.automaticProof(receipt: proofReceipt, launchedAt: enrollLaunchedAt, report: guardFailure,
+                                              config: enrollConfig, now: proofAt.addingTimeInterval(2)) == .refused,
+          "a newer failure without details still counts")
+  require(proof(target: "JP", seen: inJapan, after: -1) == .confirmed, "a check older than the guard's pass does not count")
+  try enrollReceipt(verified: enrollLaunchedAt.addingTimeInterval(-1))
+  try await waitUntil("the first check is due again") { enrollController.refreshStatus(); return enrollController.automaticProtectionPending }
+  try await Task.sleep(nanoseconds: 100_000_000)
+  enrollCountry = "JP"; await enrollController.checkNow()
+  for _ in 0..<40 where enrollController.automaticProtectionPending { try await Task.sleep(nanoseconds: 25_000_000) }
+  require(!enrollController.automaticProtectionPending, "a finished check updates the waiting state by itself")
+  enrollCountry = "SG"; await enrollController.checkNow()
   enrollBlocked = true; try enrollReceipt()
   try await settleAutomatic(false, "an account switch is not interrupted by enrollment")
   enrollBlocked = false
@@ -458,6 +485,9 @@ actor FixtureGuardWorker: GuardWorking {
           "the preference survives a restart")
   enrollController.setProtectsDesktopAutomatically(true)
   try await settleAutomatic(true, "turning it back on enrolls the desktop again")
+  enrollPreferences.set(false, forKey: "protectsDesktopAutomatically"); try enrollReceipt()
+  try await settleAutomatic(false, "a preference turned off in another running copy is respected")
+  require(!enrollController.protectsDesktopAutomatically, "the switch shows what the other copy saved")
 
   // Fresh passing guard receipt syncs into lastCheckReport; newer failing or inconsistent receipts
   // immediately invalidate older green reports; drawer auto-refresh skips only fresh live observations

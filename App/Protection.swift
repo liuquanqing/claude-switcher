@@ -267,6 +267,12 @@ final class ProtectionController: ObservableObject {
         refreshStatus()
     }
 
+    /// Another running copy of Switcher may have changed the preference since this one started.
+    private func readAutomaticPreference() {
+        let saved = preferences.object(forKey: Self.automaticProtectionKey) as? Bool ?? true
+        if saved != protectsDesktopAutomatically { protectsDesktopAutomatically = saved }
+    }
+
     enum AutomaticProof { case confirmed, awaitingCheck, refused }
 
     /// A receipt stays valid for longer than one guard tick, but enrolling on an old pass could put a
@@ -274,8 +280,13 @@ final class ProtectionController: ObservableObject {
     static func automaticProof(receipt: GuardReceipt, launchedAt: Date, report: ManualNetworkCheck?,
                                config: SafetyConfig, now: Date = Date()) -> AutomaticProof {
         let verifiedAt = receipt.fullVerifiedAt ?? receipt.checkedAt
-        if let report, !report.passed, report.checkedAt > verifiedAt,
-           report.targetCountry == config.expectedCountry, report.proxyMode == config.proxyMode { return .refused }
+        if let report, report.checkedAt > verifiedAt {
+            if !report.passed, report.targetCountry == config.expectedCountry,
+               report.proxyMode == config.proxyMode { return .refused }
+            // A check of unsaved inputs passes against its own target, and an unfinished human check
+            // counts as allowed. Judge what was seen by the saved settings: only the wanted country will do.
+            if let seen = report.observation, SafetyPolicy.evaluate(config, seen).reason != .allowed { return .refused }
+        }
         let age = now.timeIntervalSince(verifiedAt)
         return verifiedAt > launchedAt && age >= 0 && age <= 10 ? .confirmed : .awaitingCheck
     }
@@ -396,6 +407,7 @@ final class ProtectionController: ObservableObject {
         if effective.allowed || effective.reason == .disabled { lastOperationRefused = false }
         status = (lastDecision.allowed || guardInRuntimeGrace) ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
         syncDiagnosticFromFreshReceipt(receipt, decision: effective, config: config)
+        readAutomaticPreference()
         pending = protectDesktopAutomatically(config: config, receipt: receipt, afterOperation: afterOperation)
         if pending { desktopScopeDetail = "正在等待网络检查，通过后自动保护；也可以现在点“保护此桌面”。" }
     }
@@ -542,7 +554,8 @@ final class ProtectionController: ObservableObject {
         let startingRevision = reportRevision
         checking = true
         if origin == .manualInput { exitConfirmation = nil }
-        defer { checking = false }
+        // Enrollment waits while a check runs, so settle its state as soon as the result is in.
+        defer { checking = false; refreshStatus() }
         let config: SafetyConfig
         do { config = try SafetyConfig(enabled: true, expectedCountry: country, proxyMode: mode).validated() }
         catch {
