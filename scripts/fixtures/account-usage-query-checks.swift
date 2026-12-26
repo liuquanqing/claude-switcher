@@ -221,6 +221,9 @@ import SwitcherCore
     events = []; responseOrganization = "another-fixture-organization"
     let keptIdentity = desktop.active?.snapshot?.identity
     // A launch reads this file, even when the app has quit since. An ordinary login is left as it was.
+    func years(_ created: Date) -> CLIYearLogin.Store {
+        .init(info: { _ in .init(createdAt: created) }, token: { _ in nil }, save: { _, _, _ in }, remove: { _ in })
+    }
     func routeAfterChange() async throws -> String {
         try FileManager.default.createDirectory(at: routeFiles.directory, withIntermediateDirectories: true)
         try CLIPrivateFile.write(Data("a verified route".utf8), to: desktop.cliRouteFile)
@@ -229,10 +232,21 @@ import SwitcherCore
         return try String(contentsOf: desktop.cliRouteFile, encoding: .utf8)
     }
     require(try await routeAfterChange() == "a verified route", "an ordinary login keeps its route")
-    desktop.yearLogins = .init(info: { _ in .init(createdAt: Date()) }, token: { _ in nil }, save: { _, _, _ in }, remove: { _ in })
+    desktop.yearLogins = years(Date().addingTimeInterval(-366 * 86400))
+    require(try await routeAfterChange() == "a verified route", "an expired one-year login is out of use, so nothing is stopped")
+    desktop.yearLogins = .init(info: { _ in throw SafetyError("locked") }, token: { _ in nil }, save: { _, _, _ in }, remove: { _ in })
+    require(try await routeAfterChange() == CLIRoute.invalidRouteSentinel, "a keychain that cannot be read stops the route")
+    let apiDesktop = Store(demo: true, demoScope: .api, fixtureFiles: routeFiles)
+    apiDesktop.yearLogins = years(Date())
+    try CLIPrivateFile.write(Data("the API route".utf8), to: apiDesktop.cliRouteFile)
+    do {
+        _ = try await apiDesktop.refreshDesktopUsage(for: apiDesktop.current, operations: prepared)
+        preconditionFailure("another organization's quota must not be mixed in")
+    } catch { require(error.localizedDescription == Store.organizationChanged.localizedDescription
+                      && (try? String(contentsOf: apiDesktop.cliRouteFile, encoding: .utf8)) == "the API route", "an API desktop keeps its own route") }
+    desktop.yearLogins = years(Date())
     require(try await routeAfterChange() == CLIRoute.invalidRouteSentinel,
             "a one-year login's route is gone at once, even if no status check has reported it yet")
-    desktop.yearLogins = .none
     events = []
     desktop.cliUsesYearLogin = true
     do {
@@ -243,7 +257,36 @@ import SwitcherCore
                       "a changed organization is named and the old quota stays") }
     require(desktop.confirmedDesktop?.identity.organizationID == responseOrganization && !desktop.cliUsesYearLogin && desktop.cliStatusCheckedAt == nil,
             "and the terminal's earlier confirmation no longer counts")
+    // The app starts again, or another account is confirmed in between. Only the server can clear this.
+    func staysOff(_ store: Store) -> Bool {
+        do { _ = try store.yearLoginStatus(CLIBinding(identity: owner, choice: .isolated, directory: root.appendingPathComponent("year-terminal"))) }
+        catch { return error.localizedDescription == Store.organizationChanged.localizedDescription }
+        return false
+    }
+    let restarted = Store(demo: true, fixtureFiles: routeFiles)
+    restarted.yearLogins = years(Date())
+    require(restarted.confirmedDesktop == nil && staysOff(restarted), "a restart does not bring the old organization back")
+    try restarted.recordDesktopOrganization(CLIIdentity(accountID: "someone-else", organizationID: "elsewhere", email: nil))
+    require(staysOff(restarted), "confirming another account in between does not either")
+    let record = try Data(contentsOf: desktop.desktopOrganizationsFile)
+    try CLIPrivateFile.write(Data("not json".utf8), to: desktop.desktopOrganizationsFile)
+    require(staysOff(restarted), "an unreadable record waits for the server")
+    try CLIPrivateFile.write(record, to: desktop.desktopOrganizationsFile)
+    // Back in the saved organization: the terminal is checked at once, even when the quota is refused.
     responseOrganization = owner.organizationID!
+    var rechecked: [Bool] = []
+    desktop.recheckTerminal = { rechecked.append(staysOff(desktop)) }
+    let answered = prepared
+    let quotaRefused = DesktopUsageOperations(context: answered.context, authorizeRoute: answered.authorizeRoute,
+        readAccess: answered.readAccess, get: { endpoint, access in
+            guard endpoint == .profile else { throw DesktopUsageHTTPFailure(status: 429, retryAfter: nil) }
+            return try await answered.get(endpoint, access)
+        })
+    _ = try? await desktop.refreshCurrentDesktopUsage(operations: quotaRefused)
+    require(rechecked == [false] && !staysOff(restarted), "returning to the saved organization lets the terminal start again")
+    _ = try? await desktop.refreshCurrentDesktopUsage(operations: quotaRefused)
+    require(rechecked.count == 1, "an unchanged organization needs no extra check")
+    desktop.yearLogins = .none
     revokeBeforeCommit = true
     do {
         _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)

@@ -183,14 +183,17 @@ struct DesktopUsageContext: Equatable {
             identity = CLIIdentity.profile(profile)
             plan = planName(profile["organization"] as? [String: Any]) ?? plan
         }
-        if name == selected, identity.isComplete, let saved, saved.identity.isComplete, !saved.identity.samePrincipal(as: identity),
+        let followed = name == selected && scope == .subscription
+        if identity.isComplete, let saved, saved.identity.isComplete, !saved.identity.samePrincipal(as: identity),
            saved.identity.accountID?.lowercased() == identity.accountID?.lowercased() {
             // Not a failed query: the desktop moved to another organization. The old quota stays as it is.
             try assertCurrent()
-            confirmedDesktop = (identity, before.loginRevision)
-            // Ask the keychain too: a status check still running may be about to report this login as fine.
-            if cliUsesYearLogin || (try? yearLogins.info(saved.identity)) != .some(nil),
+            if name == selected { confirmedDesktop = (identity, before.loginRevision) }
+            let recorded = Result { try recordDesktopOrganization(identity) }
+            // Ask the keychain, not the last status: a check still running may be about to report this login as fine.
+            if followed, mayUseYearLogin(saved.identity),
                let stuck = retireCLIRoute(Self.organizationChanged.localizedDescription) { throw SafetyError(stuck) }
+            try recorded.get()
             throw Self.organizationChanged
         }
         guard identity.isComplete,
@@ -206,6 +209,10 @@ struct DesktopUsageContext: Equatable {
             updateTerminalSignIn { $0.didVerifyDesktop(account: account, revision: before.loginRevision) }
             confirmedDesktop = (identity, before.loginRevision)
         }
+        let returned = desktopNamesAnotherOrganization(than: identity)
+        try recordDesktopOrganization(identity)
+        // Back in the saved organization. The terminal was stopped for it, so check it now, whatever the quota says.
+        if returned, followed, mayUseYearLogin(identity) { await recheckTerminal(); try assertCurrent() }
         lastRefreshDiagnostics?.desktopUsageStages.append("readingDesktopUsage")
         lastRefreshDiagnostics?.freshQuotaRequests += 1
         let sample = try SubscriptionUsageSample.read(await ops.get(.usage, access))

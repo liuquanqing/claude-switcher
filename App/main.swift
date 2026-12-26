@@ -212,6 +212,7 @@ final class Store: ObservableObject {
     @Published var showYearLoginSheet = false
     /// The account and organization the server last named for the desktop login on disk at that moment.
     var confirmedDesktop: (identity: CLIIdentity, revision: String)?
+    lazy var recheckTerminal: () async -> Void = { [weak self] in await self?.refreshAfterYearLoginChange() }
     @Published var cliShimNeedsUpgrade = false
     var verifiedRoute: CLIBinding?
     @Published var cliRecoveryChecking = false

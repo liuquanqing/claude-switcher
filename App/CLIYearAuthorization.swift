@@ -50,12 +50,40 @@ struct YearLoginNotice: Equatable {
 
     static let organizationChanged = SafetyError("桌面现在用的是这个账号的另一个组织。请在桌面切回原来的组织，再刷新额度。")
 
-    /// Same account, another organization, according to the server's latest answer. It stands until the
-    /// server says otherwise: the desktop renews its login by itself, and that alone proves nothing.
+    /// The organization the server last named for each account's desktop login. It is on disk because an
+    /// answer stands until the server gives another: a restart, a switch away and back, or the desktop
+    /// renewing its own login proves nothing. Account and organization IDs only, never a login.
+    var desktopOrganizationsFile: URL { protection.files.directory.appendingPathComponent("desktop-organizations.json") }
+
+    private func desktopOrganizations() throws -> [String: String] {
+        guard cliRoutingEnabled || usesFixtureFiles,
+              let data = try CLIPrivateFile.readDocument(desktopOrganizationsFile) else { return [:] }
+        guard let known = try CLIJSON.object(data) as? [String: String] else { throw SafetyError("组织记录无法读取。") }
+        return known
+    }
+
     func desktopNamesAnotherOrganization(than identity: CLIIdentity) -> Bool {
-        guard let confirmedDesktop else { return false }
-        return confirmedDesktop.identity.accountID?.lowercased() == identity.accountID?.lowercased()
-            && !confirmedDesktop.identity.samePrincipal(as: identity)
+        // An unreadable record waits for the server too. Its next answer writes a new one.
+        guard let known = try? desktopOrganizations() else { return true }
+        guard let account = identity.accountID?.lowercased(), let named = known[account] else { return false }
+        return named != identity.organizationID?.lowercased()
+    }
+
+    func recordDesktopOrganization(_ identity: CLIIdentity) throws {
+        guard cliRoutingEnabled || usesFixtureFiles, identity.isComplete,
+              let account = identity.accountID?.lowercased(), let organization = identity.organizationID?.lowercased() else { return }
+        let known = try? desktopOrganizations()
+        guard known?[account] != organization else { return }
+        var next = known ?? [:]
+        next[account] = organization
+        try FileManager.default.createDirectory(at: desktopOrganizationsFile.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try CLIPrivateFile.write(CLIJSON.encode(next), to: desktopOrganizationsFile)
+    }
+
+    /// An expired one-year login is out of use, like none at all. An unreadable keychain counts as one.
+    func mayUseYearLogin(_ identity: CLIIdentity) -> Bool {
+        do { return try yearLogins.info(identity)?.isUsable() == true } catch { return true }
     }
 
     /// A saved identity may name an organization the desktop has since left under the same account, and
@@ -121,7 +149,7 @@ struct YearLoginNotice: Equatable {
         } catch { yearLoginNotice = .init(identity: identity, text: error.localizedDescription) }
     }
 
-    private func refreshAfterYearLoginChange() async {
+    func refreshAfterYearLoginChange() async {
         // A read already in flight began before the change and would be the last word otherwise.
         for _ in 0..<40 where cliStatusRefreshing { try? await Task.sleep(nanoseconds: 250_000_000) }
         await refreshCLI()
