@@ -9,6 +9,8 @@ struct CLIStatusPresentation: Equatable, Sendable {
     var identity: CLIIdentity?
     var detail: String?
     var expectedEnd: Date?
+    /// Signed in with the one-year authorization kept in the keychain.
+    var usesYearLogin = false
     var checkedBinding: CLIBinding?
     var originalRoute: CLIRoute.Resolution?
     /// Where the official CLI reported nobody signed in.

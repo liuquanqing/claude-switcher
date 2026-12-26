@@ -23,12 +23,14 @@ import SwitcherCore
                 try CLIRoute.prepareIsolatedDirectory(candidate.directory, home: home,
                     sharing: CLIRoute.SharePreferencesRepository(file: cliSharingFile).load())
             }
-            let status = try await CLIStatusReader.read(home: home, configurationDirectory: candidate.directory, proxy: proxy)
+            let router = try yearLoginRouter(candidate)
+            let status = router == nil
+                ? try await CLIStatusReader.read(home: home, configurationDirectory: candidate.directory, proxy: proxy) : nil
             let latestProxy = try await CLITerminalLaunch.systemProxy()
             let document = AccountUsageQuery.document(for: candidate, home: home)
             let observed = CLIRoute.ObservedMetadata.read(from: document)
             guard case .identity(let saved) = observed, saved.samePrincipal(as: identity),
-                  CLIBindingPolicy.assess(status, binding: candidate, metadata: saved) == .matched,
+                  status.map({ CLIBindingPolicy.assess($0, binding: candidate, metadata: saved) == .matched }) ?? true,
                   try repo.load(identity) == candidate, latestProxy == proxy,
                   try protection.files.loadConfig() == gateConfig, !updating, busy == nil,
                   !cliRouteSuspendedForSwitch, protection.desktopScope == .subscription,
@@ -38,7 +40,7 @@ import SwitcherCore
             }
             if let account = identity.accountID { updateTerminalSignIn { $0.didVerifyTerminal(account: account) } }
             try await CLITerminalLaunch.open(binding: candidate, home: home, proxy: proxy, intent: .open,
-                                             authorizationInstructions: "")
+                                             authorizationInstructions: "", router: router)
         } catch { banner = error.localizedDescription }
     }
 
@@ -115,7 +117,8 @@ import SwitcherCore
             }
             let command = try CLITerminalLaunch.command(binding: binding,
                 executable: CLITerminalLaunch.executable(home: home), home: home, proxy: proxy,
-                selection: CLILaunchRoute.inheritanceEnvironment(binding: binding, home: home))
+                selection: CLILaunchRoute.inheritanceEnvironment(binding: binding, home: home),
+                router: yearLoginRouter(binding))
             NSPasteboard.general.clearContents()
             return NSPasteboard.general.setString(command, forType: .string)
         } catch { banner = error.localizedDescription; return false }

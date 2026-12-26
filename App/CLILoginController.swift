@@ -227,6 +227,7 @@ import SwitcherCore
             && (result.metadataOnly && (cliStandaloneVerified || cliStatus == .reported || cliStatus == .matched && result.profile == current)
                 || result.status == .reported && cliStatus == .matched && result.profile == current)
         cliObservedIdentity = result.identity
+        cliUsesYearLogin = result.usesYearLogin
         if preserveCompleted {
             cliProfile = result.profile; cliEmail = result.email
             cliConnection.refreshLocalRecord()
@@ -275,7 +276,7 @@ import SwitcherCore
 
     func invalidateCLIStatus() {
         verifiedRoute = nil
-        cliExpectedEnd = nil
+        cliExpectedEnd = nil; cliUsesYearLogin = false
         cliStatusGeneration += 1
         cliObservedIdentity = nil
         cliProfile = nil; cliEmail = nil; cliStatusDetail = nil

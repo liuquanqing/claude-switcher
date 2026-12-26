@@ -584,6 +584,51 @@ private extension CLIConnectionOperations {
         require(launchedFixture.status == 0 && launchedFixture.text == "fixture-ok",
                 "both launch modes use the checked proxy, keep loopback callbacks local, and ignore stale auth overrides")
     }
+    // The one-year login never reaches a script: the script only calls Switcher's own launcher.
+    let router = root.appendingPathComponent("router with ' quote")
+    try "#!/bin/sh\nprintf '%s|' \"$CLAUDE_SWITCHER_SELECTION\" \"$CLAUDE_CONFIG_DIR\" \"${CLAUDE_CODE_OAUTH_TOKEN-none}\" \"$@\"\n"
+        .write(to: router, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: router.path)
+    let routedScript = try CLITerminalLaunch.script(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy,
+        selection: ["CLAUDE_SWITCHER_SELECTION": "fixture-selection"], router: router)
+    try routedScript.write(to: launcher, atomically: true, encoding: .utf8)
+    let routedRun = try await BoundedCLICommand.run(home: quotedHome, executable: URL(fileURLWithPath: "/bin/zsh"),
+        arguments: [launcher.path], inherited: ["HOME": quotedHome.path, "CLAUDE_CODE_OAUTH_TOKEN": "fictional-stale"],
+        timeoutSeconds: 5, graceSeconds: 1)
+    require(routedRun.text == "fixture-selection|\(separate.directory.path)|none|--switcher-cli-route|\(fakeCLI.path)|",
+            "a one-year login opens through the checked launcher, pinned to its account, with no token in the script")
+    do {
+        _ = try CLITerminalLaunch.command(binding: separate, executable: fakeCLI, home: quotedHome, proxy: proxy, router: router)
+        preconditionFailure("the launcher must always be told which account it opens")
+    } catch CLITerminalFailure.statusUnconfirmed { checks += 1 }
+    let yearStore = Store(demo: true)
+    yearStore.cliShimInstalled = true
+    let yearIdentity = yearStore.active!.snapshot!.identity
+    let yearBinding = CLIBinding(identity: yearIdentity, choice: .isolated, directory: separate.directory)
+    require(try yearStore.yearLoginStatus(yearBinding) == nil && yearStore.yearLoginRouter(yearBinding) == nil,
+            "without a one-year login the regular sign-in is used as before")
+    func years(_ created: Date) -> CLIYearLogin.Store {
+        .init(info: { $0.samePrincipal(as: yearIdentity) ? .init(createdAt: created) : nil }, token: { _ in preconditionFailure("status never reads the token") },
+              save: { _, _, _ in }, remove: { _ in })
+    }
+    yearStore.yearLogins = years(Date())
+    let yearStatus = try yearStore.yearLoginStatus(yearBinding)
+    require(yearStatus?.status == .reported && yearStatus?.usesYearLogin == true && yearStatus?.checkedBinding == yearBinding
+            && yearStatus?.identity == yearIdentity, "a one-year login confirms the account without reading its token")
+    require(try yearStore.yearLoginRouter(yearBinding) == Bundle.main.executableURL, "its terminals open through the launcher")
+    require(try yearStore.yearLoginStatus(separate) == nil, "another account's one-year login is not this account's")
+    yearStore.yearLogins = years(Date().addingTimeInterval(-366 * 86400))
+    require(try yearStore.yearLoginStatus(yearBinding) == nil, "an expired one-year login falls back to the regular sign-in")
+    yearStore.yearLogins = .init(info: { _ in throw SafetyError("locked") }, token: { _ in nil }, save: { _, _, _ in }, remove: { _ in })
+    do { _ = try yearStore.yearLoginStatus(yearBinding); preconditionFailure("an unreadable keychain is not a missing login") }
+    catch { checks += 1 }
+    yearStore.cliStatus = .reported; yearStore.cliStatusCheckedAt = Date()
+    yearStore.cliExpectedEnd = Date().addingTimeInterval(9 * 86400); yearStore.cliUsesYearLogin = true
+    require(yearStore.followPrompt == .expiry, "a one-year login announces its end ten days ahead")
+    yearStore.cliExpectedEnd = Date().addingTimeInterval(300 * 86400)
+    require(yearStore.followPrompt == nil, "a fresh one-year login needs no reminder")
+    yearStore.invalidateCLIStatus()
+    require(!yearStore.cliUsesYearLogin, "an account change forgets how the previous one was signed in")
     try """
     #!/bin/sh
     [ "$CLAUDE_CONFIG_DIR" = "$EXPECTED_CLI_DIR" ] || exit 11

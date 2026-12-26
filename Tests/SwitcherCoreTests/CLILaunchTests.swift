@@ -61,6 +61,7 @@ final class CLILaunchTests: XCTestCase {
           if [ -n "${DELAY-}" ]; then sleep "$DELAY"; fi
           if [ -n "${MUTATE-}" ]; then /bin/sh "$HOME/mutate"; fi
           if [ -n "${FINISH-}" ]; then touch "$HOME/finished"; fi
+          if [ -n "${CLAUDE_CODE_OAUTH_TOKEN-}" ]; then cat "$cfg/status-year"; exit 0; fi
           cat "$cfg/status"
           exit "${RC-0}"
         fi
@@ -77,9 +78,12 @@ final class CLILaunchTests: XCTestCase {
             shell) /bin/sh -c 'claude child' ;;
             background) (claude child &) ;;
             hook|mcp) /usr/bin/env CLAUDECODE=1 claude child ;;
+            hidden) /usr/bin/env -u CLAUDE_CODE_OAUTH_TOKEN claude child ;;
+            explicit) CLAUDE_CONFIG_DIR="$HOME/elsewhere" claude child ;;
           esac
           exit 0
         fi
+        printf '%s' "${CLAUDE_CODE_OAUTH_TOKEN-none}" > "$HOME/seen-token"
         printf '%s|%s|%s\n' "${CLAUDE_CONFIG_DIR-native}" "${CLAUDE_SWITCHER_MANAGED-unmanaged}" "$*"
         """#
         try Data(script.utf8).write(to: real)
@@ -140,6 +144,87 @@ final class CLILaunchTests: XCTestCase {
         return Result(code: task.terminationStatus,
                       out: String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
                       err: String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+    }
+
+    private func yearStatus(_ binding: CLIBinding, _ extra: [String: Any] = [:]) throws {
+        var fields: [String: Any] = ["loggedIn": true, "authMethod": "oauth_token", "configDirectory": binding.directory.path]
+        fields.merge(extra, uniquingKeysWith: { _, value in value })
+        try CLIJSON.encode(fields).write(to: binding.directory.appendingPathComponent("status-year"))
+    }
+    private func year(_ binding: CLIBinding, organization: String? = nil, _ token: String) throws {
+        let name = "year-\(binding.identity.accountID!)-\(organization ?? binding.identity.organizationID!)"
+        try Data(token.utf8).write(to: home.appendingPathComponent(name))
+    }
+    private var seenToken: String? { try? String(contentsOf: home.appendingPathComponent("seen-token"), encoding: .utf8) }
+
+    func testYearLoginReachesOnlyTheLaunchedCLI() throws {
+        for binding in [a!, b!] {
+            try publish(binding)
+            try report(for: binding, extra: ["loggedIn": false, "authMethod": "none"])
+            try run(["hello"], ["RC": "1"]).denied()
+            XCTAssertNil(seenToken)
+            try year(binding, "year-private-" + binding.identity.accountID!)
+            try yearStatus(binding)
+            let result = try run(["hello"])
+            result.launched(binding.choice == .isolated ? binding.directory.path : "native")
+            XCTAssertEqual(seenToken, "year-private-" + binding.identity.accountID!)
+            XCTAssertFalse(result.out.contains("year-private"))
+            try fm.removeItem(at: home.appendingPathComponent("seen-token"))
+        }
+    }
+
+    func testYearLoginOfAnotherOrganizationIsNeverUsed() throws {
+        try publish(b)
+        try report(for: b, extra: ["loggedIn": false, "authMethod": "none"])
+        try year(b, organization: "org-other", "year-private")
+        try year(a, "year-private")
+        try yearStatus(b)
+        try run(["hello"], ["RC": "1"]).denied()
+        XCTAssertNil(seenToken)
+    }
+
+    func testYearLoginStopsWhenTheCLIDisagreesOrTheKeychainIsLocked() throws {
+        try publish(b)
+        try year(b, "year-private")
+        for extra in [["authMethod": "claude.ai"], ["authMethod": "api_key"], ["accountId": "A"], ["orgId": "org-A"],
+                      ["loggedIn": false], ["configDirectory": a.directory.path]] as [[String: Any]] {
+            try yearStatus(b, extra)
+            try run(["hello"]).denied()
+        }
+        try yearStatus(b)
+        // Text left by another account in this directory still blocks it.
+        let identity = b.directory.appendingPathComponent(".claude.json")
+        try CLIJSON.encode(["oauthAccount": ["accountUuid": "A", "organizationUuid": "org-A"]]).write(to: identity)
+        try run(["hello"]).denied()
+        try fm.removeItem(at: identity)
+        // A token from the user's own shell is still refused rather than replaced.
+        try run(["hello"], ["CLAUDE_CODE_OAUTH_TOKEN": "private-own"]).denied()
+        try year(b, "locked")
+        try run(["hello"]).denied()
+        XCTAssertNil(seenToken)
+        try year(b, "year-private")
+        try run(["hello"]).launched(b.directory.path)
+    }
+
+    func testYearLoginFollowsInheritedAccountAndLeavesExplicitDirectoriesAlone() throws {
+        try publish(b)
+        let next = try CLILaunchRoute.contents(binding: b, profile: "B", home: home, version: { "19.9903.1" })
+        try Data(next.utf8).write(to: home.appendingPathComponent("next"))
+        try publish(a)
+        for (binding, token) in [(a!, "year-private-A"), (b!, "year-private-B")] { try year(binding, token); try yearStatus(binding) }
+        for way in ["shell", "hidden"] {
+            try publish(a)
+            try run(["parent", way]).launched("native")
+            XCTAssertEqual(seenToken, "year-private-A", way)
+        }
+        // A command that names another directory must not take the parent's login with it.
+        try publish(a)
+        try run(["parent", "explicit"]).launched(home.appendingPathComponent("elsewhere").path)
+        XCTAssertEqual(seenToken, "none")
+        try publish(a)
+        try run(["hello"], ["CLAUDE_CONFIG_DIR": home.appendingPathComponent("elsewhere").path])
+            .launched(home.appendingPathComponent("elsewhere").path)
+        XCTAssertEqual(seenToken, "none")
     }
 
     func testStatusChecksSelectedDirectoryWithoutConsumingInputOrChangingArguments() throws {

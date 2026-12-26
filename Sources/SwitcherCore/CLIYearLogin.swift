@@ -1,0 +1,118 @@
+import Foundation
+import LocalAuthentication
+import Security
+
+/// The one-year login from the official `claude setup-token`, one per account and organization.
+/// The token stays in the login keychain and reaches only the environment of the `claude` being
+/// started. It is never written to a file, a log, a script or a command line.
+public enum CLIYearLogin {
+    public static let environmentKey = "CLAUDE_CODE_OAUTH_TOKEN"
+    static let service = "Claude Switcher One-Year Terminal Login"
+
+    /// Readable without decrypting the token.
+    public struct Info: Codable, Equatable, Sendable {
+        public let createdAt: Date
+        public let expiresAt: Date
+        public init(createdAt: Date) {
+            self.createdAt = createdAt
+            expiresAt = createdAt.addingTimeInterval(365 * 86400)
+        }
+        public func isUsable(now: Date = Date()) -> Bool { now < expiresAt }
+    }
+
+    static func isToken(_ value: String) -> Bool {
+        value.range(of: "^sk-ant-oat01-[A-Za-z0-9_-]{40,400}$", options: .regularExpression) != nil
+    }
+
+    /// Injected in tests. Shipped code always uses the login keychain.
+    public struct Store: Sendable {
+        public var info: @Sendable (CLIIdentity) throws -> Info?
+        public var token: @Sendable (CLIIdentity) throws -> String?
+        public var save: @Sendable (CLIIdentity, String, Info) throws -> Void
+        public var remove: @Sendable (CLIIdentity) throws -> Void
+        public init(info: @escaping @Sendable (CLIIdentity) throws -> Info?,
+                    token: @escaping @Sendable (CLIIdentity) throws -> String?,
+                    save: @escaping @Sendable (CLIIdentity, String, Info) throws -> Void,
+                    remove: @escaping @Sendable (CLIIdentity) throws -> Void) {
+            self.info = info; self.token = token; self.save = save; self.remove = remove
+        }
+
+        public static let none = Store(info: { _ in nil }, token: { _ in nil },
+            save: { _, _, _ in throw unavailable }, remove: { _ in throw unavailable })
+
+        public static let keychain = keychain(search: nil)
+
+        /// Tests pass a temporary keychain file; shipped code always uses the user's default one.
+        static func keychain(search: SecKeychain?) -> Store {
+            let scope = Keychain(file: search)
+            return Store(info: { identity in
+            try scope.read(identity, returning: kSecReturnAttributes).map { try record(in: $0) }
+        }, token: { identity in
+            guard let attributes = try scope.read(identity, returning: kSecReturnAttributes),
+                  try record(in: attributes).isUsable() else { return nil }
+            guard let data = try scope.read(identity, returning: kSecReturnData) as? Data,
+                  let token = String(data: data, encoding: .utf8), isToken(token) else { throw unavailable }
+            return token
+        }, save: { identity, token, info in
+            guard isToken(token) else { throw unavailable }
+            let values: [String: Any] = [kSecValueData as String: Data(token.utf8),
+                                         kSecAttrGeneric as String: try JSONEncoder().encode(info)]
+            let query = try scope.query(identity)
+            var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+            if status == errSecItemNotFound {
+                let item = try scope.newItem(identity).merging(values) { $1 }
+                status = SecItemAdd(item as CFDictionary, nil)
+            }
+            guard status == errSecSuccess else { throw unavailable }
+        }, remove: { identity in
+            let status = SecItemDelete(try scope.query(identity) as CFDictionary)
+            guard [errSecSuccess, errSecItemNotFound].contains(status) else { throw unavailable }
+        })
+        }
+    }
+
+    static let unavailable = SafetyError("钥匙串里的一年期授权暂时读写不了，请解锁钥匙串后重试。")
+
+    private struct Keychain: @unchecked Sendable {
+        let file: SecKeychain?
+
+        private func item(_ identity: CLIIdentity) throws -> [String: Any] {
+            [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+             kSecAttrAccount as String: try CLIBinding.key(identity)]
+        }
+
+        func query(_ identity: CLIIdentity) throws -> [String: Any] {
+            try item(identity).merging(file.map { [kSecMatchSearchList as String: [$0]] } ?? [:]) { $1 }
+        }
+
+        func newItem(_ identity: CLIIdentity) throws -> [String: Any] {
+            try item(identity).merging([kSecAttrLabel as String: service]) { $1 }
+                .merging(file.map { [kSecUseKeychain as String: $0] } ?? [:]) { $1 }
+        }
+
+        /// A launch and a background refresh must never raise a keychain prompt.
+        /// The no-interface flags below do not cover a locked keychain, which asks for its password.
+        func read(_ identity: CLIIdentity, returning kind: CFString) throws -> CFTypeRef? {
+            var state = SecKeychainStatus()
+            guard SecKeychainGetStatus(file, &state) == errSecSuccess, state & kSecUnlockStateStatus != 0 else { throw unavailable }
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            var query = try query(identity)
+            query[kind as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            query[kSecUseAuthenticationContext as String] = context
+            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecItemNotFound { return nil }
+            guard status == errSecSuccess, let result else { throw unavailable }
+            return result
+        }
+    }
+
+    private static func record(in attributes: CFTypeRef) throws -> Info {
+        guard let data = (attributes as? [String: Any])?[kSecAttrGeneric as String] as? Data,
+              let info = try? JSONDecoder().decode(Info.self, from: data) else { throw unavailable }
+        return info
+    }
+}

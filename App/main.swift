@@ -205,6 +205,11 @@ final class Store: ObservableObject {
     @Published var cliObservedIdentity: CLIIdentity?
     var cliStatusGeneration = 0
     @Published var cliExpectedEnd: Date?
+    @Published var cliUsesYearLogin = false
+    lazy var yearLogins: CLIYearLogin.Store = isDemo ? .none : .keychain
+    @Published var yearAuthorization: Task<Void, Never>?
+    @Published var yearLoginNotice: String?
+    @Published var showYearLoginSheet = false
     @Published var cliShimNeedsUpgrade = false
     var verifiedRoute: CLIBinding?
     @Published var cliRecoveryChecking = false

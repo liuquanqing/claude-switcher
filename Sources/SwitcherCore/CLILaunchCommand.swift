@@ -7,7 +7,7 @@ extension CLILaunchRoute {
     public static func runIfRequested() {
         guard CommandLine.arguments.dropFirst().first == "--switcher-cli-route" else { return }
         run(version: installedVersion, settings: URL(fileURLWithPath: "/Library/Application Support/ClaudeCode/managed-settings.json"),
-            proxy: CLILoopbackProxy.checked)
+            proxy: CLILoopbackProxy.checked, yearLogin: CLIYearLogin.Store.keychain.token)
     }
 
     private static func refuse(_ message: String) -> Never {
@@ -20,7 +20,8 @@ extension CLILaunchRoute {
     /// in the shipped binary can turn off Desktop inspection or shorten the deadline.
     @_spi(LaunchFixture)
     public static func run(version: () throws -> String, settings: URL?,
-                           proxy: () throws -> CLILoopbackProxy) -> Never {
+                           proxy: () throws -> CLILoopbackProxy,
+                           yearLogin: (CLIIdentity) throws -> String?) -> Never {
         let deadline = DispatchTime.now() + .seconds(5)
         // Bound the entire check, including unresponsive file reads. Never signal the official CLI.
         // Successful exec replaces this process and its timer. A late status cannot launch anything.
@@ -31,16 +32,23 @@ extension CLILaunchRoute {
         watchdog.activate()
         defer { watchdog.cancel() }
         do {
-            let env = ProcessInfo.processInfo.environment
+            var env = ProcessInfo.processInfo.environment
+            // The official CLI hides its login from the commands it runs. If one still arrives, it
+            // belongs to the parent's account only and is looked up again when it applies.
+            if let own = env[CLIYearLogin.environmentKey], let parent = try? Inheritance.read(env),
+               (try? yearLogin(parent.target.identity)) == own {
+                guard unsetenv(CLIYearLogin.environmentKey) == 0 else { throw invalid }
+                env.removeValue(forKey: CLIYearLogin.environmentKey)
+            }
             guard let rawHome = env["HOME"], rawHome.hasPrefix("/"), CommandLine.argc >= 3 else { throw invalid }
             let home = URL(fileURLWithPath: rawHome, isDirectory: true)
             let executable = CommandLine.arguments[2]
             let target = try check(home: home, executable: executable, environment: env, version: version,
-                                   settings: settings, proxy: proxy)
+                                   settings: settings, proxy: proxy, yearLogin: yearLogin)
             for key in [selectionKey, managedKey, "CLAUDE_SWITCHER_ROUTE"] {
                 guard unsetenv(key) == 0 else { throw invalid }
             }
-            if let (target, verifiedProxy) = target {
+            if let (target, verifiedProxy, token) = target {
                 guard try proxy() == verifiedProxy else {
                     throw SafetyError("系统代理已变化，请重试。")
                 }
@@ -56,6 +64,7 @@ extension CLILaunchRoute {
                 if let path = target.target.configuration {
                     guard setenv("CLAUDE_CONFIG_DIR", path, 1) == 0 else { throw invalid }
                 } else if unsetenv("CLAUDE_CONFIG_DIR") != 0 { throw invalid }
+                if let token { guard setenv(CLIYearLogin.environmentKey, token, 1) == 0 else { throw invalid } }
             }
             guard DispatchTime.now() < deadline else { refuse("核验超时，请稍后重试。") }
             execv(executable, CommandLine.unsafeArgv.advanced(by: 2))
@@ -69,7 +78,8 @@ extension CLILaunchRoute {
 
     private static func check(home: URL, executable: String, environment env: [String: String],
                               version: () throws -> String, settings: URL?,
-                              proxy: () throws -> CLILoopbackProxy) throws -> (Inheritance, CLILoopbackProxy)? {
+                              proxy: () throws -> CLILoopbackProxy,
+                              yearLogin: (CLIIdentity) throws -> String?) throws -> (Inheritance, CLILoopbackProxy, String?)? {
         let inherited = try Inheritance.read(env)
         let configured = env["CLAUDE_CONFIG_DIR"].flatMap { $0.isEmpty ? nil : $0 }
         let fromClaude = env["CLAUDECODE"] == "1" || env["CLAUDE_CODE_SESSION_ID"] != nil
@@ -114,30 +124,37 @@ extension CLILaunchRoute {
         var statusEnv = selectedProxy.cliEnvironment(env)
         statusEnv["CLAUDE_CONFIG_DIR"] = target.configuration
         let before = try target.configurationState(home: home, environment: statusEnv, settings: settings)
-        let status = try readStatus(executable: executable, environment: statusEnv)
+        // The keychain item is stored per account and organization, so it can only be this target's own.
+        let token = try yearLogin(target.identity)
+        let status = try readStatus(executable: executable, environment: statusEnv, token: token)
         try target.validate(home: home)
         let after = try target.configurationState(home: home, environment: statusEnv, settings: settings)
         guard before == after else { throw changed }
         if let saved = after.metadata?.email, let observed = status.identity.email,
            saved.caseInsensitiveCompare(observed) != .orderedSame { throw changed }
         let binding = CLIBinding(identity: target.identity, choice: target.choice, directory: target.directory)
-        guard CLIBindingPolicy.assess(status, binding: binding, metadata: after.metadata) == .matched else {
+        // With a one-year login the CLI names its source but no account. Anything it does name must agree.
+        let matches = token == nil ? CLIBindingPolicy.assess(status, binding: binding, metadata: after.metadata) == .matched
+            : [(status.identity.accountID, target.account), (status.identity.organizationID, target.organization)]
+                .allSatisfy { $0 == nil || $0?.lowercased() == $1.lowercased() }
+        guard matches else {
             throw SafetyError("终端登录、账号或组织不匹配，请在 Switcher 中检查原账号。")
         }
         if let route {
             try route.checkDesktop(home: home, version: version)
             guard try route.matches(file: file, home: home) else { throw changed }
         }
-        return (marker, selectedProxy)
+        return (marker, selectedProxy, token)
     }
 
-    private static func readStatus(executable: String, environment: [String: String]) throws -> CLIReportedStatus {
+    private static func readStatus(executable: String, environment: [String: String], token: String?) throws -> CLIReportedStatus {
         let task = Process(), pipe = Pipe()
         task.executableURL = URL(fileURLWithPath: executable)
         task.arguments = ["auth", "status"]
         var env = environment
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
         env["DISABLE_AUTOUPDATER"] = "1"
+        if let token { env[CLIYearLogin.environmentKey] = token }
         task.environment = env
         task.standardInput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
@@ -150,7 +167,8 @@ extension CLILaunchRoute {
         }
         task.waitUntilExit()
         guard task.terminationReason == .exit, task.terminationStatus == 0,
-              let report = try? CLIReportedStatus(data: data), report.loggedIn, report.authMethod == "claude.ai",
+              let report = try? CLIReportedStatus(data: data), report.loggedIn,
+              report.authMethod == (token == nil ? "claude.ai" : "oauth_token"),
               let exact = try CLIJSON.object(data)["configDirectory"] as? String,
               exact == (environment["CLAUDE_CONFIG_DIR"] ?? (environment["HOME"] ?? "") + "/.claude") else {
             throw SafetyError("终端登录或目录未确认，请在 Switcher 中检查。")

@@ -15,4 +15,10 @@ CLILaunchRoute.run(version: {
         return try CLILoopbackProxy.system(String(contentsOf: path, encoding: .utf8))
     }
     return try CLILoopbackProxy(host: "127.0.0.1", port: 9876)
+}, yearLogin: { identity in
+    // Stands in for the keychain: one file per account and organization in the temporary HOME.
+    let name = "year-\(identity.accountID ?? "")-\(identity.organizationID ?? "")"
+    guard let text = try? String(contentsOf: URL(fileURLWithPath: home).appendingPathComponent(name), encoding: .utf8) else { return nil }
+    if text == "locked" { throw SafetyError("钥匙串暂不可读") }
+    return text
 })

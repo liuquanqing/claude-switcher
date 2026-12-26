@@ -433,7 +433,7 @@ struct Header: View {
             let format = DateFormatter()
             format.locale = Locale(identifier: language == "en" ? "en_US" : "zh_CN")
             format.dateStyle = .medium
-            lines.append(appText(date <= Date() ? "cli.expiryPast" : "cli.expiryHint", language: language,
+            lines.append(appText(store.cliUsesYearLogin ? "yearLogin.valid" : date <= Date() ? "cli.expiryPast" : "cli.expiryHint", language: language,
                                  arguments: ["date": format.string(from: date)]))
         }
         if let path = terminalPath { lines.append(path) }
@@ -1271,6 +1271,7 @@ struct TerminalStrip: View {
                 let formatter = DateFormatter()
                 formatter.locale = Locale(identifier: language == "en" ? "en_US" : "zh_CN")
                 formatter.setLocalizedDateFormatFromTemplate("MMMd")
+                if store.cliUsesYearLogin { return t("yearLogin.expiryRow", arguments: ["date": formatter.string(from: date)]) }
                 return date < Date() ? t("cli.pastRow") :
                     t("cli.expiryRow", arguments: ["date": formatter.string(from: date)])
             }
@@ -1315,7 +1316,7 @@ struct TerminalStrip: View {
             case .mismatch: return t("cli.reSignIn")
             case .recheck: return t("cli.recheck")
             case .upgrade: return t("cli.updateAction")
-            case .expiry: return t("cli.openTerminal")
+            case .expiry: return t(store.cliUsesYearLogin ? "yearLogin.renew" : "cli.openTerminal")
             }
         case .waitingForLogin: return t("cli.rowDone")
         case .failed: return t(connection.failureTitle == "cli.routeNotVerified" ? "cli.recheckProxy" : "cli.retry")
@@ -2585,6 +2586,10 @@ struct Panel: View {
         .preferredColorScheme(.dark)
         .sheet(isPresented: $store.showCLISharingSheet) {
             CLISharingSheet(store: store)
+                .environment(\.appLanguage, language)
+        }
+        .sheet(isPresented: $store.showYearLoginSheet) {
+            CLIYearLoginSheet(store: store)
                 .environment(\.appLanguage, language)
         }
     }

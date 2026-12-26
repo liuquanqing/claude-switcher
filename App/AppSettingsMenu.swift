@@ -103,6 +103,14 @@ struct AppSettingsMenu: View {
                 Label(t("settings.cliSharing"), systemImage: "folder.badge.person.crop")
             }
             .help(t("settings.cliSharingHelp"))
+            if store.followsInPanel, protection.desktopScope == .subscription {
+                Button {
+                    store.showYearLoginSheet = true
+                } label: {
+                    Label(t("settings.yearLogin"), systemImage: "key")
+                }
+                .help(t("settings.yearLoginHelp"))
+            }
             Divider()
             Toggle(isOn: automaticProtectionBinding) {
                 Label(t("settings.automaticProtection"), systemImage: "checkmark.shield")

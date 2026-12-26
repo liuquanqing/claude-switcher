@@ -63,6 +63,10 @@ import SwitcherCore
         }
         let primary = CLIBinding(identity: identity, choice: route.choice, directory: route.directory)
         do {
+            if try routeBindings.permits(primary), var signedIn = try yearLoginStatus(primary) {
+                signedIn.originalRoute = route
+                return signedIn
+            }
             var result = try await CLIContinuity.inspect(primary: primary, repository: routeBindings,
                     mayRecover: !cliConnection.isBusy && cliConnection.phase != .waitingForLogin) { binding in
                 try await self.readReportedCLIStatus(configuration: config, directory: binding.directory,
@@ -186,6 +190,7 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
             await cliConnection.reSignInIsolated(for: .init(profile: current, identity: identity))
         case .upgrade: upgradeCLIRouteShim()
         case .login: await openTerminalFromHeader(allowSignIn: true)
+        case .expiry where cliUsesYearLogin: showYearLoginSheet = true
         case .expiry: await openTerminalFromHeader()
         }
     }

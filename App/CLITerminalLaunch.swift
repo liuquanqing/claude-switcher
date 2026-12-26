@@ -57,7 +57,7 @@ enum CLITerminalLaunch {
         return path
     }
     static func command(binding: CLIBinding, executable: URL, home: URL, proxy: UsageQueryProxy,
-                        selection: [String: String] = [:]) throws -> String {
+                        selection: [String: String] = [:], router: URL? = nil) throws -> String {
         try binding.validate(home: home)
         func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let unset = (authOverrides + ["CLAUDE_CONFIG_DIR"] + CLILoopbackProxy.removedCLIKeys).map { "-u " + $0 }.joined(separator: " ")
@@ -65,7 +65,10 @@ enum CLITerminalLaunch {
         let routing = proxy.cliEnvironment([:]).sorted { $0.key < $1.key }
             .map { $0.key + "=" + quote($0.value) + " " }.joined()
         let marker = selection.sorted { $0.key < $1.key }.map { quote($0.key + "=" + $0.value) + " " }.joined()
-        return "/usr/bin/env " + unset + " " + directory + routing + marker + quote(executable.path)
+        // The one-year login never enters a script. Switcher's own launcher adds it from the keychain.
+        guard router == nil || !selection.isEmpty else { throw CLITerminalFailure.statusUnconfirmed }
+        let launcher = router.map { quote($0.path) + " --switcher-cli-route " } ?? ""
+        return "/usr/bin/env " + unset + " " + directory + routing + marker + launcher + quote(executable.path)
     }
     /// The exact desktop login an automatic window was prepared for, inside the desktop's support folder.
     struct DesktopLoginPin {
@@ -105,10 +108,10 @@ enum CLITerminalLaunch {
                        intent: CLITerminalIntent = .open, authorizationInstructions: String = "",
                        attempt: CLILoginDiagnostics.AttemptFiles? = nil, english: Bool = false,
                        selfDeleteLauncher: Bool = false, desktopLogin: DesktopLoginPin? = nil,
-                       selection: [String: String] = [:]) throws -> String {
+                       selection: [String: String] = [:], router: URL? = nil) throws -> String {
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         let launch = try command(binding: binding, executable: executable, home: home, proxy: proxy,
-                                 selection: intent == .open ? selection : [:])
+                                 selection: intent == .open ? selection : [:], router: intent == .open ? router : nil)
         // The official sign-in runs by itself. Account matching is checked before opening an interactive session.
         var signInParts: [String] = []
         if intent == .signIn {
@@ -256,7 +259,8 @@ enum CLITerminalLaunch {
                                 intent: CLITerminalIntent, authorizationInstructions: String,
                                 sharing: CLIRoute.SharePreferences = .disabled,
                                 attempt: CLILoginDiagnostics.AttemptFiles? = nil,
-                                english: Bool = false, desktopLogin: DesktopLoginPin? = nil) async throws {
+                                english: Bool = false, desktopLogin: DesktopLoginPin? = nil,
+                                router: URL? = nil) async throws {
         try binding.validate(home: home)
         let executable = try executable(home: home)
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
@@ -272,7 +276,8 @@ enum CLITerminalLaunch {
         try script(binding: binding, executable: executable, home: home, proxy: proxy, intent: intent,
                    authorizationInstructions: authorizationInstructions,
                    attempt: attempt, english: english, selfDeleteLauncher: true, desktopLogin: desktopLogin,
-                   selection: intent == .open ? CLILaunchRoute.inheritanceEnvironment(binding: binding, home: home) : [:]).write(to: command, atomically: true, encoding: .utf8)
+                   selection: intent == .open ? CLILaunchRoute.inheritanceEnvironment(binding: binding, home: home) : [:],
+                   router: router).write(to: command, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: command.path)
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
@@ -291,6 +296,13 @@ enum CLITerminalLaunch {
 }
 
 @MainActor extension Store {
+    /// Set only while this account has a usable one-year login.
+    func yearLoginRouter(_ binding: CLIBinding) throws -> URL? {
+        guard try yearLoginStatus(binding) != nil else { return nil }
+        guard let router = Bundle.main.executableURL else { throw CLITerminalFailure.terminalUnavailable }
+        return router
+    }
+
     func checkedCLIProxy() async throws -> UsageQueryProxy {
         let proxy = try await CLITerminalLaunch.systemProxy()
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -321,12 +333,16 @@ enum CLITerminalLaunch {
         let config = try protection.files.loadConfig()
         let proxy = try await checkedCLIProxy()
         let sharingFile = protection.files.directory.appendingPathComponent("cli-sharing.json")
-        return CLIConnectionAccess(status: { binding in
+        return CLIConnectionAccess(status: { [weak self] binding in
             let repo = CLIBindingRepository(file: sharingFile.deletingLastPathComponent().appendingPathComponent("cli-bindings.json"), home: home)
             guard try repo.permits(binding) else { throw SafetyError("该终端目录已关联其他账号，请检查账号归属。") }
             let sharing = CLIRoute.SharePreferencesRepository(file: sharingFile).load()
             if binding.choice == .isolated {
                 try CLIRoute.prepareIsolatedDirectory(binding.directory, home: home, sharing: sharing)
+            }
+            if try self?.yearLoginStatus(binding) != nil {
+                recordObserved(binding.directory, binding.identity)
+                return .matched
             }
             let report = try await CLIStatusReader.read(home: home, configurationDirectory: binding.directory,
                                                         proxy: proxy, timeoutSeconds: 12)
@@ -375,7 +391,7 @@ enum CLITerminalLaunch {
                     authorizationInstructions: instructions,
                     sharing: sharing,
                     attempt: attempt,
-                    english: english, desktopLogin: pin)
+                    english: english, desktopLogin: pin, router: self.yearLoginRouter(binding))
                 // Re-verify the exact launched profile and identity after Terminal open returns so a
                 // stale async callback never attaches an old attempt to a newly switched profile.
                 guard self.current == launchedProfile, generation == self.cliStatusGeneration,

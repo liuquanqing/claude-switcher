@@ -10,6 +10,7 @@ enum BoundedCLICommand {
     /// Helpers this app spawned (status, renewal, usage). They are not user terminals.
     static func ownProcessIDs() -> Set<Int32> { ownLock.lock(); defer { ownLock.unlock() }; return own }
     private static func track(_ pid: Int32) { ownLock.lock(); own.insert(pid); ownLock.unlock() }
+    static func track(_ pid: Int32, _ running: Bool) { if running { track(pid) } else { untrack(pid) } }
     private static func untrack(_ pid: Int32) { ownLock.lock(); own.remove(pid); ownLock.unlock() }
     static func run(home: URL, executable: URL, arguments: [String], inherited: [String: String],
                                 timeoutSeconds: TimeInterval, graceSeconds: TimeInterval, combineStderr: Bool = true,
