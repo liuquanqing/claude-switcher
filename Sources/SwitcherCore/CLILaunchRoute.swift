@@ -173,7 +173,7 @@ public enum CLILaunchRoute {
         return version
     }
 
-    static func desktop(home: URL, profile: String, target: Target, version: () throws -> String) throws -> Desktop {
+    static func desktop(home: URL, profile: String, identity: CLIIdentity, version: () throws -> String) throws -> Desktop {
         let support = support(home)
         let mode = DesktopModeInspector.evidence(support: support)
         let marker = support.appendingPathComponent("Claude-Profiles/.current")
@@ -191,12 +191,12 @@ public enum CLILaunchRoute {
               String(data: name, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == profile,
               let data = try CLIPrivateFile.readDocument(config), let object = try? CLIJSON.object(data),
               let account = object["lastKnownAccountUuid"] as? String,
-              CLIReportedStatus.sameAccountRecord(target.identity, .init(accountID: account, organizationID: nil, email: nil)) == true,
+              CLIReportedStatus.sameAccountRecord(identity, .init(accountID: account, organizationID: nil, email: nil)) == true,
               let localLogin = object["oauth:tokenCacheV2"] as? String,
               !localLogin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw desktopError }
         // The organization comes from the App's verified principal. Reject conflicting local hints.
         for key in ["lastKnownOrganizationUuid", "lastKnownOrgUuid"] where object[key] != nil {
-            guard target.identity.samePrincipal(as: .init(accountID: account, organizationID: object[key] as? String,
+            guard identity.samePrincipal(as: .init(accountID: account, organizationID: object[key] as? String,
                                                           email: nil)) else { throw desktopError }
         }
         return Desktop(profile: profile, version: observedVersion, loginRevision: digest(Data(localLogin.utf8)), modeRevision: modeSignature)
@@ -208,15 +208,13 @@ public enum CLILaunchRoute {
          URL(fileURLWithPath: "/usr/local/bin/claude")]
     }
 
-    /// The same desktop check a launch makes, including an organization changed under the same account.
+    /// The same desktop check a launch makes, whatever folder the account uses, including an organization changed under the same account.
     public static func confirmDesktop(_ identity: CLIIdentity, profile: String, home: URL) throws {
         try confirmDesktop(identity, profile: profile, home: home, version: installedVersion)
     }
 
     static func confirmDesktop(_ identity: CLIIdentity, profile: String, home: URL, version: () throws -> String) throws {
-        let directory = try CLIBinding.directory(for: .isolated, identity: identity, home: home)
-        let target = try Target(CLIBinding(identity: identity, choice: .isolated, directory: directory), home: home)
-        _ = try desktop(home: home, profile: profile, target: target, version: version)
+        _ = try desktop(home: home, profile: profile, identity: identity, version: version)
     }
 
     public static func contents(binding: CLIBinding, profile: String, home: URL) throws -> String {
@@ -225,7 +223,7 @@ public enum CLILaunchRoute {
 
     static func contents(binding: CLIBinding, profile: String, home: URL, version: () throws -> String) throws -> String {
         let target = try Target(binding, home: home)
-        let observed = try desktop(home: home, profile: profile, target: target, version: version)
+        let observed = try desktop(home: home, profile: profile, identity: target.identity, version: version)
         return try Selection(schema: 3, generation: UUID(), scope: .subscription, target: target, desktop: observed,
                              modeRevision: observed.modeRevision).published(home: home)
     }

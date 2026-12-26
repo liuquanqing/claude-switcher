@@ -67,6 +67,11 @@ import SwitcherCore
                 signedIn.originalRoute = route
                 return signedIn
             }
+        } catch {
+            // Only an account with a one-year login gets here. It says what to do, such as unlocking the keychain.
+            return CLIStatusPresentation(detail: error.localizedDescription)
+        }
+        do {
             var result = try await CLIContinuity.inspect(primary: primary, repository: routeBindings,
                     mayRecover: !cliConnection.isBusy && cliConnection.phase != .waitingForLogin) { binding in
                 try await self.readReportedCLIStatus(configuration: config, directory: binding.directory,

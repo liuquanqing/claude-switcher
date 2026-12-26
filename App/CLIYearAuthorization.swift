@@ -59,9 +59,9 @@ struct YearLoginNotice: Equatable {
                 let token = try await obtain()
                 try Task.checkCancellation()
                 try yearLogins.save(identity, token, .init(createdAt: Date()))
-                yearLoginNotice = .init(identity: identity, name: name, text: cliShimInstalled
+                yearLoginNotice = .init(identity: identity, name: name, text: cliShimInstalled && !cliShimNeedsUpgrade
                     ? "授权完成。新开的 claude 会自动使用。"
-                    : "授权完成。从 Switcher 打开的终端会自动使用。要让直接输入的 claude 也用上，请在设置里启用终端跟随。")
+                    : "授权完成。从 Switcher 打开的终端会自动使用。要让直接输入的 claude 也用上，请在设置里启用或更新终端跟随。")
                 Task { await refreshAfterYearLoginChange() }
             } catch is CancellationError {
             } catch {
@@ -105,6 +105,8 @@ struct YearLoginNotice: Equatable {
         case .identity(let saved) where saved.samePrincipal(as: binding.identity): break
         case .identity, .unreadable: return nil
         }
+        // A launch would be refused right now, so this must not look signed in.
+        try yearLogins.requireUnlocked()
         var result = CLIStatusPresentation()
         result.status = .reported
         result.identity = binding.identity

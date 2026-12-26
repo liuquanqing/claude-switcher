@@ -190,7 +190,7 @@ private extension CLILaunchRoute.Selection {
 
     func checkDesktop(home: URL, version: () throws -> String) throws {
         guard scope == .subscription, let desktop, let target, modeRevision == desktop.modeRevision,
-              try CLILaunchRoute.desktop(home: home, profile: desktop.profile, target: target, version: version) == desktop
+              try CLILaunchRoute.desktop(home: home, profile: desktop.profile, identity: target.identity, version: version) == desktop
         else { throw CLILaunchRoute.desktopError }
     }
 }

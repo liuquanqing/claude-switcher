@@ -188,8 +188,14 @@ final class CLILaunchTests: XCTestCase {
     }
 
     func testYearAuthorizationNeedsTheDesktopsCurrentOrganization() throws {
+        func confirm(_ identity: CLIIdentity, _ profile: String = "B") throws {
+            try CLILaunchRoute.confirmDesktop(identity, profile: profile, home: home) { "19.9903.1" }
+        }
+        // An account that only ever used the default folder has no folder of its own yet.
+        try publish(a)
+        XCTAssertFalse(fm.fileExists(atPath: try CLIBinding.directory(for: .isolated, identity: a.identity, home: home).path))
+        try confirm(a.identity, "A")
         try publish(b)
-        func confirm(_ identity: CLIIdentity) throws { try CLILaunchRoute.confirmDesktop(identity, profile: "B", home: home) { "19.9903.1" } }
         try confirm(b.identity)
         XCTAssertThrowsError(try confirm(a.identity))
         var desktop = try CLIJSON.object(Data(contentsOf: config))

@@ -622,6 +622,14 @@ private extension CLIConnectionOperations {
     yearStore.yearLogins = .init(info: { _ in throw SafetyError("locked") }, token: { _ in nil }, save: { _, _, _ in }, remove: { _ in })
     do { _ = try yearStore.yearLoginStatus(yearBinding); preconditionFailure("an unreadable keychain is not a missing login") }
     catch { checks += 1 }
+    var locked = years(Date())
+    locked.requireUnlocked = { throw SafetyError("locked") }
+    yearStore.yearLogins = locked
+    do { _ = try yearStore.yearLoginStatus(yearBinding); preconditionFailure("a locked keychain must not look signed in") }
+    catch { checks += 1 }
+    locked = .init(info: { _ in nil }, token: { _ in nil }, save: { _, _, _ in }, remove: { _ in }, requireUnlocked: { throw SafetyError("locked") })
+    yearStore.yearLogins = locked
+    require(try yearStore.yearLoginStatus(yearBinding) == nil, "without a one-year login a locked keychain changes nothing")
     yearStore.cliStatus = .reported; yearStore.cliStatusCheckedAt = Date()
     yearStore.cliExpectedEnd = Date().addingTimeInterval(9 * 86400); yearStore.cliUsesYearLogin = true
     require(yearStore.followPrompt == .expiry, "a one-year login announces its end ten days ahead")
@@ -679,7 +687,7 @@ private extension CLIConnectionOperations {
     authorizing.cliStatusRefreshing = true
     approve = true
     await settle()
-    require(authorizing.yearLoginNotice?.text.contains("启用终端跟随") == true,
+    require(authorizing.yearLoginNotice?.text.contains("启用或更新终端跟随") == true,
             "without terminal following the result does not promise that a typed claude uses it")
     require(memory.saved == [key(started): "fictional-token"] && authorizing.yearLoginNotice?.identity == started,
             "the token and its message stay with the account that started, not the one now in the desktop")
@@ -718,6 +726,7 @@ private extension CLIConnectionOperations {
     authorizing.current = "Moved On"
     require(authorizing.yearAuthorization?.name == startedProfile, "an account without an email keeps its own name while waiting")
     authorizing.cliShimInstalled = true
+    authorizing.cliShimNeedsUpgrade = false
     approve = true
     await settle()
     require(authorizing.yearLoginNotice?.name == startedProfile && authorizing.yearLoginNotice?.text == "授权完成。新开的 claude 会自动使用。",

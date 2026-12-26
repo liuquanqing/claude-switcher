@@ -29,12 +29,17 @@ public enum CLIYearLogin {
         public var info: @Sendable (CLIIdentity) throws -> Info?
         public var token: @Sendable (CLIIdentity) throws -> String?
         public var save: @Sendable (CLIIdentity, String, Info) throws -> Void
+        /// Throws when there was nothing to remove, so the user is never told that something is gone.
         public var remove: @Sendable (CLIIdentity) throws -> Void
+        /// What `info` reports can only be used while this passes.
+        public var requireUnlocked: @Sendable () throws -> Void
         public init(info: @escaping @Sendable (CLIIdentity) throws -> Info?,
                     token: @escaping @Sendable (CLIIdentity) throws -> String?,
                     save: @escaping @Sendable (CLIIdentity, String, Info) throws -> Void,
-                    remove: @escaping @Sendable (CLIIdentity) throws -> Void) {
+                    remove: @escaping @Sendable (CLIIdentity) throws -> Void,
+                    requireUnlocked: @escaping @Sendable () throws -> Void = {}) {
             self.info = info; self.token = token; self.save = save; self.remove = remove
+            self.requireUnlocked = requireUnlocked
         }
 
         public static let none = Store(info: { _ in nil }, token: { _ in nil },
@@ -66,11 +71,13 @@ public enum CLIYearLogin {
             guard status == errSecSuccess else { throw unavailable }
         }, remove: { identity in
             let status = SecItemDelete(try scope.query(identity) as CFDictionary)
-            guard [errSecSuccess, errSecItemNotFound].contains(status) else { throw unavailable }
-        })
+            guard status != errSecItemNotFound else { throw missing }
+            guard status == errSecSuccess else { throw unavailable }
+        }, requireUnlocked: { try scope.requireUnlocked() })
         }
     }
 
+    static let missing = SafetyError("没有找到要移除的授权，请重新打开这个窗口核对。")
     static let unavailable = SafetyError("钥匙串里的一年期授权暂时读写不了，请解锁钥匙串后重试。")
 
     /// Every operation, including the lock check, names the same single keychain. Searching the whole
@@ -98,14 +105,16 @@ public enum CLIYearLogin {
             try item(identity).merging([kSecAttrLabel as String: service, kSecUseKeychain as String: try target()]) { $1 }
         }
 
+        func requireUnlocked() throws {
+            var state = SecKeychainStatus()
+            guard SecKeychainGetStatus(try target(), &state) == errSecSuccess, state & kSecUnlockStateStatus != 0 else { throw unavailable }
+        }
+
         /// A launch and a background refresh must never raise a keychain prompt.
         /// The no-interface flags below do not cover a locked keychain, which asks for its password.
         /// Attributes stay readable while it is locked, so an account without a one-year login never depends on it.
         func read(_ identity: CLIIdentity, returning kind: CFString) throws -> CFTypeRef? {
-            if kind == kSecReturnData {
-                var state = SecKeychainStatus()
-                guard SecKeychainGetStatus(try target(), &state) == errSecSuccess, state & kSecUnlockStateStatus != 0 else { throw unavailable }
-            }
+            if kind == kSecReturnData { try requireUnlocked() }
             let context = LAContext()
             context.interactionNotAllowed = true
             var query = try query(identity)
