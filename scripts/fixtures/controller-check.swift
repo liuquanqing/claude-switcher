@@ -402,10 +402,11 @@ actor FixtureGuardWorker: GuardWorking {
     try enrollFiles.save(receipt, to: enrollFiles.receiptURL)
   }
   try enrollReceipt()
-  var enrollCountry = "SG"
+  var enrollCountry: String? = "SG", enrollChallenge = false, enrollHold = false
   let enrollController = ProtectionController(testFiles: enrollFiles, worker: FixtureGuardWorker(files: enrollFiles),
                                             preferences: enrollPreferences, runningDesktop: { enrollRecord() }, observeNetwork: { _ in
-    NetworkObservation(proxyConnected: true, tunOnline: true, country: enrollCountry)
+    while enrollHold { try? await Task.sleep(nanoseconds: 10_000_000) }
+    return NetworkObservation(proxyConnected: true, tunOnline: true, country: enrollCountry, cloudflareChallenge: enrollChallenge)
   })
   var enrollBlocked = false
   enrollController.automaticProtectionBlocked = { enrollBlocked }
@@ -418,6 +419,7 @@ actor FixtureGuardWorker: GuardWorking {
     }
   }
   require(enrollController.protectsDesktopAutomatically, "automatic protection starts on")
+  try enrollReceipt()
   await enrollController.enable()
   require(enrollFiles.loadManagedDesktop() == enrollRecord(), "turning the guard on enrolls the desktop without a further wait")
   try enrollReceipt()
@@ -439,33 +441,47 @@ actor FixtureGuardWorker: GuardWorking {
   enrollCountry = "SG"; try enrollReceipt()
   try await settleAutomatic(true, "the guard's next pass enrolls the desktop")
   let proofReceipt = enrollFiles.loadReceipt()!, proofAt = proofReceipt.fullVerifiedAt!
-  func proof(_ age: TimeInterval) -> ProtectionController.AutomaticProof {
-    ProtectionController.automaticProof(receipt: proofReceipt, launchedAt: enrollLaunchedAt, report: nil, config: enrollConfig,
-                                        now: proofAt.addingTimeInterval(age))
+  func proof(_ age: TimeInterval, started: TimeInterval = -60, unconfirmed: TimeInterval? = nil) -> ProtectionController.AutomaticProof {
+    ProtectionController.automaticProof(receipt: proofReceipt, launchedAt: enrollLaunchedAt, controllerStartedAt: proofAt.addingTimeInterval(started),
+                                        unconfirmedAt: unconfirmed.map { proofAt.addingTimeInterval($0) }, now: proofAt.addingTimeInterval(age))
   }
   require(proof(9) == .confirmed && proof(11) == .awaitingCheck && proof(-1) == .awaitingCheck,
           "a pass from an earlier guard tick waits for the next check")
-  func proof(target: String, seen: NetworkObservation, after: TimeInterval = 1) -> ProtectionController.AutomaticProof {
-    let draft = SafetyConfig(enabled: true, expectedCountry: target, proxyMode: .shadowrocket)
-    let report = ManualNetworkCheck(checkedAt: proofAt.addingTimeInterval(after), targetCountry: target, observation: seen,
-                                    decision: SafetyPolicy.evaluate(draft, seen), validationMessage: nil, proxyMode: .shadowrocket)
-    return ProtectionController.automaticProof(receipt: proofReceipt, launchedAt: enrollLaunchedAt, report: report,
-                                               config: enrollConfig, now: proofAt.addingTimeInterval(2))
+  require(proof(2, started: 1) == .awaitingCheck, "a pass from before Switcher started waits for the next check")
+  require(proof(2, unconfirmed: 1) == .refused && proof(2, unconfirmed: -1) == .confirmed,
+          "only a check newer than the guard's pass outweighs it")
+
+  // What a check saw must survive everything that can replace the report on screen.
+  func staysOff(_ message: String) async throws {
+    enrollController.setProtectsDesktopAutomatically(true)
+    try await settleAutomatic(false, message)
+    enrollCountry = "SG"; enrollChallenge = false; enrollController.country = "SG"; try enrollReceipt()
+    try await settleAutomatic(true, "a later guard pass ends the refusal: " + message)
+    enrollController.setProtectsDesktopAutomatically(false)
   }
-  let inJapan = NetworkObservation(proxyConnected: true, tunOnline: true, country: "JP")
-  let inSingapore = NetworkObservation(proxyConnected: true, tunOnline: true, country: "SG")
-  let unfinished = NetworkObservation(proxyConnected: true, tunOnline: true, country: nil, cloudflareChallenge: true)
-  require(proof(target: "JP", seen: inJapan) == .refused, "a pass against an unsaved country is judged by the saved one")
-  require(proof(target: "SG", seen: unfinished) == .refused, "an unfinished human check does not confirm the country")
-  require(proof(target: "SG", seen: inSingapore) == .confirmed && proof(target: "JP", seen: inSingapore) == .confirmed,
-          "seeing the saved country keeps the guard's pass usable")
-  let guardFailure = ManualNetworkCheck(checkedAt: proofAt.addingTimeInterval(1), targetCountry: "SG", observation: nil,
-                                        decision: SafetyDecision(.countryUnknown), validationMessage: nil, proxyMode: .shadowrocket)
-  require(ProtectionController.automaticProof(receipt: proofReceipt, launchedAt: enrollLaunchedAt, report: guardFailure,
-                                              config: enrollConfig, now: proofAt.addingTimeInterval(2)) == .refused,
-          "a newer failure without details still counts")
-  require(proof(target: "JP", seen: inJapan, after: -1) == .confirmed, "a check older than the guard's pass does not count")
-  try enrollReceipt(verified: enrollLaunchedAt.addingTimeInterval(-1))
+  enrollController.setProtectsDesktopAutomatically(false)
+  try enrollReceipt(); enrollCountry = "JP"; enrollController.country = "JP"; await enrollController.checkNow()
+  require(enrollController.lastCheckReport?.passed == true, "the draft check passes against its own country")
+  try await staysOff("a pass against an unsaved country is judged by the saved one")
+  try enrollReceipt(); enrollCountry = nil; enrollChallenge = true; await enrollController.checkNow()
+  require(enrollController.lastCheckReport?.passed == true, "an unfinished human check counts as allowed on screen")
+  try await staysOff("an unfinished human check does not confirm the country")
+  try enrollReceipt(); enrollCountry = "JP"; await enrollController.checkNow()
+  enrollController.country = "ZZ"; await enrollController.checkNow()
+  require(enrollController.lastCheckReport?.observation == nil, "the input error replaced the report on screen")
+  try await staysOff("an input error does not erase what the previous check saw")
+  try enrollReceipt(SafetyDecision(.countryUnknown, expected: "SG"))
+  try await settleAutomatic(false, "the guard cannot tell the country yet")
+  enrollCountry = "JP"; enrollHold = true
+  let heldCheck = Task { await enrollController.checkNow(origin: .automatic) }
+  try await waitUntil("the automatic check is running") { enrollController.checking }
+  try enrollReceipt()
+  try await waitUntil("the guard's pass reached the screen first") { enrollController.refreshStatus(); return enrollController.lastCheckReport?.origin == .guardReceipt }
+  enrollHold = false; await heldCheck.value
+  require(enrollController.lastCheckReport?.origin == .guardReceipt, "the overtaken result is not shown")
+  try await staysOff("a result too late for the screen still counts")
+  enrollController.setProtectsDesktopAutomatically(true)
+  try enrollReceipt(); enrollLaunchedAt = Date()
   try await waitUntil("the first check is due again") { enrollController.refreshStatus(); return enrollController.automaticProtectionPending }
   try await Task.sleep(nanoseconds: 100_000_000)
   enrollCountry = "JP"; await enrollController.checkNow()
@@ -485,6 +501,14 @@ actor FixtureGuardWorker: GuardWorking {
           "the preference survives a restart")
   enrollController.setProtectsDesktopAutomatically(true)
   try await settleAutomatic(true, "turning it back on enrolls the desktop again")
+  let enrolledFile = try FileManager.default.attributesOfItem(atPath: enrollFiles.managedDesktopURL.path)[.systemFileNumber] as? Int
+  for _ in 0..<8 { enrollController.refreshStatus(); try await Task.sleep(nanoseconds: 25_000_000) }
+  require(try FileManager.default.attributesOfItem(atPath: enrollFiles.managedDesktopURL.path)[.systemFileNumber] as? Int == enrolledFile,
+          "an enrolled desktop is not written again")
+  enrollController.setProtectsDesktopAutomatically(false)
+  for _ in 0..<8 { enrollController.refreshStatus(); try await Task.sleep(nanoseconds: 25_000_000) }
+  require(enrollFiles.loadManagedDesktop() == enrollRecord(), "turning the preference off keeps a protected desktop protected")
+  enrollController.setProtectsDesktopAutomatically(true)
   enrollPreferences.set(false, forKey: "protectsDesktopAutomatically"); try enrollReceipt()
   try await settleAutomatic(false, "a preference turned off in another running copy is respected")
   require(!enrollController.protectsDesktopAutomatically, "the switch shows what the other copy saved")

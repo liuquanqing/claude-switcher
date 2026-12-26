@@ -62,6 +62,9 @@ final class ProtectionController: ObservableObject {
     /// The desktop may be about to quit or start, for example during an account switch.
     var automaticProtectionBlocked: () -> Bool = { false }
     private static let automaticProtectionKey = "protectsDesktopAutomatically"
+    private let startedAt = Date()
+    /// When a check made here last failed to confirm the saved country.
+    private var networkUnconfirmedAt: Date?
     private let preferences: UserDefaults
     private let runningDesktop: @MainActor () throws -> ManagedDesktopSession
     @Published private(set) var apiConfiguration: APIConfigurationStatus = .unconfirmed
@@ -277,18 +280,20 @@ final class ProtectionController: ObservableObject {
 
     /// A receipt stays valid for longer than one guard tick, but enrolling on an old pass could put a
     /// desktop under a guard that is about to find the wrong country and quit it.
-    static func automaticProof(receipt: GuardReceipt, launchedAt: Date, report: ManualNetworkCheck?,
-                               config: SafetyConfig, now: Date = Date()) -> AutomaticProof {
+    static func automaticProof(receipt: GuardReceipt, launchedAt: Date, controllerStartedAt: Date = .distantPast,
+                               unconfirmedAt: Date?, now: Date = Date()) -> AutomaticProof {
         let verifiedAt = receipt.fullVerifiedAt ?? receipt.checkedAt
-        if let report, report.checkedAt > verifiedAt {
-            if !report.passed, report.targetCountry == config.expectedCountry,
-               report.proxyMode == config.proxyMode { return .refused }
-            // A check of unsaved inputs passes against its own target, and an unfinished human check
-            // counts as allowed. Judge what was seen by the saved settings: only the wanted country will do.
-            if let seen = report.observation, SafetyPolicy.evaluate(config, seen).reason != .allowed { return .refused }
-        }
+        if let unconfirmedAt, unconfirmedAt >= verifiedAt { return .refused }
         let age = now.timeIntervalSince(verifiedAt)
-        return verifiedAt > launchedAt && age >= 0 && age <= 10 ? .confirmed : .awaitingCheck
+        // Checks made before Switcher last quit are forgotten, so a pass from that time does not count either.
+        return verifiedAt > max(launchedAt, controllerStartedAt) && age >= 0 && age <= 10 ? .confirmed : .awaitingCheck
+    }
+
+    /// Kept apart from the report on screen, which another check, an input error or a guard receipt can
+    /// replace. Whatever the form was asking, only seeing the saved country leaves a guard pass usable.
+    private func noteObservation(_ seen: NetworkObservation) {
+        guard let saved = try? files.loadConfig(), saved.enabled, SafetyPolicy.evaluate(saved, seen).reason != .allowed else { return }
+        networkUnconfirmedAt = Date()
     }
 
     /// Enrolls a desktop opened outside Switcher. Anything uncertain is left to the Protect This
@@ -298,10 +303,11 @@ final class ProtectionController: ObservableObject {
         guard !demo, protectsDesktopAutomatically, !desktopManaged, !working || afterOperation, !checking, enabled, guardOnline,
               desktopScope == .subscription, lastDecision.allowed, !automaticProtectionBlocked(),
               Self.canProtectDesktop(receipt: receipt, config: config),
-              let record = try? runningDesktop() else { return false }
+              let record = try? runningDesktop(), files.loadManagedDesktop() != record else { return false }
         let evidence = DesktopModeInspector.evidence(support: files.directory.deletingLastPathComponent())
         guard record.startedInSubscriptionMode(evidence), files.guardKeepsRecord(for: evidence) else { return false }
-        switch Self.automaticProof(receipt: receipt, launchedAt: record.launchedAt, report: lastCheckReport, config: config) {
+        switch Self.automaticProof(receipt: receipt, launchedAt: record.launchedAt, controllerStartedAt: startedAt,
+                                    unconfirmedAt: networkUnconfirmedAt) {
         case .refused: return false
         case .awaitingCheck: return true
         case .confirmed: break
@@ -371,6 +377,7 @@ final class ProtectionController: ObservableObject {
     }
     private func refreshStatusAsync(afterOperation: Bool = false) async {
         guard !demo, !working || afterOperation else { return }
+        readAutomaticPreference()
         startDirectoryWatcher()
         watchedFilesStamp = protectionFilesStamp()
         let saved = try? files.loadConfig()
@@ -407,7 +414,6 @@ final class ProtectionController: ObservableObject {
         if effective.allowed || effective.reason == .disabled { lastOperationRefused = false }
         status = (lastDecision.allowed || guardInRuntimeGrace) ? "网络门禁已就绪 · 目标 \(config.expectedCountry)" : lastDecision.message
         syncDiagnosticFromFreshReceipt(receipt, decision: effective, config: config)
-        readAutomaticPreference()
         pending = protectDesktopAutomatically(config: config, receipt: receipt, afterOperation: afterOperation)
         if pending { desktopScopeDetail = "正在等待网络检查，通过后自动保护；也可以现在点“保护此桌面”。" }
     }
@@ -574,6 +580,7 @@ final class ProtectionController: ObservableObject {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
         let observation = demo ? demoNetwork : await observeNetwork(config.proxyMode, config.expectedCountry)
+        if !demo { noteObservation(observation) }
         if origin == .automatic, reportRevision != startingRevision || hasEditedSettings { return }
         let decision = SafetyPolicy.evaluate(config, observation)
         let route = observation.routesDisagree ? "各域名国家不一致" : (observation.country ?? "未知")
@@ -637,6 +644,7 @@ final class ProtectionController: ObservableObject {
         // route hits a transient timeout/proxy 503; all three routes must still confirm target to pass.
         let network = await (observe.map { custom in { mode, _ in await custom(mode) } } ?? observeNetwork)(config.proxyMode, config.expectedCountry)
         checkedNetwork = network
+        if observe == nil { noteObservation(network) }
         guard (try? files.loadConfig()) == config else { applySaved(nil); return finish(SafetyDecision(.invalidConfig)) }
         refreshScope()
         let registered = await worker.registered(), receipt = files.loadReceipt()
