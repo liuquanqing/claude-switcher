@@ -254,6 +254,14 @@ private enum CLIRouteLog {
         return publishInvalidRoute("桌面账号正在切换，CLI 路由暂时挂起。", state: .suspended)
     }
 
+    /// A launch reads the file, not this app's memory, and may happen after the app has quit. So the file
+    /// changes right away. Returns why, if a stale route may still be there.
+    func retireCLIRoute(_ reason: String) -> String? {
+        invalidateCLIStatus()
+        guard cliRoutingEnabled || usesFixtureFiles else { return nil }
+        return publishInvalidRoute(reason) ? nil : cliRouteError
+    }
+
     func resumeCLIRouteAfterSwitch() {
         cliRouteSuspendedForSwitch = false
     }

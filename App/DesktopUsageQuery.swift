@@ -188,7 +188,9 @@ struct DesktopUsageContext: Equatable {
             // Not a failed query: the desktop moved to another organization. The old quota stays as it is.
             try assertCurrent()
             confirmedDesktop = (identity, before.loginRevision)
-            if cliUsesYearLogin { invalidateCLIStatus() }
+            // Ask the keychain too: a status check still running may be about to report this login as fine.
+            if cliUsesYearLogin || (try? yearLogins.info(saved.identity)) != .some(nil),
+               let stuck = retireCLIRoute(Self.organizationChanged.localizedDescription) { throw SafetyError(stuck) }
             throw Self.organizationChanged
         }
         guard identity.isComplete,

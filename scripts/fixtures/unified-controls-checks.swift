@@ -686,13 +686,16 @@ private extension CLIConnectionOperations {
     do { _ = try yearStore.yearLoginStatus(conflicted); preconditionFailure("settings the launcher refuses must not look signed in") }
     catch { checks += 1 }
     try FileManager.default.removeItem(at: ownLocal)
-    // The server named another organization for the desktop login on disk now.
+    // The server named another organization for this account.
     let movedOn = CLIIdentity(accountID: yearIdentity.accountID, organizationID: "another-organization", email: nil)
     yearStore.confirmedDesktop = (movedOn, "demo")
     do { _ = try yearStore.yearLoginStatus(conflicted); preconditionFailure("the old organization must not look current") }
     catch { require(error.localizedDescription == Store.organizationChanged.localizedDescription, "a changed organization is named") }
     yearStore.confirmedDesktop = (movedOn, "an earlier desktop login")
-    require(try yearStore.yearLoginStatus(conflicted) != nil, "an answer for an earlier login does not count")
+    do { _ = try yearStore.yearLoginStatus(conflicted); preconditionFailure("a renewed desktop login proves nothing") }
+    catch { require(error.localizedDescription == Store.organizationChanged.localizedDescription, "the answer stands until the server gives another") }
+    yearStore.confirmedDesktop = (yearIdentity, "demo")
+    require(try yearStore.yearLoginStatus(conflicted) != nil, "the server naming this organization again clears it")
     yearStore.confirmedDesktop = nil
 
     // The page is locked to an organization, so the server must have named it for the login on disk now.

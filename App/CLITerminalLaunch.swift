@@ -547,7 +547,11 @@ enum CLITerminalLaunch {
             // With routing on, the published status describes this account's own directory.
             let isolatedSignedOut = defaultSignedOut && self.cliRoutingEnabled
             do {
-                let hasOwnLogin = try self.yearLogins.info(identity)?.isUsable() == true
+                if try self.yearLogins.info(identity)?.isUsable() == true {
+                    guard self.active?.snapshot?.identity.samePrincipal(as: identity) == true,
+                          let route = self.currentCLIRouteDetailed() else { return .unconfirmed }
+                    return CLILocalRecordPolicy.assess(route: route, signedOut: defaultSignedOut)
+                }
                 if let binding {
                     if binding.choice == .defaultLogin && defaultSignedOut { return .notPrepared }
                     let record = try metadata(document(for: binding.directory, choice: binding.choice))
@@ -555,7 +559,7 @@ enum CLITerminalLaunch {
                     return CLILocalRecordPolicy.assess(binding: binding,
                         bindingMetadata: record,
                         defaultMetadata: nil, isolatedMetadata: nil, expected: identity,
-                        isolatedSignedOut: isolatedSignedOut, hasOwnLogin: hasOwnLogin)
+                        isolatedSignedOut: isolatedSignedOut)
                 }
                 var isolated: CLIIdentity?
                 let candidate = try CLIBinding.directory(for: .isolated, identity: identity, home: home)
@@ -566,8 +570,7 @@ enum CLITerminalLaunch {
                 let defaultMeta = defaultSignedOut ? nil : try metadata(home.appendingPathComponent(".claude.json"))
                 return CLILocalRecordPolicy.assess(binding: nil, bindingMetadata: nil,
                     defaultMetadata: defaultMeta,
-                    isolatedMetadata: isolated, expected: identity, isolatedSignedOut: isolatedSignedOut,
-                    hasOwnLogin: hasOwnLogin)
+                    isolatedMetadata: isolated, expected: identity, isolatedSignedOut: isolatedSignedOut)
             } catch { return .unconfirmed }
         }, hasRecoverableBackup: { [weak self] expected in
             guard let self, !self.isDemo, !self.cliRoutingEnabled, self.current == expected.profile,

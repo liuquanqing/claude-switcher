@@ -48,11 +48,12 @@ struct YearLoginNotice: Equatable {
         }
     }
 
-    static let organizationChanged = SafetyError("桌面现在用的是这个账号的另一个组织。请在桌面切回原来的组织，或在 Switcher 里把它添加为新账号。")
+    static let organizationChanged = SafetyError("桌面现在用的是这个账号的另一个组织。请在桌面切回原来的组织，再刷新额度。")
 
-    /// Same account, another organization, according to the server and for the login on disk right now.
+    /// Same account, another organization, according to the server's latest answer. It stands until the
+    /// server says otherwise: the desktop renews its login by itself, and that alone proves nothing.
     func desktopNamesAnotherOrganization(than identity: CLIIdentity) -> Bool {
-        guard let confirmedDesktop, confirmedDesktop.revision == desktopLoginRevision else { return false }
+        guard let confirmedDesktop else { return false }
         return confirmedDesktop.identity.accountID?.lowercased() == identity.accountID?.lowercased()
             && !confirmedDesktop.identity.samePrincipal(as: identity)
     }

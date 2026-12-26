@@ -148,7 +148,9 @@ import SwitcherCore
     })
     require(blocked.profiles[0].snapshot?.fetchedAt == initial && blocked.profiles[1].snapshot?.weeklySonnet?.used == 31,
             "route failure blocks network reads but does not discard usable local cache")
-    let desktop = Store(demo: true)
+    let routeFiles = SafetyFiles(directory: root.appendingPathComponent("desktop-safety"))
+    let desktop = Store(demo: true, fixtureFiles: routeFiles)
+    require(desktop.cliRouteFile.path.hasPrefix(root.path), "this check writes routes only into its own folder")
     let parked = root.resolvingSymlinksInPath().appendingPathComponent("parked-desktop")
     try FileManager.default.createDirectory(at: parked, withIntermediateDirectories: true)
     let parkedConfig = parked.appendingPathComponent("config.json")
@@ -218,6 +220,20 @@ import SwitcherCore
     // The same account signed in again with another organization.
     events = []; responseOrganization = "another-fixture-organization"
     let keptIdentity = desktop.active?.snapshot?.identity
+    // A launch reads this file, even when the app has quit since. An ordinary login is left as it was.
+    func routeAfterChange() async throws -> String {
+        try FileManager.default.createDirectory(at: routeFiles.directory, withIntermediateDirectories: true)
+        try CLIPrivateFile.write(Data("a verified route".utf8), to: desktop.cliRouteFile)
+        desktop.cliUsesYearLogin = false
+        _ = try? await desktop.refreshCurrentDesktopUsage(operations: prepared)
+        return try String(contentsOf: desktop.cliRouteFile, encoding: .utf8)
+    }
+    require(try await routeAfterChange() == "a verified route", "an ordinary login keeps its route")
+    desktop.yearLogins = .init(info: { _ in .init(createdAt: Date()) }, token: { _ in nil }, save: { _, _, _ in }, remove: { _ in })
+    require(try await routeAfterChange() == CLIRoute.invalidRouteSentinel,
+            "a one-year login's route is gone at once, even if no status check has reported it yet")
+    desktop.yearLogins = .none
+    events = []
     desktop.cliUsesYearLogin = true
     do {
         _ = try await desktop.refreshCurrentDesktopUsage(operations: prepared)

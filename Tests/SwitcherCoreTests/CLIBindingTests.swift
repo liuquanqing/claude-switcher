@@ -70,24 +70,25 @@ final class CLIBindingTests: FixtureTest {
                                                    isolatedMetadata: other, expected: expected), .differentAccount)
     }
 
-    func testAccountWithItsOwnLoginIgnoresTheSharedFolder() {
+    /// With a one-year login the record is whatever folder a launch would use.
+    func testAccountWithItsOwnLoginFollowsTheRoute() throws {
         let mine = CLIIdentity(accountID: "mine", organizationID: "org", email: nil)
         let other = CLIIdentity(accountID: "other", organizationID: "org", email: nil)
-        func assess(binding: CLIBinding? = nil, bound: CLIIdentity? = nil, shared: CLIIdentity? = nil, isolated: CLIIdentity? = nil, own: Bool = true) -> CLILocalRecord {
-            CLILocalRecordPolicy.assess(binding: binding, bindingMetadata: bound, defaultMetadata: shared, isolatedMetadata: isolated,
-                                        expected: mine, hasOwnLogin: own)
+        let home = URL(fileURLWithPath: "/Users/example")
+        let keyed = try CLIBinding.directory(for: .isolated, identity: mine, home: home)
+        func assess(own: CLIRoute.ObservedMetadata = .missing, keyedExists: Bool = true, legacyExists: Bool = false,
+                    shared: CLIRoute.ObservedMetadata = .missing, signedOut: Bool = false) -> CLILocalRecord {
+            CLILocalRecordPolicy.assess(route: CLIRoute.resolveDetailed(identity: mine, binding: nil, home: home,
+                keyedIsolated: keyed, keyedExists: keyedExists, legacyIsolated: home.appendingPathComponent("legacy"),
+                legacyExists: legacyExists, isolatedMetadata: own, defaultMetadata: shared), signedOut: signedOut)
         }
-        XCTAssertEqual(assess(shared: other), .sameAccount(.isolated))
-        XCTAssertEqual(assess(shared: other, own: false), .differentAccount)
         XCTAssertEqual(assess(), .sameAccount(.isolated))
-        XCTAssertEqual(assess(own: false), .notPrepared)
-        XCTAssertEqual(assess(shared: mine), .sameAccount(.defaultLogin))
-        XCTAssertEqual(assess(shared: other, isolated: other), .differentAccount, "its own folder still counts")
-        XCTAssertEqual(assess(shared: mine, isolated: other), .differentAccount, "the route stops there first")
-        XCTAssertEqual(assess(shared: mine, isolated: other, own: false), .sameAccount(.defaultLogin))
-        let binding = CLIBinding(identity: mine, choice: .isolated, directory: URL(fileURLWithPath: "/fixture"))
-        XCTAssertEqual(assess(binding: binding), .sameAccount(.isolated))
-        XCTAssertEqual(assess(binding: binding, own: false), .unconfirmed)
-        XCTAssertEqual(assess(binding: binding, bound: other), .differentAccount)
+        XCTAssertEqual(assess(shared: .identity(other)), .sameAccount(.isolated), "whoever uses the shared folder does not matter")
+        XCTAssertEqual(assess(shared: .identity(mine)), .sameAccount(.defaultLogin))
+        XCTAssertEqual(assess(own: .identity(other), shared: .identity(mine)), .differentAccount, "its own folder comes first")
+        XCTAssertEqual(assess(own: .identity(other), signedOut: true), .notPrepared, "leftover text is not a login")
+        XCTAssertEqual(assess(own: .identity(other), keyedExists: false, legacyExists: true, shared: .identity(mine)),
+                       .sameAccount(.defaultLogin), "a folder from an older version that names someone else is skipped")
+        XCTAssertEqual(assess(own: .unreadable), .unconfirmed)
     }
 }

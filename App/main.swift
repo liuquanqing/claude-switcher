@@ -232,6 +232,8 @@ final class Store: ObservableObject {
     func returnToAccounts() { onShowAccounts?() }
     let protection: ProtectionController
     let isDemo: Bool
+    /// Demo accounts whose safety files live in a test's own folder, so writing them is harmless.
+    let usesFixtureFiles: Bool
     var sessionMigrationEnabled: Bool { true }
     @Published var refreshing = false
     private var desktopObservation: DesktopLifecycleObservation?
@@ -280,9 +282,10 @@ final class Store: ObservableObject {
     var allowBackgroundCLIRenewal = false
 
     /// Fake accounts for README screenshots — touches no files, keychain or network.
-    init(demo: Bool, demoScope: DesktopProtectionScope? = nil) {
+    init(demo: Bool, demoScope: DesktopProtectionScope? = nil, fixtureFiles: SafetyFiles? = nil) {
         isDemo = true
-        protection = ProtectionController(demo: true, demoScope: demoScope)
+        usesFixtureFiles = fixtureFiles != nil
+        protection = ProtectionController(demo: true, testFiles: fixtureFiles, demoScope: demoScope)
         appLanguage = AppLocalization.normalized(Bundle.main.object(forInfoDictionaryKey: "CSPreviewLanguage") as? String ?? "zh")
         let now = Date()
         func snap(_ email: String, _ plan: String, _ s: Double, _ sh: Double, _ w: Double, _ wh: Double) -> Snapshot {
@@ -418,6 +421,7 @@ final class Store: ObservableObject {
 
     init() {
         isDemo = false
+        usesFixtureFiles = false
         protection = ProtectionController()
         protection.automaticProtectionBlocked = { [weak self] in self?.busy != nil }
         observeCLIStatusScope()
