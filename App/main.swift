@@ -207,8 +207,8 @@ final class Store: ObservableObject {
     @Published var cliExpectedEnd: Date?
     @Published var cliUsesYearLogin = false
     lazy var yearLogins: CLIYearLogin.Store = isDemo ? .none : .keychain
-    @Published var yearAuthorization: Task<Void, Never>?
-    @Published var yearLoginNotice: String?
+    @Published var yearAuthorization: YearAuthorization?
+    @Published var yearLoginNotice: YearLoginNotice?
     @Published var showYearLoginSheet = false
     @Published var cliShimNeedsUpgrade = false
     var verifiedRoute: CLIBinding?
@@ -871,6 +871,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if store?.busy != nil || store?.protection.working == true || store?.cliConnection.isBusy == true || (store.map { CopyWindow.isWorking(for: $0) } ?? false) {
                 store?.banner = "操作正在进行，完成后即可退出界面。"
                 return .terminateCancel
+            }
+            if let store, store.yearAuthorization != nil {
+                Task { @MainActor in
+                    await store.stopYearAuthorization()
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
+                return .terminateLater
             }
             return .terminateNow
         }

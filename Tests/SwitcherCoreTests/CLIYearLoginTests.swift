@@ -136,8 +136,13 @@ final class CLIYearLoginTests: XCTestCase {
         XCTAssertNil(try store.token(other)); XCTAssertNil(try store.info(other))
         XCTAssertThrowsError(try store.save(identity, "not a token", .init(createdAt: now)))
         XCTAssertEqual(try store.token(identity), token + "2")
+        XCTAssertEqual(SecKeychainSetUserInteractionAllowed(false), errSecSuccess)
+        defer { SecKeychainSetUserInteractionAllowed(true) }
         XCTAssertEqual(SecKeychainLock(keychain), errSecSuccess)
         XCTAssertThrowsError(try store.token(identity), "a locked keychain is not a missing login")
+        XCTAssertEqual(try store.info(identity)?.isUsable(), true)
+        XCTAssertNil(try store.info(other), "an account without a one-year login must not need the keychain unlocked")
+        XCTAssertNil(try store.token(other), "an account without a one-year login must not need the keychain unlocked")
         XCTAssertEqual(SecKeychainUnlock(keychain, UInt32(password.utf8.count), password, true), errSecSuccess)
         try store.remove(identity); try store.remove(identity)
         XCTAssertNil(try store.info(identity))

@@ -627,8 +627,82 @@ private extension CLIConnectionOperations {
     require(yearStore.followPrompt == .expiry, "a one-year login announces its end ten days ahead")
     yearStore.cliExpectedEnd = Date().addingTimeInterval(300 * 86400)
     require(yearStore.followPrompt == nil, "a fresh one-year login needs no reminder")
+    yearStore.cliExpectedEnd = Date().addingTimeInterval(9 * 86400)
+    require(yearStore.offersYearLoginRenewal, "renewing is offered next to opening Terminal")
+    yearStore.cliUsesYearLogin = false
+    require(!yearStore.offersYearLoginRenewal, "a regular sign-in is not renewed this way")
+    yearStore.cliUsesYearLogin = true
     yearStore.invalidateCLIStatus()
     require(!yearStore.cliUsesYearLogin, "an account change forgets how the previous one was signed in")
+
+    // Another account's text in the folder blocks the launch, so it is not reported as signed in.
+    yearStore.yearLogins = years(Date())
+    let conflicted = CLIBinding(identity: yearIdentity, choice: .isolated, directory: root.appendingPathComponent("conflicted"))
+    try FileManager.default.createDirectory(at: conflicted.directory, withIntermediateDirectories: true)
+    let conflictFile = conflicted.directory.appendingPathComponent(".claude.json")
+    func leave(_ account: String, _ organization: String) throws {
+        try CLIJSON.encode(["oauthAccount": ["accountUuid": account, "organizationUuid": organization]]).write(to: conflictFile)
+    }
+    try leave("someone-else", "another-organization")
+    require(try yearStore.yearLoginStatus(conflicted) == nil && yearStore.yearLoginRouter(conflicted) == nil,
+            "leftover text of another account goes to the regular check and its repair")
+    try Data("not json".utf8).write(to: conflictFile)
+    require(try yearStore.yearLoginStatus(conflicted) == nil, "unreadable account text is never taken as a match")
+    try leave(yearIdentity.accountID!, yearIdentity.organizationID!)
+    require(try yearStore.yearLoginStatus(conflicted) != nil, "the account's own text agrees with its one-year login")
+
+    // An authorization belongs to the account it started with, even if the desktop moves on.
+    @MainActor final class YearMemory { var saved: [String: String] = [:]; var removed: [String] = [] }
+    let memory = YearMemory()
+    func key(_ identity: CLIIdentity) -> String { identity.accountID! + "/" + identity.organizationID! }
+    let authorizing = Store(demo: true)
+    authorizing.yearLogins = .init(info: { _ in nil }, token: { _ in nil },
+        save: { identity, token, _ in MainActor.assumeIsolated { memory.saved[key(identity)] = token } },
+        remove: { identity in MainActor.assumeIsolated { memory.removed.append(key(identity)) } })
+    let started = authorizing.active!.snapshot!.identity
+    let later = CLIIdentity(accountID: "later-account", organizationID: "later-organization", email: "later@fixture.test")
+    func settle() async { for _ in 0..<100 where authorizing.yearAuthorization != nil { try? await Task.sleep(nanoseconds: 20_000_000) } }
+    var approve = false
+    let approval: @MainActor () async throws -> String = {
+        while !approve { try await Task.sleep(nanoseconds: 10_000_000) }
+        return "fictional-token"
+    }
+    authorizing.beginYearAuthorization(started, obtain: approval)
+    require(ApplicationInstall.hasActiveWork(authorizing), "an update waits for an authorization in progress")
+    authorizing.beginYearAuthorization(later, obtain: approval)
+    await authorizing.removeYearLogin(started)
+    require(authorizing.yearAuthorization?.identity == started && memory.removed.isEmpty,
+            "one authorization at a time, and nothing is removed under it")
+    authorizing.profiles[authorizing.profiles.firstIndex { $0.name == authorizing.current }!].snapshot =
+        Snapshot(accountID: later.accountID, organizationID: later.organizationID, fetchedAt: Date())
+    authorizing.cliStatusRefreshing = true
+    approve = true
+    await settle()
+    require(memory.saved == [key(started): "fictional-token"] && authorizing.yearLoginNotice?.identity == started,
+            "the token and its message stay with the account that started, not the one now in the desktop")
+    require(authorizing.yearAuthorization == nil && authorizing.cliStatusRefreshing,
+            "a saved authorization is finished at once and offers no Cancel while an older check ends")
+    authorizing.cliStatusRefreshing = false
+    await authorizing.removeYearLogin(started)
+    require(memory.removed == [key(started)], "removal deletes the confirmed account, not the current one")
+
+    memory.saved = [:]; approve = false
+    var cleaned = false
+    authorizing.beginYearAuthorization(started) {
+        defer { cleaned = true }
+        return try await approval()
+    }
+    try await Task.sleep(nanoseconds: 50_000_000)
+    await authorizing.stopYearAuthorization()
+    require(cleaned && authorizing.yearAuthorization == nil && memory.saved.isEmpty && authorizing.yearLoginNotice == nil,
+            "quitting waits for the helper's cleanup and saves nothing")
+    // Cancelled just as the answer arrives: the user said no.
+    authorizing.beginYearAuthorization(started) { authorizing.cancelYearAuthorization(); return "fictional-token" }
+    await settle()
+    require(memory.saved.isEmpty && authorizing.yearLoginNotice == nil, "a cancelled authorization is never saved")
+    authorizing.beginYearAuthorization(started) { throw SafetyError("fixture failure") }
+    await settle()
+    require(authorizing.yearLoginNotice == .init(identity: started, text: "fixture failure"), "a failure is shown for its own account")
     try """
     #!/bin/sh
     [ "$CLAUDE_CONFIG_DIR" = "$EXPECTED_CLI_DIR" ] || exit 11

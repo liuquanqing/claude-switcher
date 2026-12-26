@@ -556,6 +556,7 @@ struct Header: View {
         .help(terminalHelp)
         .accessibilityLabel(terminalCaption?.text ?? appText("cli.openTerminal", language: language))
         .accessibilityHint(terminalHelp)
+        .onChange(of: store.showYearLoginSheet) { if $0 { terminalDetails = false } }
         .popover(isPresented: $terminalDetails, arrowEdge: .bottom) {
             TerminalStrip(store: store)
                 .frame(width: 410)
@@ -1316,7 +1317,7 @@ struct TerminalStrip: View {
             case .mismatch: return t("cli.reSignIn")
             case .recheck: return t("cli.recheck")
             case .upgrade: return t("cli.updateAction")
-            case .expiry: return t(store.cliUsesYearLogin ? "yearLogin.renew" : "cli.openTerminal")
+            case .expiry: return t("cli.openTerminal")
             }
         case .waitingForLogin: return t("cli.rowDone")
         case .failed: return t(connection.failureTitle == "cli.routeNotVerified" ? "cli.recheckProxy" : "cli.retry")
@@ -1468,6 +1469,14 @@ struct TerminalStrip: View {
                     }
                     .frame(height: 26)
                 } else {
+                    if store.offersYearLoginRenewal, activeRowMode == .follow(.expiry) {
+                        Button { store.showYearLoginSheet = true } label: {
+                            Text(t("yearLogin.renew")).font(.system(size: 10, weight: .medium)).foregroundColor(.sub)
+                                .padding(.horizontal, 6).frame(height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                     if activeRowMode == .syncDefaultCLI && store.cliStatus == .different {
                         Button { runPrimaryAction(showLoginChoices: true) } label: {
                             Text(t("cli.changeDirectory")).font(.system(size: 10, weight: .medium)).foregroundColor(.sub)

@@ -92,9 +92,12 @@ public enum CLIYearLogin {
 
         /// A launch and a background refresh must never raise a keychain prompt.
         /// The no-interface flags below do not cover a locked keychain, which asks for its password.
+        /// Attributes stay readable while it is locked, so an account without a one-year login never depends on it.
         func read(_ identity: CLIIdentity, returning kind: CFString) throws -> CFTypeRef? {
-            var state = SecKeychainStatus()
-            guard SecKeychainGetStatus(file, &state) == errSecSuccess, state & kSecUnlockStateStatus != 0 else { throw unavailable }
+            if kind == kSecReturnData {
+                var state = SecKeychainStatus()
+                guard SecKeychainGetStatus(file, &state) == errSecSuccess, state & kSecUnlockStateStatus != 0 else { throw unavailable }
+            }
             let context = LAContext()
             context.interactionNotAllowed = true
             var query = try query(identity)

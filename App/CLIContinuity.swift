@@ -119,6 +119,10 @@ import SwitcherCore
                       saved.samePrincipal(as: identity) else { throw SafetyError("候选终端登录已变化。") }
                 try routeBindings.save(checked)
                 cliConnection.adoptVerifiedBinding(checked)
+            } else if result.usesYearLogin, checked.choice == .isolated, try routeBindings.load(checked.identity) == nil {
+                // The regular sign-in saves this when it finishes; a one-year login has no such step.
+                try routeBindings.save(checked)
+                cliConnection.adoptVerifiedBinding(checked)
             }
             guard currentCLIRoute()?.directory.path == checked.directory.path else {
                 throw SafetyError("终端目录已变化。")
@@ -175,6 +179,9 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
         return nil
     }
 
+    /// Opening Terminal stays the main action while the login still works.
+    var offersYearLoginRenewal: Bool { cliUsesYearLogin && followPrompt == .expiry }
+
     func handleFollowPrompt(_ prompt: CLIFollowPrompt) async {
         guard !isDemo, !terminalChangeLocked, prompt == followPrompt else { return }
         banner = nil
@@ -190,7 +197,6 @@ enum CLIFollowPrompt: Equatable { case login, mismatch, recheck, expiry, upgrade
             await cliConnection.reSignInIsolated(for: .init(profile: current, identity: identity))
         case .upgrade: upgradeCLIRouteShim()
         case .login: await openTerminalFromHeader(allowSignIn: true)
-        case .expiry where cliUsesYearLogin: showYearLoginSheet = true
         case .expiry: await openTerminalFromHeader()
         }
     }

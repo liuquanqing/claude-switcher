@@ -29,7 +29,10 @@ import SwitcherCore
             let latestProxy = try await CLITerminalLaunch.systemProxy()
             let document = AccountUsageQuery.document(for: candidate, home: home)
             let observed = CLIRoute.ObservedMetadata.read(from: document)
-            guard case .identity(let saved) = observed, saved.samePrincipal(as: identity),
+            var saved: CLIIdentity?
+            if case .identity(let found) = observed { saved = found }
+            // Only the regular sign-in writes the account into this folder.
+            guard saved?.samePrincipal(as: identity) ?? (router != nil && observed == .missing),
                   status.map({ CLIBindingPolicy.assess($0, binding: candidate, metadata: saved) == .matched }) ?? true,
                   try repo.load(identity) == candidate, latestProxy == proxy,
                   try protection.files.loadConfig() == gateConfig, !updating, busy == nil,

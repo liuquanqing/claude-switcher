@@ -6,6 +6,7 @@ import SwitcherCore
         store.busy != nil || store.refreshing || store.statusRefreshInProgress
             || store.automaticRefreshInProgress || store.cliStatusRefreshing || store.currentCLIRecoveryRunning
             || store.protection.working || CopyWindow.isWorking(for: store) || store.cliConnection.isBusy
+            || store.yearAuthorization != nil
     }
     static var jobs: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]

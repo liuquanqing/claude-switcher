@@ -2,6 +2,17 @@ import AppKit
 import SwiftUI
 import SwitcherCore
 
+/// The account is fixed when the authorization starts. The desktop may move on meanwhile.
+struct YearAuthorization {
+    let identity: CLIIdentity
+    let task: Task<Void, Never>
+}
+
+struct YearLoginNotice: Equatable {
+    let identity: CLIIdentity?
+    let text: String
+}
+
 @MainActor extension Store {
     static let yearLoginManagementPage = URL(string: "https://claude.ai/settings/claude-code")!
 
@@ -12,42 +23,59 @@ import SwitcherCore
         yearLoginNotice = nil
         guard followsInPanel, !terminalChangeLocked, protection.desktopScope == .subscription,
               let identity = active?.snapshot?.identity, desktopMatchesCLI(identity) else {
-            yearLoginNotice = "当前账号或状态还没有确认，请稍后重试。"
+            yearLoginNotice = .init(identity: nil, text: "当前账号或状态还没有确认，请稍后重试。")
             return
         }
-        yearAuthorization = Task {
-            defer { yearAuthorization = nil }
-            do {
-                let home = FileManager.default.homeDirectoryForCurrentUser
-                let proxy = try await checkedCLIProxy()
-                guard desktopMatchesCLI(identity), cliConfiguration().allowsSubscriptionMutation else {
-                    throw SafetyError("当前账号或状态还没有确认，请稍后重试。")
-                }
-                let environment = proxy.cliEnvironment(CLITerminalLaunch.environment(
-                    home: home, directory: home.appendingPathComponent(".claude"), inherited: ProcessInfo.processInfo.environment))
-                let token = try await CLIYearSignIn.run(executable: CLITerminalLaunch.executable(home: home),
-                    environment: environment, identity: identity, track: BoundedCLICommand.track) { page in
-                    await MainActor.run { NSWorkspace.shared.open(page) }
-                }
-                try yearLogins.save(identity, token, .init(createdAt: Date()))
-                yearLoginNotice = "授权完成。新开的 claude 会自动使用。"
-                await refreshAfterYearLoginChange()
-            } catch is CancellationError {
-            } catch { yearLoginNotice = error.localizedDescription }
+        beginYearAuthorization(identity) { [self] in
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let proxy = try await checkedCLIProxy()
+            guard desktopMatchesCLI(identity), cliConfiguration().allowsSubscriptionMutation else {
+                throw SafetyError("当前账号或状态还没有确认，请稍后重试。")
+            }
+            let environment = proxy.cliEnvironment(CLITerminalLaunch.environment(
+                home: home, directory: home.appendingPathComponent(".claude"), inherited: ProcessInfo.processInfo.environment))
+            return try await CLIYearSignIn.run(executable: CLITerminalLaunch.executable(home: home),
+                environment: environment, identity: identity, track: BoundedCLICommand.track) { page in
+                await MainActor.run { NSWorkspace.shared.open(page) }
+            }
         }
     }
 
-    func cancelYearAuthorization() { yearAuthorization?.cancel() }
+    /// Everything after `obtain` belongs to the account it started with, whatever the desktop shows by then.
+    func beginYearAuthorization(_ identity: CLIIdentity, obtain: @escaping @MainActor () async throws -> String) {
+        guard yearAuthorization == nil else { return }
+        yearLoginNotice = nil
+        yearAuthorization = YearAuthorization(identity: identity, task: Task {
+            // Saving and leaving the waiting state happen together, so Cancel never follows a save.
+            defer { yearAuthorization = nil }
+            do {
+                let token = try await obtain()
+                try Task.checkCancellation()
+                try yearLogins.save(identity, token, .init(createdAt: Date()))
+                yearLoginNotice = .init(identity: identity, text: "授权完成。新开的 claude 会自动使用。")
+                Task { await refreshAfterYearLoginChange() }
+            } catch is CancellationError {
+            } catch { yearLoginNotice = .init(identity: identity, text: error.localizedDescription) }
+        })
+    }
+
+    func cancelYearAuthorization() { yearAuthorization?.task.cancel() }
+
+    /// Before quitting: let the helper stop and its folder go away, without holding the app for long.
+    func stopYearAuthorization() async {
+        cancelYearAuthorization()
+        for _ in 0..<80 where yearAuthorization != nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+    }
 
     /// Only this Mac's copy. Revoking the token itself happens on the official page.
-    func removeYearLogin() async {
-        guard !isDemo, yearAuthorization == nil, let identity = active?.snapshot?.identity, identity.isComplete else { return }
+    func removeYearLogin(_ identity: CLIIdentity) async {
+        guard yearAuthorization == nil, identity.isComplete else { return }
         do {
             try yearLogins.remove(identity)
-            yearLoginNotice = "已从这台 Mac 移除。要彻底作废，请到官网撤销。"
+            yearLoginNotice = .init(identity: identity, text: "已从这台 Mac 移除。要彻底作废，请到官网撤销。")
             invalidateCLIStatus()
             await refreshAfterYearLoginChange()
-        } catch { yearLoginNotice = error.localizedDescription }
+        } catch { yearLoginNotice = .init(identity: identity, text: error.localizedDescription) }
     }
 
     private func refreshAfterYearLoginChange() async {
@@ -59,6 +87,12 @@ import SwitcherCore
     /// The official status names no account for this login, so ownership comes from the keychain key.
     func yearLoginStatus(_ binding: CLIBinding) throws -> CLIStatusPresentation? {
         guard let info = try yearLogins.info(binding.identity), info.isUsable() else { return nil }
+        // Another account's text in this folder blocks the launch. The regular check reports and repairs it.
+        switch CLIRoute.ObservedMetadata.read(from: AccountUsageQuery.document(for: binding, home: routeBindings.home)) {
+        case .missing: break
+        case .identity(let saved) where saved.samePrincipal(as: binding.identity): break
+        case .identity, .unreadable: return nil
+        }
         var result = CLIStatusPresentation()
         result.status = .reported
         result.identity = binding.identity
@@ -75,29 +109,40 @@ import SwitcherCore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appLanguage) private var language
     @State private var info: CLIYearLogin.Info?
-    @State private var confirmRemoval = false
+    @State private var unreadable = false
+    @State private var removing: CLIIdentity?
 
     private func t(_ key: String, _ arguments: [String: String] = [:]) -> String {
         appText(key, language: language, arguments: arguments)
     }
-    private var identity: CLIIdentity? { store.active?.snapshot?.identity }
+    private var identity: CLIIdentity? { store.yearAuthorization?.identity ?? store.active?.snapshot?.identity }
+    private func label(_ identity: CLIIdentity?) -> String { identity?.email ?? store.current }
     private var working: Bool { store.yearAuthorization != nil }
 
     private var state: String {
-        guard let info else { return t("yearLogin.none") }
+        guard let info else { return t(unreadable ? "yearLogin.unreadable" : "yearLogin.none") }
         let format = DateFormatter()
         format.locale = Locale(identifier: language == "en" ? "en_US" : "zh_CN")
         format.dateStyle = .long
         return t(info.isUsable() ? "yearLogin.valid" : "yearLogin.expired", ["date": format.string(from: info.expiresAt)])
     }
 
-    private func reload() { info = identity.flatMap { try? store.yearLogins.info($0) } }
+    private func reload() {
+        do { info = try identity.flatMap { try store.yearLogins.info($0) }; unreadable = false }
+        catch { info = nil; unreadable = true }
+    }
+
+    private func text(_ notice: YearLoginNotice) -> String {
+        let message = AppLocalization.message(notice.text, language: language)
+        guard let owner = notice.identity, let identity, !owner.samePrincipal(as: identity), let email = owner.email else { return message }
+        return email + (language == "en" ? ": " : "：") + message
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(t("yearLogin.title")).font(.system(size: 15, weight: .semibold)).foregroundColor(.txt)
             VStack(alignment: .leading, spacing: 4) {
-                Text(identity?.email ?? store.current).font(.system(size: 12.5, weight: .medium)).foregroundColor(.txt)
+                Text(label(identity)).font(.system(size: 12.5, weight: .medium)).foregroundColor(.txt)
                 Text(state).font(.system(size: 11.5)).foregroundColor(info?.isUsable() == true ? .good : .sub)
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
@@ -110,16 +155,16 @@ import SwitcherCore
             if working {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(t("yearLogin.waiting", ["account": identity?.email ?? store.current]))
+                    Text(t("yearLogin.waiting", ["account": label(identity)]))
                         .font(.system(size: 11.5)).foregroundColor(.warn).fixedSize(horizontal: false, vertical: true)
                 }
             } else if let notice = store.yearLoginNotice {
-                Text(AppLocalization.message(notice, language: language))
+                Text(text(notice))
                     .font(.system(size: 11.5)).foregroundColor(.txt).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 if info != nil, !working {
-                    Button(t("yearLogin.remove"), role: .destructive) { confirmRemoval = true }
+                    Button(t("yearLogin.remove"), role: .destructive) { removing = identity }
                     Link(t("yearLogin.manage"), destination: Store.yearLoginManagementPage).font(.system(size: 11.5))
                 }
                 Spacer()
@@ -140,10 +185,11 @@ import SwitcherCore
         .onAppear { if !working { store.yearLoginNotice = nil }; reload() }
         .onChange(of: working) { _ in reload() }
         .onChange(of: store.yearLoginNotice) { _ in reload() }
-        .onChange(of: identity) { _ in reload() }
-        .alert(t("yearLogin.removeTitle"), isPresented: $confirmRemoval) {
+        .onChange(of: identity) { _ in removing = nil; reload() }
+        .alert(t("yearLogin.removeTitle", ["account": label(removing)]), isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { target in
             Button(t("common.cancel"), role: .cancel) { }
-            Button(t("yearLogin.remove"), role: .destructive) { Task { await store.removeYearLogin() } }
-        } message: { Text(t("yearLogin.removeMessage")) }
+            Button(t("yearLogin.remove"), role: .destructive) { Task { await store.removeYearLogin(target) } }
+        } message: { _ in Text(t("yearLogin.removeMessage")) }
     }
 }

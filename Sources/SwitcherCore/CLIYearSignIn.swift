@@ -43,6 +43,7 @@ public enum CLIYearSignIn {
         guard identity.isComplete, let organization = identity.organizationID, UUID(uuidString: organization) != nil else {
             throw SafetyError("当前账号的组织还没有确认，暂时不能做一年期授权。")
         }
+        try Task.checkCancellation()
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent("switcher-year-" + UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -111,12 +112,11 @@ public enum CLIYearSignIn {
         if data.count > 262_144 { data.removeFirst(data.count - 262_144) }
     }
 
-    /// Only the helper started above.
+    /// Only the helper started above. It is gone before its folder is removed and before the app may quit.
     private static func stop(_ process: Process) {
         guard process.isRunning else { return }
         process.terminate()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
+        for _ in 0..<40 where process.isRunning { usleep(50_000) }
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
     }
 }
