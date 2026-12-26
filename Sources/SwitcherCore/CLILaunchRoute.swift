@@ -202,6 +202,23 @@ public enum CLILaunchRoute {
         return Desktop(profile: profile, version: observedVersion, loginRevision: digest(Data(localLogin.utf8)), modeRevision: modeSignature)
     }
 
+    /// Where the official installers put `claude`. Only these ever receive a one-year login.
+    public static func officialLocations(home: URL) -> [URL] {
+        [home.appendingPathComponent(".local/bin/claude"), URL(fileURLWithPath: "/opt/homebrew/bin/claude"),
+         URL(fileURLWithPath: "/usr/local/bin/claude")]
+    }
+
+    /// The same desktop check a launch makes, including an organization changed under the same account.
+    public static func confirmDesktop(_ identity: CLIIdentity, profile: String, home: URL) throws {
+        try confirmDesktop(identity, profile: profile, home: home, version: installedVersion)
+    }
+
+    static func confirmDesktop(_ identity: CLIIdentity, profile: String, home: URL, version: () throws -> String) throws {
+        let directory = try CLIBinding.directory(for: .isolated, identity: identity, home: home)
+        let target = try Target(CLIBinding(identity: identity, choice: .isolated, directory: directory), home: home)
+        _ = try desktop(home: home, profile: profile, target: target, version: version)
+    }
+
     public static func contents(binding: CLIBinding, profile: String, home: URL) throws -> String {
         try contents(binding: binding, profile: profile, home: home, version: installedVersion)
     }

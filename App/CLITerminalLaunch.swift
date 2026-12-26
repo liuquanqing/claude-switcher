@@ -50,8 +50,7 @@ enum CLITerminalLaunch {
         return result
     }
     static func executable(home: URL) throws -> URL {
-        let choices = [home.appendingPathComponent(".local/bin/claude"), URL(fileURLWithPath: "/opt/homebrew/bin/claude"), URL(fileURLWithPath: "/usr/local/bin/claude")]
-        guard let path = choices.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
+        guard let path = CLILaunchRoute.officialLocations(home: home).first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
             throw SafetyError("未找到本机 Claude CLI，请先安装官方 Claude Code。")
         }
         return path

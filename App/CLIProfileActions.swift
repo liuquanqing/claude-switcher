@@ -2,6 +2,17 @@ import AppKit
 import SwitcherCore
 
 @MainActor extension Store {
+    /// The regular sign-in saves a folder when it finishes. A one-year login has no such step, and may
+    /// even finish after the desktop moved on, so its folder is found the way a launch would find it.
+    func pinnedBinding(_ identity: CLIIdentity, profile: String, repository: CLIBindingRepository) throws -> CLIBinding? {
+        if let saved = try repository.load(identity) { return saved }
+        guard try yearLogins.info(identity)?.isUsable() == true else { return nil }
+        let found = try AccountUsageQuery.matchingBinding(for: identity, profile: profile, repository: repository)
+            ?? CLIBinding(identity: identity, choice: .isolated,
+                          directory: CLIBinding.directory(for: .isolated, identity: identity, home: repository.home))
+        return try repository.permits(found) ? found : nil
+    }
+
     /// Open a verified existing binding once. Do not change the desktop, save a selection or sign in.
     func openPinnedTerminal(_ profile: String) async {
         guard !isDemo, !terminalChangeLocked,
@@ -12,7 +23,8 @@ import SwitcherCore
         defer { cliRecoveryChecking = false }
         do {
             let repo = routeBindings
-            guard let candidate = try repo.load(identity) else {
+            let stored = try repo.load(identity)
+            guard let candidate = try pinnedBinding(identity, profile: profile, repository: repo) else {
                 throw SafetyError("请先切到此账号，完成终端登录。")
             }
             let home = repo.home
@@ -34,7 +46,7 @@ import SwitcherCore
             // Only the regular sign-in writes the account into this folder.
             guard saved?.samePrincipal(as: identity) ?? (router != nil && observed == .missing),
                   status.map({ CLIBindingPolicy.assess($0, binding: candidate, metadata: saved) == .matched }) ?? true,
-                  try repo.load(identity) == candidate, latestProxy == proxy,
+                  try repo.load(identity) == stored, try pinnedBinding(identity, profile: profile, repository: repo) == candidate, latestProxy == proxy,
                   try protection.files.loadConfig() == gateConfig, !updating, busy == nil,
                   !cliRouteSuspendedForSwitch, protection.desktopScope == .subscription,
                   profiles.first(where: { $0.name == profile })?.snapshot?.identity.samePrincipal(as: identity) == true,

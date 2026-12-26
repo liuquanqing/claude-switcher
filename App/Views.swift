@@ -1472,6 +1472,7 @@ struct TerminalStrip: View {
                     if store.offersYearLoginRenewal, activeRowMode == .follow(.expiry) {
                         Button { store.showYearLoginSheet = true } label: {
                             Text(t("yearLogin.renew")).font(.system(size: 10, weight: .medium)).foregroundColor(.sub)
+                                .lineLimit(1).fixedSize()
                                 .padding(.horizontal, 6).frame(height: 26)
                                 .contentShape(Rectangle())
                         }

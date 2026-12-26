@@ -125,7 +125,8 @@ extension CLILaunchRoute {
         statusEnv["CLAUDE_CONFIG_DIR"] = target.configuration
         let before = try target.configurationState(home: home, environment: statusEnv, settings: settings)
         // The keychain item is stored per account and organization, so it can only be this target's own.
-        let token = try yearLogin(target.identity)
+        // Anything else the caller chose to start keeps using the regular sign-in.
+        let token = officialLocations(home: home).contains { $0.path == executable } ? try yearLogin(target.identity) : nil
         let status = try readStatus(executable: executable, environment: statusEnv, token: token)
         try target.validate(home: home)
         let after = try target.configurationState(home: home, environment: statusEnv, settings: settings)

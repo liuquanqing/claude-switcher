@@ -147,4 +147,23 @@ final class CLIYearLoginTests: XCTestCase {
         try store.remove(identity); try store.remove(identity)
         XCTAssertNil(try store.info(identity))
     }
+
+    func testKeychainNeverReachesPastItsOwnFile() throws {
+        func make(_ name: String) throws -> SecKeychain {
+            var file: SecKeychain?
+            XCTAssertEqual(SecKeychainCreate(home.appendingPathComponent(name).path, 1, "x", false, nil, &file), errSecSuccess)
+            return try XCTUnwrap(file)
+        }
+        let first = try make("first.keychain"), second = try make("second.keychain")
+        defer { SecKeychainDelete(first); SecKeychainDelete(second) }
+        let one = CLIYearLogin.Store.keychain(search: first), two = CLIYearLogin.Store.keychain(search: second)
+        try one.save(identity, token + "1", .init(createdAt: Date()))
+        XCTAssertNil(try two.info(identity)); XCTAssertNil(try two.token(identity))
+        try two.save(identity, token + "2", .init(createdAt: Date()))
+        XCTAssertEqual(try one.token(identity), token + "1")
+        XCTAssertEqual(SecKeychainLock(second), errSecSuccess)
+        XCTAssertEqual(try one.token(identity), token + "1", "another keychain's lock does not matter")
+        try one.remove(identity)
+        XCTAssertNil(try one.info(identity)); XCTAssertNotNil(try two.info(identity))
+    }
 }

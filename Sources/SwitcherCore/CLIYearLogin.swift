@@ -3,7 +3,7 @@ import LocalAuthentication
 import Security
 
 /// The one-year login from the official `claude setup-token`, one per account and organization.
-/// The token stays in the login keychain and reaches only the environment of the `claude` being
+/// The token stays in the user's default keychain, where the official CLI keeps its own login, and reaches only the environment of the `claude` being
 /// started. It is never written to a file, a log, a script or a command line.
 public enum CLIYearLogin {
     public static let environmentKey = "CLAUDE_CODE_OAUTH_TOKEN"
@@ -24,7 +24,7 @@ public enum CLIYearLogin {
         value.range(of: "^sk-ant-oat01-[A-Za-z0-9_-]{40,400}$", options: .regularExpression) != nil
     }
 
-    /// Injected in tests. Shipped code always uses the login keychain.
+    /// Injected in tests. Shipped code always uses the keychain.
     public struct Store: Sendable {
         public var info: @Sendable (CLIIdentity) throws -> Info?
         public var token: @Sendable (CLIIdentity) throws -> String?
@@ -73,8 +73,17 @@ public enum CLIYearLogin {
 
     static let unavailable = SafetyError("钥匙串里的一年期授权暂时读写不了，请解锁钥匙串后重试。")
 
+    /// Every operation, including the lock check, names the same single keychain. Searching the whole
+    /// list could otherwise read one keychain after checking another.
     private struct Keychain: @unchecked Sendable {
         let file: SecKeychain?
+
+        private func target() throws -> SecKeychain {
+            if let file { return file }
+            var found: SecKeychain?
+            guard SecKeychainCopyDefault(&found) == errSecSuccess, let found else { throw unavailable }
+            return found
+        }
 
         private func item(_ identity: CLIIdentity) throws -> [String: Any] {
             [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
@@ -82,12 +91,11 @@ public enum CLIYearLogin {
         }
 
         func query(_ identity: CLIIdentity) throws -> [String: Any] {
-            try item(identity).merging(file.map { [kSecMatchSearchList as String: [$0]] } ?? [:]) { $1 }
+            try item(identity).merging([kSecMatchSearchList as String: [try target()]]) { $1 }
         }
 
         func newItem(_ identity: CLIIdentity) throws -> [String: Any] {
-            try item(identity).merging([kSecAttrLabel as String: service]) { $1 }
-                .merging(file.map { [kSecUseKeychain as String: $0] } ?? [:]) { $1 }
+            try item(identity).merging([kSecAttrLabel as String: service, kSecUseKeychain as String: try target()]) { $1 }
         }
 
         /// A launch and a background refresh must never raise a keychain prompt.
@@ -96,7 +104,7 @@ public enum CLIYearLogin {
         func read(_ identity: CLIIdentity, returning kind: CFString) throws -> CFTypeRef? {
             if kind == kSecReturnData {
                 var state = SecKeychainStatus()
-                guard SecKeychainGetStatus(file, &state) == errSecSuccess, state & kSecUnlockStateStatus != 0 else { throw unavailable }
+                guard SecKeychainGetStatus(try target(), &state) == errSecSuccess, state & kSecUnlockStateStatus != 0 else { throw unavailable }
             }
             let context = LAContext()
             context.interactionNotAllowed = true

@@ -5,11 +5,13 @@ import SwitcherCore
 /// The account is fixed when the authorization starts. The desktop may move on meanwhile.
 struct YearAuthorization {
     let identity: CLIIdentity
+    let name: String
     let task: Task<Void, Never>
 }
 
 struct YearLoginNotice: Equatable {
-    let identity: CLIIdentity?
+    var identity: CLIIdentity?
+    var name: String?
     let text: String
 }
 
@@ -23,15 +25,19 @@ struct YearLoginNotice: Equatable {
         yearLoginNotice = nil
         guard followsInPanel, !terminalChangeLocked, protection.desktopScope == .subscription,
               let identity = active?.snapshot?.identity, desktopMatchesCLI(identity) else {
-            yearLoginNotice = .init(identity: nil, text: "当前账号或状态还没有确认，请稍后重试。")
+            yearLoginNotice = .init(text: "当前账号或状态还没有确认，请稍后重试。")
             return
         }
+        let profile = current
         beginYearAuthorization(identity) { [self] in
             let home = FileManager.default.homeDirectoryForCurrentUser
             let proxy = try await checkedCLIProxy()
+            try Task.checkCancellation()
             guard desktopMatchesCLI(identity), cliConfiguration().allowsSubscriptionMutation else {
                 throw SafetyError("当前账号或状态还没有确认，请稍后重试。")
             }
+            // The page is locked to this organization, so it must be the one the desktop uses right now.
+            try CLILaunchRoute.confirmDesktop(identity, profile: profile, home: home)
             let environment = proxy.cliEnvironment(CLITerminalLaunch.environment(
                 home: home, directory: home.appendingPathComponent(".claude"), inherited: ProcessInfo.processInfo.environment))
             return try await CLIYearSignIn.run(executable: CLITerminalLaunch.executable(home: home),
@@ -45,17 +51,23 @@ struct YearLoginNotice: Equatable {
     func beginYearAuthorization(_ identity: CLIIdentity, obtain: @escaping @MainActor () async throws -> String) {
         guard yearAuthorization == nil else { return }
         yearLoginNotice = nil
-        yearAuthorization = YearAuthorization(identity: identity, task: Task {
+        let name = identity.email ?? current
+        yearAuthorization = YearAuthorization(identity: identity, name: name, task: Task {
             // Saving and leaving the waiting state happen together, so Cancel never follows a save.
             defer { yearAuthorization = nil }
             do {
                 let token = try await obtain()
                 try Task.checkCancellation()
                 try yearLogins.save(identity, token, .init(createdAt: Date()))
-                yearLoginNotice = .init(identity: identity, text: "授权完成。新开的 claude 会自动使用。")
+                yearLoginNotice = .init(identity: identity, name: name, text: cliShimInstalled
+                    ? "授权完成。新开的 claude 会自动使用。"
+                    : "授权完成。从 Switcher 打开的终端会自动使用。要让直接输入的 claude 也用上，请在设置里启用终端跟随。")
                 Task { await refreshAfterYearLoginChange() }
             } catch is CancellationError {
-            } catch { yearLoginNotice = .init(identity: identity, text: error.localizedDescription) }
+            } catch {
+                // A step that cannot stop midway may fail after Cancel. That is no news to the user.
+                if !Task.isCancelled { yearLoginNotice = .init(identity: identity, name: name, text: error.localizedDescription) }
+            }
         })
     }
 
@@ -116,7 +128,8 @@ struct YearLoginNotice: Equatable {
         appText(key, language: language, arguments: arguments)
     }
     private var identity: CLIIdentity? { store.yearAuthorization?.identity ?? store.active?.snapshot?.identity }
-    private func label(_ identity: CLIIdentity?) -> String { identity?.email ?? store.current }
+    /// The name stays with its account too, even one without an email.
+    private func label(_ identity: CLIIdentity?) -> String { store.yearAuthorization?.name ?? identity?.email ?? store.current }
     private var working: Bool { store.yearAuthorization != nil }
 
     private var state: String {
@@ -134,8 +147,8 @@ struct YearLoginNotice: Equatable {
 
     private func text(_ notice: YearLoginNotice) -> String {
         let message = AppLocalization.message(notice.text, language: language)
-        guard let owner = notice.identity, let identity, !owner.samePrincipal(as: identity), let email = owner.email else { return message }
-        return email + (language == "en" ? ": " : "：") + message
+        guard let owner = notice.identity, let identity, !owner.samePrincipal(as: identity), let name = notice.name else { return message }
+        return name + (language == "en" ? ": " : "：") + message
     }
 
     var body: some View {

@@ -173,6 +173,33 @@ final class CLILaunchTests: XCTestCase {
         }
     }
 
+    func testYearLoginIsOnlyForTheOfficialInstallLocations() throws {
+        let wrapper = home.appendingPathComponent("my launcher")
+        try fm.copyItem(at: real, to: wrapper)
+        try publish(b)
+        try year(b, "year-private")
+        try yearStatus(b)
+        try run(["hello"], ["CLAUDE_SWITCHER_REAL_BIN": wrapper.path]).launched(b.directory.path)
+        XCTAssertEqual(seenToken, "none")
+        try report(for: b, extra: ["loggedIn": false, "authMethod": "none"])
+        try run(["hello"], ["CLAUDE_SWITCHER_REAL_BIN": wrapper.path, "RC": "1"]).denied()
+        try run(["hello"]).launched(b.directory.path)
+        XCTAssertEqual(seenToken, "year-private")
+    }
+
+    func testYearAuthorizationNeedsTheDesktopsCurrentOrganization() throws {
+        try publish(b)
+        func confirm(_ identity: CLIIdentity) throws { try CLILaunchRoute.confirmDesktop(identity, profile: "B", home: home) { "19.9903.1" } }
+        try confirm(b.identity)
+        XCTAssertThrowsError(try confirm(a.identity))
+        var desktop = try CLIJSON.object(Data(contentsOf: config))
+        for (organization, agrees) in [("org-B", true), ("org-new", false)] {
+            desktop["lastKnownOrgUuid"] = organization
+            try CLIJSON.encode(desktop).write(to: config)
+            if agrees { try confirm(b.identity) } else { XCTAssertThrowsError(try confirm(b.identity)) }
+        }
+    }
+
     func testYearLoginOfAnotherOrganizationIsNeverUsed() throws {
         try publish(b)
         try report(for: b, extra: ["loggedIn": false, "authMethod": "none"])

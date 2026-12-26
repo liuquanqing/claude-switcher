@@ -119,10 +119,6 @@ import SwitcherCore
                       saved.samePrincipal(as: identity) else { throw SafetyError("候选终端登录已变化。") }
                 try routeBindings.save(checked)
                 cliConnection.adoptVerifiedBinding(checked)
-            } else if result.usesYearLogin, checked.choice == .isolated, try routeBindings.load(checked.identity) == nil {
-                // The regular sign-in saves this when it finishes; a one-year login has no such step.
-                try routeBindings.save(checked)
-                cliConnection.adoptVerifiedBinding(checked)
             }
             guard currentCLIRoute()?.directory.path == checked.directory.path else {
                 throw SafetyError("终端目录已变化。")

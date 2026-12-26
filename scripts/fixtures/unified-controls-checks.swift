@@ -660,6 +660,7 @@ private extension CLIConnectionOperations {
         save: { identity, token, _ in MainActor.assumeIsolated { memory.saved[key(identity)] = token } },
         remove: { identity in MainActor.assumeIsolated { memory.removed.append(key(identity)) } })
     let started = authorizing.active!.snapshot!.identity
+    require(authorizing.cliShimInstalled == false, "fixture starts without terminal following")
     let later = CLIIdentity(accountID: "later-account", organizationID: "later-organization", email: "later@fixture.test")
     func settle() async { for _ in 0..<100 where authorizing.yearAuthorization != nil { try? await Task.sleep(nanoseconds: 20_000_000) } }
     var approve = false
@@ -678,6 +679,8 @@ private extension CLIConnectionOperations {
     authorizing.cliStatusRefreshing = true
     approve = true
     await settle()
+    require(authorizing.yearLoginNotice?.text.contains("启用终端跟随") == true,
+            "without terminal following the result does not promise that a typed claude uses it")
     require(memory.saved == [key(started): "fictional-token"] && authorizing.yearLoginNotice?.identity == started,
             "the token and its message stay with the account that started, not the one now in the desktop")
     require(authorizing.yearAuthorization == nil && authorizing.cliStatusRefreshing,
@@ -700,9 +703,42 @@ private extension CLIConnectionOperations {
     authorizing.beginYearAuthorization(started) { authorizing.cancelYearAuthorization(); return "fictional-token" }
     await settle()
     require(memory.saved.isEmpty && authorizing.yearLoginNotice == nil, "a cancelled authorization is never saved")
+    // A step that cannot stop midway may only fail after the user cancelled.
+    authorizing.beginYearAuthorization(started) { authorizing.cancelYearAuthorization(); throw SafetyError("late failure") }
+    await settle()
+    require(authorizing.yearLoginNotice == nil, "a failure after Cancel is not shown")
     authorizing.beginYearAuthorization(started) { throw SafetyError("fixture failure") }
     await settle()
-    require(authorizing.yearLoginNotice == .init(identity: started, text: "fixture failure"), "a failure is shown for its own account")
+    require(authorizing.yearLoginNotice?.identity == started && authorizing.yearLoginNotice?.text == "fixture failure",
+            "a failure is shown for its own account")
+    let unnamed = CLIIdentity(accountID: started.accountID, organizationID: started.organizationID, email: nil)
+    let startedProfile = authorizing.current
+    approve = false
+    authorizing.beginYearAuthorization(unnamed, obtain: approval)
+    authorizing.current = "Moved On"
+    require(authorizing.yearAuthorization?.name == startedProfile, "an account without an email keeps its own name while waiting")
+    authorizing.cliShimInstalled = true
+    approve = true
+    await settle()
+    require(authorizing.yearLoginNotice?.name == startedProfile && authorizing.yearLoginNotice?.text == "授权完成。新开的 claude 会自动使用。",
+            "and in the result")
+
+    // Finished after the desktop moved on: the account still opens, without a visit first.
+    let pinnedHome = root.appendingPathComponent("pinned-home")
+    try FileManager.default.createDirectory(at: pinnedHome, withIntermediateDirectories: true)
+    let pinnedRepo = CLIBindingRepository(file: root.appendingPathComponent("pinned-bindings.json"), home: pinnedHome)
+    yearStore.yearLogins = .none
+    require(try yearStore.pinnedBinding(yearIdentity, profile: "Fixture", repository: pinnedRepo) == nil,
+            "without a one-year login an account still needs its saved folder")
+    yearStore.yearLogins = years(Date())
+    let ownFolder = try CLIBinding.directory(for: .isolated, identity: yearIdentity, home: pinnedHome)
+    require(try yearStore.pinnedBinding(yearIdentity, profile: "Fixture", repository: pinnedRepo)
+            == CLIBinding(identity: yearIdentity, choice: .isolated, directory: ownFolder), "a one-year login opens in the account's own folder")
+    require(try yearStore.pinnedBinding(later, profile: "Fixture", repository: pinnedRepo) == nil, "and only for its own account")
+    try CLIJSON.encode(["oauthAccount": ["accountUuid": yearIdentity.accountID!, "organizationUuid": yearIdentity.organizationID!]])
+        .write(to: pinnedHome.appendingPathComponent(".claude.json"))
+    require(try yearStore.pinnedBinding(yearIdentity, profile: "Fixture", repository: pinnedRepo)?.choice == .defaultLogin,
+            "an account already using the default folder keeps it")
     try """
     #!/bin/sh
     [ "$CLAUDE_CONFIG_DIR" = "$EXPECTED_CLI_DIR" ] || exit 11
