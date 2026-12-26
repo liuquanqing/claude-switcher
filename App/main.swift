@@ -212,8 +212,8 @@ final class Store: ObservableObject {
     @Published var showYearLoginSheet = false
     /// The account and organization the server last named for the desktop login on disk at that moment.
     var confirmedDesktop: (identity: CLIIdentity, revision: String)?
-    /// The server's answers since this app started, by their file on disk.
-    var desktopOrganizations: [URL: String] = [:]
+    /// The server's answers that could not be saved, by the file they belong in.
+    var unsavedOrganizations: [URL: String] = [:]
     lazy var recheckTerminal: () async -> Void = { [weak self] in await self?.refreshAfterYearLoginChange() }
     @Published var cliShimNeedsUpgrade = false
     var verifiedRoute: CLIBinding?

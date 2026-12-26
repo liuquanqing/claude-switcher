@@ -266,8 +266,8 @@ import SwitcherCore
     let restarted = Store(demo: true, fixtureFiles: routeFiles)
     restarted.yearLogins = years(Date())
     require(restarted.confirmedDesktop == nil && staysOff(restarted), "a restart does not bring the old organization back")
-    try restarted.recordDesktopOrganization(CLIIdentity(accountID: "someone-else", organizationID: "elsewhere", email: nil))
-    require(staysOff(restarted), "confirming another account in between does not either")
+    try restarted.recordDesktopOrganization(CLIIdentity(accountID: "a-colleague", organizationID: owner.organizationID, email: nil))
+    require(staysOff(restarted), "confirming another account of the saved organization does not either")
     func restart() -> Store {
         let store = Store(demo: true, fixtureFiles: routeFiles)
         store.yearLogins = years(Date())
@@ -287,6 +287,13 @@ import SwitcherCore
     require(!staysOff(unwritable), "a restored record is still read")
     try unwritable.recordDesktopOrganization(elsewhere)
     require(staysOff(unwritable) && staysOff(restart()), "and replaced by the next answer")
+    // Two copies of Switcher: each has already heard an answer, and the other one hears the next.
+    let first = restart(), second = restart()
+    for (organization, off) in [(owner, false), (elsewhere, true), (owner, false)] {
+        try first.recordDesktopOrganization(organization)
+        require(staysOff(second) == off && staysOff(first) == off, "the latest saved answer counts in every running copy")
+        try second.recordDesktopOrganization(organization)
+    }
     let records = ownRecord.deletingLastPathComponent()
     try Data(owner.organizationID!.lowercased().utf8).write(to: ownRecord)
     try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: records.path)

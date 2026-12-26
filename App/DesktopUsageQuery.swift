@@ -211,7 +211,7 @@ struct DesktopUsageContext: Equatable {
             confirmedDesktop = (identity, before.loginRevision)
         }
         let returned = desktopNamesAnotherOrganization(than: identity)
-        // The quota does not depend on this record, and the answer itself is kept in memory either way.
+        // The quota does not depend on this record. An answer that cannot be saved is kept in memory.
         try? recordDesktopOrganization(identity)
         // Back in the saved organization. The terminal was stopped for it, so check it now, whatever the quota says.
         if returned, followed, mayUseYearLogin(identity) { await recheckTerminal(); try assertCurrent() }

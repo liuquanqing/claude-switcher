@@ -61,8 +61,9 @@ struct YearLoginNotice: Equatable {
 
     func desktopNamesAnotherOrganization(than identity: CLIIdentity) -> Bool {
         guard let file = desktopOrganizationFile(identity) else { return false }
-        // What this app just heard counts even when it could not be written down.
-        if let heard = desktopOrganizations[file] { return heard != identity.organizationID?.lowercased() }
+        // An answer that could not be written down still counts. Otherwise the file does, because another
+        // copy of Switcher may have heard something newer.
+        if let unsaved = unsavedOrganizations[file], unsaved != identity.organizationID?.lowercased() { return true }
         do {
             guard let data = try CLIPrivateFile.readDocument(file) else { return false }
             return String(data: data, encoding: .utf8) != identity.organizationID?.lowercased()
@@ -72,12 +73,13 @@ struct YearLoginNotice: Equatable {
     func recordDesktopOrganization(_ identity: CLIIdentity) throws {
         guard identity.isComplete, let organization = identity.organizationID?.lowercased(),
               let file = desktopOrganizationFile(identity) else { return }
-        desktopOrganizations[file] = organization
+        unsavedOrganizations[file] = organization
         let known = try CLIPrivateFile.readDocument(file), next = Data(organization.utf8)
-        guard known != next else { return }
+        guard known != next else { unsavedOrganizations[file] = nil; return }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         try CLIPrivateFile.writeDocument(next, to: file, ifUnchangedSince: known)
+        unsavedOrganizations[file] = nil
     }
 
     /// An expired one-year login is out of use, like none at all. An unreadable keychain counts as one.
